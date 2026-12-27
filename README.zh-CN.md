@@ -1,5 +1,7 @@
 # multica-desktop-acp
 
+[![CI](https://github.com/zhjc1124/multica-desktop-acp/actions/workflows/ci.yml/badge.svg)](https://github.com/zhjc1124/multica-desktop-acp/actions/workflows/ci.yml)
+
 [English](README.md) | [简体中文](README.zh-CN.md)
 
 **通过 ACP v1 将 [Multica](https://github.com/multica-ai/multica) 接入 Windows 上的「豆包工作（Doubao Work）」和「Gemini Desktop」——全程运行在不可见的 Win32 隔离桌面中，不抢前台焦点、不污染剪贴板，支持完整的聊天/工单闭环与模块化协议适配层。**
@@ -50,6 +52,7 @@ flowchart TD
 - **零泄露上下文与环境隔离（`adapters/multica/sanitize.mjs`）**：剥离聊天包装头、`## On Behalf Of`、`## Session Continuity Notice`、MCP 缺失提示、所有 `multica` CLI 行及飞书桌面点击指令；向子进程传递环境前剔除 `MULTICA_*`（仅保留 `MULTICA_MODEL`）。
 - **跨进程对话框复用**：按 `chat_session_id` / `issue_id` 持久化绑定底层对话，多次唤醒尽量复用同一上下文窗口。
 - **Gemini 5 小时 / 周限额透传**：解析额度提示并附带 `[GEMINI_QUOTA window=5h|weekly reset_utc8=...]`（当报错文本缺少重置时间时自动兜底调用 `quota` 补齐精确时间戳），同时提供 `scripts\gemini-quota.cmd`（支持 `--compact`）主动查询实时 5h/周用量与重置时间。
+- **豆包工作状态标签与子进程自愈**：将失败归一为 `[DOUBAO_STATUS kind=quota|rate_limit|auth|disconnect scope=account|model|session|process retryable=true|false raw=...]`，并在 `doubao-acp` 子进程意外退出后自动清理状态、下次请求自动拉起新进程。
 
 > **兼容性说明**：当前已完整端到端验证的客户端是 **Multica**。T3 Code / Zed / `acp-ui` 等其他 ACP v1 客户端**尚未实测**；如需接入，可用 `--adapter none` 启动无 Multica 逻辑的纯净 ACP Runtime，或在 `adapters/<client>/` 下新增对应适配模块。
 
@@ -117,6 +120,14 @@ flowchart TD
    ```powershell
    scripts\gemini-quota.cmd
    scripts\gemini-quota.cmd --compact
+   ```
+
+5. **桌面实例健康检查与安全自愈重启**（严格保护前台 `Default` 桌面进程与运行中的 Gemini 任务，绝不误杀）：
+
+   ```powershell
+   scripts\desktop-health.cmd
+   scripts\desktop-health.cmd --target all --repair
+   scripts\desktop-health.cmd --target doubao --restart
    ```
 
 ## 目录结构

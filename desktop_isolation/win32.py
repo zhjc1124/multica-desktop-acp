@@ -19,6 +19,8 @@ UOI_NAME = 2
 WAIT_OBJECT_0 = 0
 WAIT_TIMEOUT = 258
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+PROCESS_TERMINATE = 0x0001
+SYNCHRONIZE = 0x00100000
 
 
 class StartupInfo(ctypes.Structure):
@@ -73,6 +75,8 @@ def _apis():
     kernel32.GetExitCodeProcess.restype = wintypes.BOOL
     kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
     kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    kernel32.TerminateProcess.restype = wintypes.BOOL
     kernel32.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
     kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
     return user32, kernel32
@@ -258,6 +262,76 @@ class IsolatedProcess:
         self.close()
 
 
+def _matching_pids(windows, executable_names):
+    seen = set()
+    pids = []
+    for win in windows:
+        exe = win.get("executable") or ""
+        pid = win.get("pid")
+        if not pid or pid in seen:
+            continue
+        if Path(exe).name.casefold() in executable_names:
+            seen.add(pid)
+            pids.append(pid)
+    return pids
+
+
+def terminate_isolated_processes(desktop_name, executable_names, wait_ms=5000):
+    """Terminate matching processes only on an isolated non-input Win32 desktop."""
+    targets = {name.strip().casefold() for name in executable_names if str(name).strip()}
+    if not targets:
+        raise ValueError("At least one executable basename is required.")
+    with IsolatedDesktop(desktop_name) as desktop:
+        default_pids = _matching_pids(inspect_desktop_windows("Default"), targets)
+        if default_pids:
+            return {
+                "status": "refused",
+                "reason": "main_desktop_conflict",
+                "desktop": desktop_name,
+                "terminated_pids": [],
+                "failed_pids": [],
+                "default_pids": default_pids,
+            }
+        isolated_pids = _matching_pids(desktop.inspect(), targets)
+        if not isolated_pids:
+            return {
+                "status": "not_running",
+                "desktop": desktop_name,
+                "terminated_pids": [],
+                "failed_pids": [],
+                "default_pids": [],
+            }
+        _, kernel32 = _apis()
+        terminated = []
+        failed = []
+        for pid in isolated_pids:
+            handle = kernel32.OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+            if not handle:
+                failed.append({"pid": pid, "reason": "open_failed"})
+                continue
+            try:
+                image_name = Path(_process_image(kernel32, pid)).name.casefold()
+                if image_name not in targets:
+                    failed.append({"pid": pid, "reason": "executable_mismatch"})
+                    continue
+                if not kernel32.TerminateProcess(handle, 1):
+                    failed.append({"pid": pid, "reason": "terminate_failed"})
+                    continue
+                if kernel32.WaitForSingleObject(handle, wait_ms) != WAIT_OBJECT_0:
+                    failed.append({"pid": pid, "reason": "wait_timeout"})
+                    continue
+                terminated.append(pid)
+            finally:
+                kernel32.CloseHandle(handle)
+        return {
+            "status": "terminated" if terminated and not failed else ("partial" if terminated else "failed"),
+            "desktop": desktop_name,
+            "terminated_pids": terminated,
+            "failed_pids": failed,
+            "default_pids": [],
+        }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--desktop", required=True)
@@ -265,8 +339,15 @@ def main():
     parser.add_argument("--command-json")
     parser.add_argument("--inspect", action="store_true")
     parser.add_argument("--inspect-default", action="store_true")
+    parser.add_argument("--terminate-isolated", action="store_true")
+    parser.add_argument("--executable", help="Comma-separated executable basenames for --terminate-isolated.")
     args = parser.parse_args()
-    if args.inspect:
+    if args.terminate_isolated:
+        if not args.executable:
+            parser.error("--executable is required when --terminate-isolated is passed.")
+        names = [part.strip() for part in args.executable.split(",") if part.strip()]
+        result = terminate_isolated_processes(args.desktop, names)
+    elif args.inspect:
         with IsolatedDesktop(args.desktop) as desktop:
             result = {"desktop": args.desktop, "input_desktop": input_desktop_name(), "windows": desktop.inspect()}
             if args.inspect_default:

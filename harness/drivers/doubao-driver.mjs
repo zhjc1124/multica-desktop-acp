@@ -6,6 +6,66 @@ import { scrubMulticaEnv } from "../desktop-harness.mjs"
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..")
 
+const DOUBAO_ERROR_RULES = [
+  {
+    kind: "quota",
+    scope: "account",
+    retryable: false,
+    re: /点数不足|积分不足|额度已用完|额度不足|余额不足|套餐.{0,8}用完|订阅.{0,8}到期|insufficient.{0,12}(?:credit|quota|balance)|out of credits|quota exceeded|usage limit/i,
+  },
+  {
+    kind: "rate_limit",
+    scope: "model",
+    retryable: true,
+    re: /\b429\b|too many requests|rate[- ]?limit|请求过于频繁|频率限制|并发.{0,6}上限|模型.{0,8}(?:繁忙|限流|过载)|temporarily overloaded|try again later/i,
+  },
+  {
+    kind: "auth",
+    scope: "session",
+    retryable: false,
+    re: /doubao_signed_out|未登录|没有登录态|登录已过期|请先登录|\b401\b|unauthorized|login required|session expired|needs_login/i,
+  },
+  {
+    kind: "disconnect",
+    scope: "process",
+    retryable: true,
+    re: /exited with code|browser_unavailable|cdp_timeout|CDP 调用超时|DevTools connection failed|ECONNREFUSED|connection refused|target closed|websocket.{0,12}closed|disconnected|isolated_instance_unverified/i,
+  },
+]
+
+export function parseDoubaoErrorStatus(text) {
+  const raw = String(text ?? "").trim()
+  if (!raw) return null
+  for (const rule of DOUBAO_ERROR_RULES) {
+    if (rule.re.test(raw)) {
+      return {
+        kind: rule.kind,
+        scope: rule.scope,
+        retryable: rule.retryable,
+        raw: raw.replace(/\s+/g, " ").slice(0, 180),
+      }
+    }
+  }
+  return null
+}
+
+export function formatDoubaoStatusTag(status) {
+  if (!status) return ""
+  return `[DOUBAO_STATUS kind=${status.kind} scope=${status.scope} retryable=${status.retryable} raw=${status.raw}]`
+}
+
+export function attachDoubaoStatusTag(err, log = () => {}) {
+  const message = String(err?.message ?? err ?? "")
+  if (message.includes("[DOUBAO_STATUS ")) return err instanceof Error ? err : new Error(message)
+  const status = parseDoubaoErrorStatus(message)
+  if (!status) return err instanceof Error ? err : new Error(message)
+  const tag = formatDoubaoStatusTag(status)
+  log(tag)
+  const wrapped = new Error(`${message} ${tag}`, { cause: err })
+  if (err && typeof err === "object" && "code" in err) wrapped.code = err.code
+  return wrapped
+}
+
 function createJsonRpcClient({ child, log }) {
   let nextId = 1
   const pending = new Map()
@@ -104,15 +164,26 @@ export function createDoubaoDriver({
       DOUBAO_ACP_DESKTOP_HELPER: desktopHelper,
       DOUBAO_ACP_PYTHON: python,
     }
-    child = spawnImpl(command, [entry, ...args], {
+    const spawned = spawnImpl(command, [entry, ...args], {
       cwd: REPO_ROOT,
       env: childEnv,
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
       shell: false,
     })
-    rpc = createJsonRpcClient({ child, log })
-    return rpc
+    child = spawned
+    const client = createJsonRpcClient({ child: spawned, log })
+    rpc = client
+    const resetIfCurrent = () => {
+      if (child === spawned) {
+        child = null
+        rpc = null
+        initPromise = null
+      }
+    }
+    spawned.once("exit", resetIfCurrent)
+    spawned.once("error", resetIfCurrent)
+    return client
   }
 
   return {
@@ -131,22 +202,29 @@ export function createDoubaoDriver({
             agentInfo = { name: res.agentInfo.name || "doubao-acp", version: res.agentInfo.version }
           }
           return res
+        }).catch((err) => {
+          initPromise = null
+          throw attachDoubaoStatusTag(err, log)
         })
       }
       return initPromise
     },
     async createSession({ cwd }) {
       await this.initialize()
-      const res = await rpc.request("session/new", cwd ? { cwd } : {})
-      const modelOpt = (res.configOptions ?? []).find((o) => o.id === "model")
-      const effortOpt = (res.configOptions ?? []).find((o) => o.id === "effort")
-      return {
-        sessionId: res.sessionId,
-        model: modelOpt?.currentValue ?? "auto",
-        effort: effortOpt?.currentValue ?? "auto",
-        mode: res.modes?.currentModeId,
-        modes: res.modes,
-        configOptions: res.configOptions ?? [],
+      try {
+        const res = await rpc.request("session/new", cwd ? { cwd } : {})
+        const modelOpt = (res.configOptions ?? []).find((o) => o.id === "model")
+        const effortOpt = (res.configOptions ?? []).find((o) => o.id === "effort")
+        return {
+          sessionId: res.sessionId,
+          model: modelOpt?.currentValue ?? "auto",
+          effort: effortOpt?.currentValue ?? "auto",
+          mode: res.modes?.currentModeId,
+          modes: res.modes,
+          configOptions: res.configOptions ?? [],
+        }
+      } catch (err) {
+        throw attachDoubaoStatusTag(err, log)
       }
     },
     async setConfigOption({ sessionId, configId, value }) {
@@ -190,6 +268,8 @@ export function createDoubaoDriver({
           stopReason: res?.stopReason ?? "end_turn",
           finalText: typeof res?.finalText === "string" ? res.finalText : "",
         }
+      } catch (err) {
+        throw attachDoubaoStatusTag(err, log)
       } finally {
         signal?.removeEventListener("abort", onAbort)
         rpc?.setUpdateListener(sessionId, null)
@@ -201,6 +281,8 @@ export function createDoubaoDriver({
       }
     },
     async close() {
+      initPromise = null
+      child = null
       if (rpc) {
         const current = rpc
         rpc = null

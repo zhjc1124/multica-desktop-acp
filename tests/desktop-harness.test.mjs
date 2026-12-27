@@ -7,7 +7,12 @@ import { EventEmitter } from "node:events"
 import { PassThrough } from "node:stream"
 import { createDesktopHarness, sanitizeDesktopPrompt, scrubMulticaEnv } from "../harness/desktop-harness.mjs"
 import { createGeminiDriver, parseGeminiQuotaNotice, formatQuotaTag, buildQuotaSummary, resolveGeminiFolder } from "../harness/drivers/gemini-driver.mjs"
-import { createDoubaoDriver } from "../harness/drivers/doubao-driver.mjs"
+import {
+  createDoubaoDriver,
+  parseDoubaoErrorStatus,
+  formatDoubaoStatusTag,
+} from "../harness/drivers/doubao-driver.mjs"
+import { checkGeminiHealth, checkDoubaoHealth } from "../harness/desktop-health.mjs"
 import { parseRuntimeArgs, buildDoubaoArgs } from "../harness/acp-runtime.mjs"
 import {
   loadBridgeConfig,
@@ -902,4 +907,194 @@ test("gemini driver enriches quota errors missing reset time via best-effort quo
     },
   )
   assert.equal(calls.some((c) => c[0] === "quota"), true)
+})
+
+test("parseDoubaoErrorStatus classifies quota, rate_limit, auth, disconnect, and ignores generic errors", () => {
+  const q = parseDoubaoErrorStatus("当前账号点数不足，请充值")
+  assert.equal(q.kind, "quota")
+  assert.equal(q.scope, "account")
+  assert.equal(q.retryable, false)
+  assert.match(formatDoubaoStatusTag(q), /^\[DOUBAO_STATUS kind=quota scope=account retryable=false /)
+
+  const rl = parseDoubaoErrorStatus("HTTP 429 too many requests")
+  assert.equal(rl.kind, "rate_limit")
+  assert.equal(rl.scope, "model")
+  assert.equal(rl.retryable, true)
+
+  const auth = parseDoubaoErrorStatus("doubao_signed_out: 没有登录态")
+  assert.equal(auth.kind, "auth")
+  assert.equal(auth.scope, "session")
+  assert.equal(auth.retryable, false)
+
+  const disc = parseDoubaoErrorStatus("cdp_timeout: CDP 调用超时（> 60s）")
+  assert.equal(disc.kind, "disconnect")
+  assert.equal(disc.scope, "process")
+  assert.equal(disc.retryable, true)
+
+  assert.equal(parseDoubaoErrorStatus("syntax error in user code"), null)
+})
+
+test("doubao driver tags errors and respawns subprocess after unexpected exit", async () => {
+  let spawnCount = 0
+  const makeChild = (shouldCrashFirst) => {
+    spawnCount += 1
+    const child = new EventEmitter()
+    child.stdin = new PassThrough()
+    child.stdout = new PassThrough()
+    child.stderr = new PassThrough()
+    child.exitCode = null
+    child.kill = () => { child.exitCode = 0; child.emit("exit", 0) }
+    child.stdin.on("end", () => { if (child.exitCode === null) { child.exitCode = 0; child.emit("exit", 0) } })
+    child.stdin.on("data", (buf) => {
+      for (const line of buf.toString().split(/\r?\n/).filter(Boolean)) {
+        const msg = JSON.parse(line)
+        if (msg.method === "initialize") {
+          child.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { agentInfo: { name: "doubao-acp", version: "0.2.0" } } }) + "\n")
+        } else if (msg.method === "session/new") {
+          child.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { sessionId: `d-${spawnCount}`, configOptions: [] } }) + "\n")
+        } else if (msg.method === "session/prompt") {
+          if (shouldCrashFirst) {
+            child.exitCode = 1
+            child.emit("exit", 1)
+          } else {
+            child.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn", finalText: "recovered" } }) + "\n")
+          }
+        }
+      }
+    })
+    return child
+  }
+  const driver = createDoubaoDriver({
+    spawnImpl: () => makeChild(spawnCount === 0),
+  })
+  const s1 = await driver.createSession({ cwd: "" })
+  await assert.rejects(
+    () => driver.runTurn({ sessionId: s1.sessionId, session: s1, prompt: "crash", signal: new AbortController().signal }),
+    (err) => {
+      assert.match(err.message, /\[DOUBAO_STATUS kind=disconnect scope=process retryable=true /)
+      return true
+    },
+  )
+  // Subsequent call should spawn a fresh child automatically.
+  const s2 = await driver.createSession({ cwd: "" })
+  assert.equal(spawnCount, 2)
+  const res = await driver.runTurn({ sessionId: s2.sessionId, session: s2, prompt: "ping", signal: new AbortController().signal })
+  assert.equal(res.finalText, "recovered")
+  await driver.close()
+})
+
+test("checkGeminiHealth protects busy and main-desktop conflict and repairs unhealthy instances", async () => {
+  const busyCalls = []
+  const busy = await checkGeminiHealth({
+    repair: true,
+    restart: true,
+    waitMs: 0,
+    runBridge: async (args) => { busyCalls.push(args[0]); return { status: "busy", message: "running" } },
+  })
+  assert.equal(busy.ok, true)
+  assert.equal(busy.repaired, false)
+  assert.deepEqual(busyCalls, ["status"])
+
+  const conflictCalls = []
+  const conflict = await checkGeminiHealth({
+    repair: true,
+    restart: true,
+    waitMs: 0,
+    runBridge: async (args) => { conflictCalls.push(args[0]); return { status: "error", message: "Gemini is open on the main desktop." } },
+  })
+  assert.equal(conflict.status, "main_desktop_conflict")
+  assert.equal(conflict.ok, false)
+  assert.equal(conflict.repaired, false)
+  assert.deepEqual(conflictCalls, ["status"])
+
+  const repairCalls = []
+  let repairedOnce = false
+  const repaired = await checkGeminiHealth({
+    repair: true,
+    waitMs: 0,
+    runBridge: async (args) => {
+      repairCalls.push(args.join(" "))
+      if (args[0] === "shutdown") { repairedOnce = true; return { status: "stopped" } }
+      return repairedOnce ? { status: "ready" } : { status: "error", message: "stuck UI" }
+    },
+  })
+  assert.equal(repaired.ok, true)
+  assert.equal(repaired.repaired, true)
+  assert.equal(repaired.previous_status, "unhealthy")
+  assert.deepEqual(repairCalls, ["status", "shutdown --force", "status"])
+})
+
+test("checkDoubaoHealth protects Default desktop conflicts and cleans stale isolated processes safely", async () => {
+  const conflictCalls = []
+  const conflict = await checkDoubaoHealth({
+    dataDir: "C:\\fake-data",
+    repair: true,
+    restart: true,
+    runHelper: async (args) => {
+      conflictCalls.push(args)
+      return {
+        windows: [{ pid: 22, executable: "C:\\Apps\\DoubaoWork.exe" }],
+        default_windows: [{ pid: 11, executable: "C:\\Apps\\DoubaoWork.exe" }],
+      }
+    },
+  })
+  assert.equal(conflict.status, "main_desktop_conflict")
+  assert.equal(conflict.ok, false)
+  assert.equal(conflict.repaired, false)
+  assert.equal(conflictCalls.length, 1)
+
+  const unlinked = []
+  const helperCalls = []
+  const repaired = await checkDoubaoHealth({
+    desktopName: "MulticaDoubao",
+    dataDir: "C:\\fake-data",
+    repair: true,
+    readFileImpl: async (p) => (p.endsWith("port") ? "9333" : "desktop=MulticaDoubao spawn 9333"),
+    existsImpl: () => true,
+    unlinkImpl: async (p) => { unlinked.push(path.win32.basename(p)) },
+    fetchImpl: async () => { throw new Error("ECONNREFUSED") },
+    runHelper: async (args) => {
+      helperCalls.push(args)
+      if (args.includes("--terminate-isolated")) return { status: "terminated", terminated_pids: [22], failed_pids: [] }
+      return { windows: [{ pid: 22, executable: "C:\\Apps\\DoubaoWork.exe" }], default_windows: [] }
+    },
+  })
+  assert.equal(repaired.ok, true)
+  assert.equal(repaired.status, "restarted_idle")
+  assert.equal(repaired.repaired, true)
+  assert.equal(repaired.previous_status, "stale_process")
+  assert.deepEqual(repaired.terminated_pids, [22])
+  assert.deepEqual(unlinked.sort(), ["launched", "port"])
+  assert.equal(helperCalls.some((a) => a.includes("--terminate-isolated")), true)
+})
+
+test("health checks never kill or restart when Win32 desktop is locked or inaccessible", async () => {
+  const gCalls = []
+  const g = await checkGeminiHealth({
+    repair: true,
+    restart: true,
+    waitMs: 0,
+    runBridge: async (args) => { gCalls.push(args[0]); return { status: "error", message: "[WinError 5] 拒绝访问。" } },
+  })
+  assert.equal(g.status, "desktop_inaccessible")
+  assert.equal(g.ok, false)
+  assert.equal(g.repaired, false)
+  assert.equal(g.action_needed, "unlock_desktop")
+  assert.deepEqual(gCalls, ["status"])
+
+  const dCalls = []
+  const d = await checkDoubaoHealth({
+    dataDir: "C:\\fake-data",
+    repair: true,
+    restart: true,
+    runHelper: async (args) => {
+      dCalls.push(args)
+      throw new Error("PermissionError: [WinError 5] Access is denied")
+    },
+  })
+  assert.equal(d.status, "desktop_inaccessible")
+  assert.equal(d.ok, false)
+  assert.equal(d.repaired, false)
+  assert.equal(d.action_needed, "unlock_desktop")
+  assert.equal(dCalls.length, 1)
 })

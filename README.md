@@ -1,5 +1,7 @@
 # multica-desktop-acp
 
+[![CI](https://github.com/zhjc1124/multica-desktop-acp/actions/workflows/ci.yml/badge.svg)](https://github.com/zhjc1124/multica-desktop-acp/actions/workflows/ci.yml)
+
 [English](README.md) | [简体中文](README.zh-CN.md)
 
 **Connect [Multica](https://github.com/multica-ai/multica) to Doubao Work (豆包工作) and Gemini Desktop on Windows via ACP v1 — running silently on invisible Win32 isolated desktops with zero focus stealing, full Chat/Issue closed-loop support, and a modular protocol adapter layer.**
@@ -50,6 +52,7 @@ The Multica-specific protocol logic is cleanly isolated in `adapters/multica/` s
 - **Zero-leakage context & env isolation (`adapters/multica/sanitize.mjs`)**: strips Multica chat wrappers, `## On Behalf Of`, `## Session Continuity Notice`, MCP missing notices, CLI action lines, and desktop-clicking Feishu instructions; scrubs all `MULTICA_*` environment variables (keeping only `MULTICA_MODEL`) before spawning desktop apps.
 - **Cross-process dialog reuse**: reuses the underlying Doubao Work / Gemini Desktop conversation across separate ACP processes whenever `chat_session_id` or `issue_id` matches.
 - **Gemini 5h / weekly quota pass-through**: parses quota limit notices into `[GEMINI_QUOTA window=5h|weekly reset_utc8=...]` tags (with best-effort live `quota` lookup when a failure banner omits the reset timestamp), and provides an active CLI query via `scripts\gemini-quota.cmd` (`--compact` for single-line JSON).
+- **Doubao status tags & auto-recovery**: classifies failures into `[DOUBAO_STATUS kind=quota|rate_limit|auth|disconnect scope=account|model|session|process retryable=true|false raw=...]` and automatically respawns the `doubao-acp` subprocess after an unexpected exit.
 
 > **Compatibility note**: Multica is verified end-to-end today. Other ACP v1 clients (such as T3 Code, Zed, or `acp-ui`) have **not** been tested yet; use `--adapter none` to run the bare ACP v1 runtime without Multica-specific sanitization or bridges, or add a sibling adapter under `adapters/<client>/`.
 
@@ -117,6 +120,14 @@ The Multica-specific protocol logic is cleanly isolated in `adapters/multica/` s
    ```powershell
    scripts\gemini-quota.cmd
    scripts\gemini-quota.cmd --compact
+   ```
+
+5. **Run desktop health check & safe auto-repair** (never touches processes running on the visible `Default` desktop or active Gemini jobs):
+
+   ```powershell
+   scripts\desktop-health.cmd
+   scripts\desktop-health.cmd --target all --repair
+   scripts\desktop-health.cmd --target doubao --restart
    ```
 
 ## Repository Structure

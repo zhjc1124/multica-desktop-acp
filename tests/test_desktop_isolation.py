@@ -5,8 +5,25 @@ import sys
 import unittest
 from pathlib import Path
 
+from unittest import mock
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from desktop_isolation.win32 import IsolatedDesktop, input_desktop_name
+from desktop_isolation.win32 import (
+    IsolatedDesktop,
+    WAIT_OBJECT_0,
+    input_desktop_name,
+    terminate_isolated_processes,
+)
+
+
+def _has_interactive_desktop():
+    if os.name != "nt":
+        return False
+    try:
+        input_desktop_name()
+        return True
+    except OSError:
+        return False
 
 
 @unittest.skipUnless(os.name == "nt", "requires Windows desktops")
@@ -16,6 +33,7 @@ class DesktopIsolationTests(unittest.TestCase):
             with self.subTest(name=name), self.assertRaises(ValueError):
                 IsolatedDesktop(name)
 
+    @unittest.skipUnless(_has_interactive_desktop(), "requires an unlocked interactive Windows desktop")
     def test_process_runs_and_exits_on_isolated_desktop(self):
         original_input = input_desktop_name()
         with IsolatedDesktop("CodexAgentTest") as desktop:
@@ -29,6 +47,7 @@ class DesktopIsolationTests(unittest.TestCase):
             self.assertEqual(desktop.inspect(), [])
         self.assertEqual(input_desktop_name(), original_input)
 
+    @unittest.skipUnless(_has_interactive_desktop(), "requires an unlocked interactive Windows desktop")
     def test_cli_inspect_does_not_require_command_json(self):
         helper = Path(__file__).resolve().parents[1] / "desktop_isolation" / "win32.py"
         completed = subprocess.run(
@@ -41,6 +60,45 @@ class DesktopIsolationTests(unittest.TestCase):
         self.assertEqual(payload["input_desktop"], "Default")
         self.assertIsInstance(payload["windows"], list)
         self.assertIsInstance(payload["default_windows"], list)
+
+    def test_terminate_isolated_refuses_empty_executables(self):
+        with self.assertRaises(ValueError):
+            terminate_isolated_processes("CodexAgentTest", [])
+
+    def test_terminate_isolated_refuses_when_running_on_default_desktop(self):
+        fake_desktop = mock.MagicMock()
+        fake_desktop.__enter__.return_value = fake_desktop
+        fake_desktop.inspect.return_value = [{"pid": 200, "executable": r"C:\Apps\DoubaoWork.exe"}]
+        with mock.patch("desktop_isolation.win32.IsolatedDesktop", return_value=fake_desktop), \
+             mock.patch("desktop_isolation.win32.inspect_desktop_windows", return_value=[{"pid": 100, "executable": r"C:\Apps\DoubaoWork.exe"}]), \
+             mock.patch("desktop_isolation.win32._apis") as mock_apis:
+            res = terminate_isolated_processes("MulticaDoubao", ["DoubaoWork.exe"])
+        self.assertEqual(res["status"], "refused")
+        self.assertEqual(res["reason"], "main_desktop_conflict")
+        self.assertEqual(res["default_pids"], [100])
+        self.assertEqual(res["terminated_pids"], [])
+        mock_apis.assert_not_called()
+
+    def test_terminate_isolated_kills_only_matching_isolated_pids(self):
+        fake_desktop = mock.MagicMock()
+        fake_desktop.__enter__.return_value = fake_desktop
+        fake_desktop.inspect.return_value = [
+            {"pid": 201, "executable": r"C:\Apps\DoubaoWork.exe"},
+            {"pid": 202, "executable": r"C:\Windows\notepad.exe"},
+        ]
+        fake_kernel32 = mock.MagicMock()
+        fake_kernel32.OpenProcess.return_value = 999
+        fake_kernel32.TerminateProcess.return_value = True
+        fake_kernel32.WaitForSingleObject.return_value = WAIT_OBJECT_0
+        with mock.patch("desktop_isolation.win32.IsolatedDesktop", return_value=fake_desktop), \
+             mock.patch("desktop_isolation.win32.inspect_desktop_windows", return_value=[]), \
+             mock.patch("desktop_isolation.win32._apis", return_value=(mock.MagicMock(), fake_kernel32)), \
+             mock.patch("desktop_isolation.win32._process_image", return_value=r"C:\Apps\DoubaoWork.exe"):
+            res = terminate_isolated_processes("MulticaDoubao", ["DoubaoWork.exe", "Doubao.exe"])
+        self.assertEqual(res["status"], "terminated")
+        self.assertEqual(res["terminated_pids"], [201])
+        self.assertEqual(res["failed_pids"], [])
+        fake_kernel32.TerminateProcess.assert_called_once_with(999, 1)
 
 
 if __name__ == "__main__":
