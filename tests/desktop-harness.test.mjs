@@ -1012,6 +1012,14 @@ test("checkGeminiHealth protects busy and main-desktop conflict and repairs unhe
   assert.equal(conflict.repaired, false)
   assert.deepEqual(conflictCalls, ["status"])
 
+  const missingWin = await checkGeminiHealth({
+    repair: false,
+    waitMs: 0,
+    runBridge: async () => ({ status: "error", message: "No Gemini window is present on the isolated desktop. The main desktop will not be accessed." }),
+  })
+  assert.equal(missingWin.status, "unhealthy")
+  assert.equal(missingWin.ok, false)
+
   const repairCalls = []
   let repairedOnce = false
   const repaired = await checkGeminiHealth({

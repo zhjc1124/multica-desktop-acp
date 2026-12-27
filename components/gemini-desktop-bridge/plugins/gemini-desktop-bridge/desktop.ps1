@@ -925,8 +925,8 @@ function Get-ModelOptions([string]$requestedModel) {
         [GeminiNative]::AssertIsolated()
         if ($openedHere) { $pattern.Expand() }
         $entries=@()
-        for($i=0;$i -lt 12 -and !$entries.Count;$i++){
-            Start-Sleep -Milliseconds 150
+        for($i=0;$i -lt 28 -and !$entries.Count;$i++){
+            Start-Sleep -Milliseconds 200
             $entries=@(Read-ModelMenu @(Get-Nodes))
         }
         if (!$entries.Count) { throw 'No supported Gemini model modes were discovered.' }
@@ -934,7 +934,7 @@ function Get-ModelOptions([string]$requestedModel) {
             $matches=@($entries|Where-Object { $_.id -eq $requestedModel -and $_.enabled })
             if ($matches.Count -ne 1) { throw "Requested Gemini model mode '$requestedModel' is unavailable. No prompt was sent." }
             if ($current -ne $requestedModel) { Invoke-Control $matches[0].control }
-            for($i=0;$i -lt 16;$i++){
+            for($i=0;$i -lt 32;$i++){
                 Start-Sleep -Milliseconds 150
                 $nodes=@(Get-Nodes)
                 $selector=Find-ModelSelector $nodes
@@ -1235,27 +1235,45 @@ function Submit-Prompt([string]$prompt, [string]$mode, [string]$requestedModel, 
             }
         }
     } else {
+        if (!(Find-Composer $nodes)) {
+            $dismissBtn = Find-Named $nodes @('完成', 'Done') $types::Button
+            if ($dismissBtn) {
+                [GeminiNative]::AssertIsolated()
+                Invoke-Control $dismissBtn
+                Start-Sleep -Milliseconds 350
+                $nodes = @(Get-Nodes)
+            }
+        }
         $newChat = Find-Named $nodes $newNames $types::Hyperlink
         if (!$newChat) { throw 'New chat control not found. Open the main Gemini window.' }
         $previousUrl = (Get-Conversation $nodes).conversation
         Invoke-Control $newChat
         $buttonNames = if ($mode -eq 'task') { @('任务', 'Tasks', 'Task') } else { @('对话', 'Chat') }
         $toggleButton = $null
-        for ($i = 0; $i -lt 24; $i++) {
-            Start-Sleep -Milliseconds 120
+        for ($i = 0; $i -lt 40; $i++) {
+            Start-Sleep -Milliseconds 250
             $nodes = @(Get-Nodes)
             if (Get-Confirmation $nodes) { throw 'Gemini is awaiting confirmation.' }
             $toggleButton = Find-Named $nodes $buttonNames $types::Button
             $edit = Find-Composer $nodes
             $oldQuery = Get-LatestQuery $nodes
             if ($toggleButton -and $edit -and (Is-Blank $edit) -and !$oldQuery) { break }
+            if ($i -eq 12) {
+                $retryNew = Find-Named $nodes $newNames $types::Hyperlink
+                if ($retryNew) {
+                    try {
+                        [GeminiNative]::AssertIsolated()
+                        Invoke-Control $retryNew
+                    } catch {}
+                }
+            }
             $toggleButton = $null
         }
         if (!$toggleButton) { throw "A fresh Gemini $mode conversation could not be verified. No prompt was sent." }
         # Fresh views may expose the mode control before its toggle is usable.
         # Re-read its state after each attempt. Never toggle an already-selected mode.
         $modeVerified=$false
-        for($i=0;$i -lt 4;$i++){
+        for($i=0;$i -lt 8;$i++){
             $nodes=@(Get-Nodes)
             if (Get-Confirmation $nodes) { throw 'Gemini is awaiting confirmation.' }
             $toggleButton=Find-Named $nodes $buttonNames $types::Button
@@ -1561,8 +1579,28 @@ function Get-QuotaInfo {
     } finally {
         if ($navigated) {
             try {
-                $doneBtn = Find-Named @(Get-Nodes) @('完成', 'Done') $types::Button
-                if ($doneBtn) { Invoke-Control $doneBtn }
+                # Only click the Usage limits Done/Back control — never a window Close button.
+                $doneBtn = Find-Named @(Get-Nodes) @('完成', 'Done', '返回', 'Back') $types::Button
+                if ($doneBtn) {
+                    [GeminiNative]::AssertIsolated()
+                    Invoke-Control $doneBtn
+                }
+                $composer = $null
+                for ($i = 0; $i -lt 12 -and !$composer; $i++) {
+                    Start-Sleep -Milliseconds 250
+                    $composer = Find-Composer @(Get-Nodes)
+                }
+                if (!$composer) {
+                    $newChatBtn = Find-Named @(Get-Nodes) @('发起新对话', 'New chat') $types::Hyperlink
+                    if ($newChatBtn) {
+                        [GeminiNative]::AssertIsolated()
+                        Invoke-Control $newChatBtn
+                        for ($i = 0; $i -lt 8 -and !$composer; $i++) {
+                            Start-Sleep -Milliseconds 250
+                            $composer = Find-Composer @(Get-Nodes)
+                        }
+                    }
+                }
             } catch {}
         }
     }

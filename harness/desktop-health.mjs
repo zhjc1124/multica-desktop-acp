@@ -138,7 +138,7 @@ export async function checkGeminiHealth({
     if (rawStatus === "needs_login" || rawStatus === "authorization_pending") {
       return { status: rawStatus, ok: false, detail: msg || rawStatus, action_needed: "login" }
     }
-    if (/main desktop/i.test(msg)) {
+    if (/Gemini is open on the main desktop|main desktop conflict|close that instance/i.test(msg)) {
       return { status: "main_desktop_conflict", ok: false, detail: msg, action_needed: "close_main_desktop" }
     }
     return { status: "unhealthy", ok: false, detail: msg || rawStatus, action_needed: "restart" }
