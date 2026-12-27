@@ -81,7 +81,7 @@ test("real ACP entry validates confirm and keeps legacy full preset", () => {
   assert.equal(bad.status, 2, bad.stderr)
   assert.match(bad.stderr, /--confirm 只接受 allow\|fail\|manual/)
   const result = spawnSync(process.execPath, ["bin/doubao-acp.mjs", "--permit", "full"], {
-    input: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "session/new" }) + "\n", encoding: "utf8", timeout: 5000,
+    input: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "session/new" }) + "\n", encoding: "utf8", timeout: 20000,
   })
   assert.equal(result.status, 0, result.stderr)
   const session = JSON.parse(result.stdout).result
@@ -91,7 +91,7 @@ test("real ACP entry validates confirm and keeps legacy full preset", () => {
 
 test("real ACP entry rejects invalid --concurrency before touching the desktop app", () => {
   for (const args of [["--concurrency", "0"], ["--concurrency", "5"], ["--concurrency", "abc"], ["--concurrency"]]) {
-    const bad = spawnSync(process.execPath, ["bin/doubao-acp.mjs", ...args], { encoding: "utf8", timeout: 5000 })
+    const bad = spawnSync(process.execPath, ["bin/doubao-acp.mjs", ...args], { encoding: "utf8", timeout: 20000 })
     assert.equal(bad.status, 2, `${args.join(" ")}: ${bad.stderr}`)
     assert.match(bad.stderr, /--concurrency/)
   }

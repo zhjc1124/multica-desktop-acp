@@ -4,7 +4,7 @@ import fs from "node:fs"
 
 test("reusable skill has frontmatter and an existing harness entry", () => {
   const skill = fs.readFileSync(new URL("../skills/doubao-work/SKILL.md", import.meta.url), "utf8")
-  assert.match(skill, /^---\nname: doubao-work\ndescription: [^\n]+\n---/)
+  assert.match(skill, /^---\r?\nname: doubao-work\r?\ndescription: [^\r\n]+\r?\n---/)
   assert.match(skill, /bin\/doubao-harness\.mjs/)
   assert.equal(fs.existsSync(new URL("../bin/doubao-harness.mjs", import.meta.url)), true)
 })
