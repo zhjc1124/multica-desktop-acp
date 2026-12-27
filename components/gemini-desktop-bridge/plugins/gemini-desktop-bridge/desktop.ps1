@@ -1090,25 +1090,40 @@ function Submit-FolderPickerDialog([IntPtr]$dialogHandle, [string]$path) {
 function Add-TaskFolder([string]$path) {
     # Always remove previously attached folder chip(s) so switching folders (even with identical basenames) is deterministic.
     Clear-AttachedFolders
-    $nodes = @(Get-Nodes)
-    $folderButton = Find-Named $nodes @('文件夹', 'Folders', 'Folder') $types::Button -OutsideMessages
+    $folderButton = $null
+    for ($attempt = 0; $attempt -lt 24 -and !$folderButton; $attempt++) {
+        if ($attempt -gt 0) { Start-Sleep -Milliseconds 250 }
+        $nodes = @(Get-Nodes)
+        $folderButton = Find-Named $nodes @('文件夹', 'Folders', 'Folder') $types::Button -OutsideMessages
+    }
     if (!$folderButton) { throw 'Gemini Task folder control is unavailable. No prompt was sent.' }
     [GeminiNative]::AssertIsolated()
     Expand-Control $folderButton
+    $addFolderNames = @(
+        '添加新文件夹', '添加新文件夹…', '添加文件夹',
+        'Add new folder', 'Add new folder…', 'Add new folder...', 'Add New Folder…', 'Add folder', 'Add a folder')
     $addFolder = $null
-    for ($attempt = 0; $attempt -lt 20 -and !$addFolder; $attempt++) {
-        Start-Sleep -Milliseconds 75
-        $addFolder = Find-Named @(Get-Nodes) @(
-            '添加新文件夹', '添加新文件夹…', '添加文件夹',
-            'Add new folder', 'Add new folder…', 'Add new folder...', 'Add New Folder…', 'Add folder', 'Add a folder') $types::Button -OutsideMessages
+    for ($attempt = 0; $attempt -lt 32 -and !$addFolder; $attempt++) {
+        Start-Sleep -Milliseconds 150
+        $menuNodes = @(Get-Nodes)
+        $addFolder = Find-Named $menuNodes $addFolderNames $types::Button -OutsideMessages
+        if (!$addFolder -and $attempt -eq 12) {
+            try {
+                $retryFolderBtn = Find-Named $menuNodes @('文件夹', 'Folders', 'Folder') $types::Button -OutsideMessages
+                if ($retryFolderBtn) {
+                    [GeminiNative]::AssertIsolated()
+                    Expand-Control $retryFolderBtn
+                }
+            } catch {}
+        }
     }
     if (!$addFolder) { throw 'Gemini did not expose its Add folder control. No prompt was sent.' }
 
     [GeminiNative]::AssertIsolated()
     Invoke-Control $addFolder
     $dialogHandle = [IntPtr]::Zero
-    for ($attempt = 0; $attempt -lt 48 -and $dialogHandle -eq [IntPtr]::Zero; $attempt++) {
-        Start-Sleep -Milliseconds 75
+    for ($attempt = 0; $attempt -lt 60 -and $dialogHandle -eq [IntPtr]::Zero; $attempt++) {
+        Start-Sleep -Milliseconds 150
         $dialogHandle = [GeminiNative]::FindFolderPickerWindow()
     }
     if ($dialogHandle -eq [IntPtr]::Zero) { throw 'Gemini did not open its Windows directory picker. No prompt was sent.' }
@@ -1116,8 +1131,8 @@ function Add-TaskFolder([string]$path) {
     $attached = $false
     try {
         Submit-FolderPickerDialog $dialogHandle $path
-        for ($attempt = 0; $attempt -lt 64; $attempt++) {
-            Start-Sleep -Milliseconds 75
+        for ($attempt = 0; $attempt -lt 60; $attempt++) {
+            Start-Sleep -Milliseconds 150
             if (Test-FolderAttached @(Get-Nodes) $path) {
                 $attached = $true
                 return
@@ -1388,8 +1403,8 @@ function Submit-Prompt([string]$prompt, [string]$mode, [string]$requestedModel, 
     }
     if (!$valueSet) { throw "Could not write prompt into Gemini composer after retrying: $lastSetError" }
     $send = $null
-    for ($i = 0; $i -lt 20 -and !$send; $i++) {
-        Start-Sleep -Milliseconds 120
+    for ($i = 0; $i -lt 40 -and !$send; $i++) {
+        Start-Sleep -Milliseconds 150
         $nodes = @(Get-Nodes)
         $edit = Find-Composer $nodes
         if ($edit -and (Normalize-Query (Get-Value $edit)) -ceq (Normalize-Query $prompt)) {
@@ -1417,8 +1432,8 @@ function Submit-Prompt([string]$prompt, [string]$mode, [string]$requestedModel, 
     $acknowledged = $false
     $verifiedIdentity = $null
     $timer = [Diagnostics.Stopwatch]::StartNew()
-    for ($i = 0; $i -lt 24; $i++) {
-        Start-Sleep -Milliseconds 120
+    for ($i = 0; $i -lt 48; $i++) {
+        Start-Sleep -Milliseconds 150
         $nodes = @(Get-Nodes)
         if (Get-Confirmation $nodes) { return (@{status='needs_confirmation'; message='Complete the Gemini task onboarding dialog to proceed.'} + $selection) }
         $isNewTurn = if ($reusing) { ((Get-QueryCount $nodes) -gt $priorQueryCount) -and (Query-Matches $nodes $prompt) } else { Query-Matches $nodes $prompt }
