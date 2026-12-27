@@ -49,7 +49,7 @@ The Multica-specific protocol logic is cleanly isolated in `adapters/multica/` s
   - Posts the completed answer back via idempotent `multica issue comment add --content-file --idempotency-key <sha256>`.
 - **Zero-leakage context & env isolation (`adapters/multica/sanitize.mjs`)**: strips Multica chat wrappers, `## On Behalf Of`, `## Session Continuity Notice`, MCP missing notices, CLI action lines, and desktop-clicking Feishu instructions; scrubs all `MULTICA_*` environment variables (keeping only `MULTICA_MODEL`) before spawning desktop apps.
 - **Cross-process dialog reuse**: reuses the underlying Doubao Work / Gemini Desktop conversation across separate ACP processes whenever `chat_session_id` or `issue_id` matches.
-- **Gemini 5h / weekly quota pass-through**: parses quota limit notices into `[GEMINI_QUOTA window=5h|weekly reset_utc8=...]` tags for ledger tracking.
+- **Gemini 5h / weekly quota pass-through**: parses quota limit notices into `[GEMINI_QUOTA window=5h|weekly reset_utc8=...]` tags (with best-effort live `quota` lookup when a failure banner omits the reset timestamp), and provides an active CLI query via `scripts\gemini-quota.cmd` (`--compact` for single-line JSON).
 
 > **Compatibility note**: Multica is verified end-to-end today. Other ACP v1 clients (such as T3 Code, Zed, or `acp-ui`) have **not** been tested yet; use `--adapter none` to run the bare ACP v1 runtime without Multica-specific sanitization or bridges, or add a sibling adapter under `adapters/<client>/`.
 
@@ -110,6 +110,13 @@ The Multica-specific protocol logic is cleanly isolated in `adapters/multica/` s
 
    ```powershell
    node harness\acp-runtime.mjs --driver gemini --adapter none
+   ```
+
+4. **Query Gemini Desktop live 5h / weekly quota** (runs on the isolated desktop and prints normalized `reset_utc8` + `available` JSON):
+
+   ```powershell
+   scripts\gemini-quota.cmd
+   scripts\gemini-quota.cmd --compact
    ```
 
 ## Repository Structure

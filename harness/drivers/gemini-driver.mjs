@@ -126,6 +126,43 @@ export function formatQuotaTag(notice) {
   return `[GEMINI_QUOTA window=${notice.window} reset_utc8=${notice.resetUtc8} raw=${notice.raw}]`
 }
 
+export function buildQuotaSummary(res, now = new Date()) {
+  if (!res || res.status !== "ready") return res
+  const normalizeCycle = (cycle, windowName) => {
+    if (!cycle || typeof cycle !== "object") return null
+    const raw = String(cycle.raw ?? "").trim()
+    const resetRaw = String(cycle.reset_raw ?? "").trim()
+    const parsed = parseGeminiQuotaNotice(raw || resetRaw, now)
+    const usedPercent = typeof cycle.used_percent === "number" ? cycle.used_percent : (parsed?.usedPercent ?? null)
+    const resetUtc8 = parsed?.resetUtc8 ?? "unknown"
+    const exhausted = usedPercent !== null && usedPercent >= 100
+    return {
+      ...cycle,
+      used_percent: usedPercent,
+      reset_raw: resetRaw,
+      reset_utc8: resetUtc8,
+      raw,
+      exhausted,
+      tag: formatQuotaTag({
+        window: windowName,
+        usedPercent,
+        resetUtc8,
+        raw: (raw || resetRaw || `${windowName} ${usedPercent ?? "?"}%`).replace(/\s+/g, " ").slice(0, 180),
+      }),
+    }
+  }
+  const fiveHour = normalizeCycle(res.five_hour, "5h")
+  const weekly = normalizeCycle(res.weekly, "weekly")
+  const exhaustedCycles = [weekly, fiveHour].filter((c) => c?.exhausted)
+  return {
+    ...res,
+    five_hour: fiveHour ? (({ tag, ...rest }) => rest)(fiveHour) : null,
+    weekly: weekly ? (({ tag, ...rest }) => rest)(weekly) : null,
+    available: exhaustedCycles.length === 0,
+    quota_tags: exhaustedCycles.map((c) => c.tag),
+  }
+}
+
 function sleep(ms, signal) {
   return new Promise((resolve) => {
     if (signal?.aborted) return resolve()
@@ -369,7 +406,27 @@ export function createGeminiDriver({
         }
         if (state?.status !== "completed") {
           const detail = state?.quota_notice || state?.message || state?.reason || state?.status || "unknown"
-          const parsed = parseGeminiQuotaNotice(String(detail))
+          let parsed = parseGeminiQuotaNotice(String(detail))
+          if (parsed && (parsed.resetUtc8 === "unknown" || parsed.window === "unknown")) {
+            const quotaRes = await callBridge(["quota"], { timeoutMs: 25000 }).catch(() => null)
+            if (quotaRes?.status === "ready") {
+              const summary = buildQuotaSummary(quotaRes)
+              const candidate =
+                summary.weekly?.exhausted ? { window: "weekly", cycle: summary.weekly }
+                  : summary.five_hour?.exhausted ? { window: "5h", cycle: summary.five_hour }
+                    : summary.weekly?.reset_utc8 && summary.weekly.reset_utc8 !== "unknown" ? { window: "weekly", cycle: summary.weekly }
+                      : summary.five_hour?.reset_utc8 && summary.five_hour.reset_utc8 !== "unknown" ? { window: "5h", cycle: summary.five_hour }
+                        : null
+              if (candidate) {
+                parsed = {
+                  window: parsed.window !== "unknown" ? parsed.window : candidate.window,
+                  usedPercent: candidate.cycle.used_percent ?? parsed.usedPercent,
+                  resetUtc8: candidate.cycle.reset_utc8 !== "unknown" ? candidate.cycle.reset_utc8 : parsed.resetUtc8,
+                  raw: candidate.cycle.raw || parsed.raw,
+                }
+              }
+            }
+          }
           const suffix = parsed ? ` ${formatQuotaTag(parsed)}` : ""
           if (parsed) log(formatQuotaTag(parsed))
           throw new Error(`Gemini task ended without a completed answer: ${detail}${suffix}`)
@@ -386,14 +443,7 @@ export function createGeminiDriver({
     },
     async getQuota() {
       const res = await callBridge(["quota"], { timeoutMs: 30000 })
-      if (res?.status !== "ready") return res
-      const fiveHour = res.five_hour ? parseGeminiQuotaNotice(res.five_hour.raw || "") : null
-      const weekly = res.weekly ? parseGeminiQuotaNotice(res.weekly.raw || "") : null
-      return {
-        ...res,
-        five_hour: res.five_hour ? { ...res.five_hour, reset_utc8: fiveHour?.resetUtc8 ?? "unknown" } : null,
-        weekly: res.weekly ? { ...res.weekly, reset_utc8: weekly?.resetUtc8 ?? "unknown" } : null,
-      }
+      return buildQuotaSummary(res)
     },
     async cancel({ sessionId }) {
       const jobId = activeJobs.get(sessionId)

@@ -1465,7 +1465,30 @@ function Get-QuotaInfo {
     if ($existing -and !(Is-Blank $existing)) { return @{status='busy'; reason='unsent_draft'; message='Gemini has an unsent draft; cannot open Usage limits.'} }
 
     $navigated = $false
-    $settings = Find-Named $nodes @('设置', 'Settings') $types::Button -OutsideMessages
+    $openedSidebar = $false
+    $settings = $null
+    for ($i = 0; $i -lt 10 -and !$settings; $i++) {
+        if ($i -gt 0) {
+            Start-Sleep -Milliseconds 300
+            $nodes = @(Get-Nodes)
+        }
+        $settings = Find-Named $nodes @('设置', 'Settings') $types::Button -OutsideMessages
+    }
+    if (!$settings) {
+        $sidebarToggle = Find-Named $nodes @('打开边栏', '打开侧边栏', '展开边栏', 'Open sidebar', 'Expand sidebar', 'Navigation menu', '主菜单') $types::Button -OutsideMessages
+        if ($sidebarToggle) {
+            try {
+                [GeminiNative]::AssertIsolated()
+                Invoke-Control $sidebarToggle
+                $openedSidebar = $true
+                for ($i = 0; $i -lt 8 -and !$settings; $i++) {
+                    Start-Sleep -Milliseconds 250
+                    $nodes = @(Get-Nodes)
+                    $settings = Find-Named $nodes @('设置', 'Settings') $types::Button -OutsideMessages
+                }
+            } catch {}
+        }
+    }
     if (!$settings) { return @{status='unavailable'; reason='settings_not_found'; message='Gemini Settings control not found.'} }
     try {
         [GeminiNative]::AssertIsolated()

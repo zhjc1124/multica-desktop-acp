@@ -49,7 +49,7 @@ flowchart TD
   - 仅在执行成功且未取消时，通过幂等 `multica issue comment add --content-file --idempotency-key <sha256>` 自动回帖。
 - **零泄露上下文与环境隔离（`adapters/multica/sanitize.mjs`）**：剥离聊天包装头、`## On Behalf Of`、`## Session Continuity Notice`、MCP 缺失提示、所有 `multica` CLI 行及飞书桌面点击指令；向子进程传递环境前剔除 `MULTICA_*`（仅保留 `MULTICA_MODEL`）。
 - **跨进程对话框复用**：按 `chat_session_id` / `issue_id` 持久化绑定底层对话，多次唤醒尽量复用同一上下文窗口。
-- **Gemini 5 小时 / 周限额透传**：解析额度提示并附带 `[GEMINI_QUOTA window=5h|weekly reset_utc8=...]` 供上层额度台账更新。
+- **Gemini 5 小时 / 周限额透传**：解析额度提示并附带 `[GEMINI_QUOTA window=5h|weekly reset_utc8=...]`（当报错文本缺少重置时间时自动兜底调用 `quota` 补齐精确时间戳），同时提供 `scripts\gemini-quota.cmd`（支持 `--compact`）主动查询实时 5h/周用量与重置时间。
 
 > **兼容性说明**：当前已完整端到端验证的客户端是 **Multica**。T3 Code / Zed / `acp-ui` 等其他 ACP v1 客户端**尚未实测**；如需接入，可用 `--adapter none` 启动无 Multica 逻辑的纯净 ACP Runtime，或在 `adapters/<client>/` 下新增对应适配模块。
 
@@ -110,6 +110,13 @@ flowchart TD
 
    ```powershell
    node harness\acp-runtime.mjs --driver gemini --adapter none
+   ```
+
+4. **主动查询 Gemini Desktop 实时 5 小时 / 周额度**（在隔离桌面读取，返回标准化 `reset_utc8` 与 `available` JSON）：
+
+   ```powershell
+   scripts\gemini-quota.cmd
+   scripts\gemini-quota.cmd --compact
    ```
 
 ## 目录结构

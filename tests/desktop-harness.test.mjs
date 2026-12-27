@@ -6,7 +6,7 @@ import path from "node:path"
 import { EventEmitter } from "node:events"
 import { PassThrough } from "node:stream"
 import { createDesktopHarness, sanitizeDesktopPrompt, scrubMulticaEnv } from "../harness/desktop-harness.mjs"
-import { createGeminiDriver, parseGeminiQuotaNotice, formatQuotaTag, resolveGeminiFolder } from "../harness/drivers/gemini-driver.mjs"
+import { createGeminiDriver, parseGeminiQuotaNotice, formatQuotaTag, buildQuotaSummary, resolveGeminiFolder } from "../harness/drivers/gemini-driver.mjs"
 import { createDoubaoDriver } from "../harness/drivers/doubao-driver.mjs"
 import { parseRuntimeArgs, buildDoubaoArgs } from "../harness/acp-runtime.mjs"
 import {
@@ -844,4 +844,62 @@ test("chat mode stays zero-CLI for casual chat and expands KB/mentions/skills on
   assert.match(seenPrompt, /去 AI 味改写准则：说人话/)
   assert.doesNotMatch(seenPrompt, /内部额度台账/)
   assert.equal(cliCalls.some((c) => c[0] === "issue" && c[1] === "comment" && c[2] === "add"), false)
+})
+
+test("buildQuotaSummary computes availability and quota tags for 5h and weekly cycles", () => {
+  const now = new Date("2026-12-27T16:10:00Z") // 2026-12-28 00:10 UTC+8
+  const healthy = buildQuotaSummary({
+    status: "ready",
+    plan: "PRO",
+    five_hour: { used_percent: 0, reset_raw: "3:20", raw: "当前用量已使用 0%重置时间：3:20" },
+    weekly: { used_percent: 18, reset_raw: "12月29日15:20", raw: "每周限额重置时间：12月29日15:20已使用 18%" },
+  }, now)
+  assert.equal(healthy.available, true)
+  assert.deepEqual(healthy.quota_tags, [])
+  assert.equal(healthy.five_hour.reset_utc8, "2026-12-28 03:20")
+  assert.equal(healthy.weekly.reset_utc8, "2026-12-29 15:20")
+
+  const exhausted = buildQuotaSummary({
+    status: "ready",
+    plan: "PRO",
+    five_hour: { used_percent: 100, reset_raw: "3:20", raw: "当前用量已使用 100%重置时间：3:20" },
+    weekly: { used_percent: 45, reset_raw: "12月29日15:20", raw: "每周限额重置时间：12月29日15:20已使用 45%" },
+  }, now)
+  assert.equal(exhausted.available, false)
+  assert.equal(exhausted.five_hour.exhausted, true)
+  assert.equal(exhausted.weekly.exhausted, false)
+  assert.equal(exhausted.quota_tags.length, 1)
+  assert.match(exhausted.quota_tags[0], /^\[GEMINI_QUOTA window=5h reset_utc8=2026-12-28 03:20 /)
+})
+
+test("gemini driver enriches quota errors missing reset time via best-effort quota lookup", async (t) => {
+  const dir = makeTempDir(t)
+  const calls = []
+  const driver = createGeminiDriver({
+    pollIntervalMs: 5,
+    workDir: dir,
+    runBridge: async (args) => {
+      calls.push(args)
+      if (args[0] === "task") return { job_id: "gd-q1", status: "running" }
+      if (args[0] === "get") return { job_id: "gd-q1", status: "failed", message: "Usage limit reached" }
+      if (args[0] === "quota") {
+        return {
+          status: "ready",
+          plan: "PRO",
+          five_hour: { used_percent: 100, reset_raw: "3:20", raw: "当前用量已使用 100%重置时间：3:20" },
+          weekly: { used_percent: 20, reset_raw: "12月29日15:20", raw: "每周限额重置时间：12月29日15:20已使用 20%" },
+        }
+      }
+      throw new Error(`unexpected call: ${args.join(" ")}`)
+    },
+  })
+  const session = await driver.createSession()
+  await assert.rejects(
+    () => driver.runTurn({ sessionId: "sq1", session, prompt: "hi", cwd: dir, signal: new AbortController().signal }),
+    (err) => {
+      assert.match(err.message, /\[GEMINI_QUOTA window=5h reset_utc8=\d{4}-\d{2}-\d{2} 03:20/)
+      return true
+    },
+  )
+  assert.equal(calls.some((c) => c[0] === "quota"), true)
 })
