@@ -3,8 +3,9 @@
 `multica-desktop-acp` builds on and credits the following MIT-licensed upstream projects, now integrated with Windows desktop isolation and Multica ACP harness enhancements:
 
 1. **`@magpie-community/opencode-doubao-work-auth` (via `components/doubao-acp`)**
+   - Upstream: https://github.com/magpie-community/plugins/tree/main/packages/doubao-work
    - License: MIT License
-   - Upstream sources and provenance are preserved in `components/doubao-acp/LICENSE`, `components/doubao-acp/NOTICE.md`, and `components/doubao-acp/reference/doubao-work-source/`.
+   - Provenance and attribution are preserved in `components/doubao-acp/LICENSE` and `components/doubao-acp/NOTICE.md`.
    - Enhancements in this repository: Win32 isolated desktop launch (`desktop_isolation/win32.py`), per-turn `workId` cross-process dialog reuse, reduced CDP wait latency, and clean `local` mode defaults (`--mode local --project multica --permit full`).
 
 2. **`Uderwood-TZ/gemini-desktop-bridge` (via `components/gemini-desktop-bridge`)**

@@ -178,9 +178,8 @@ idle（从未见运行态且无变化）/ total → 兜底（默认 10 分钟 / 
 | `src/hidewin.mjs` | 窗口最小化/任务栏隐藏（Win32，**默认关闭**，`DOUBAO_HIDE_WINDOW=1` 开启；Electron 上不稳定） |
 | `src/cdp.mjs` | CDP 底座（App/Page/targets，源自原项目） |
 | `src/openai.mjs` `src/server.mjs` `bin/doubaowork.mjs` | 原项目的 OpenAI 兼容 HTTP API（保留，与本 ACP 层独立）。HTTP 服务需要 Bearer token 鉴权：`serve` 自动生成并打印，`DOUBAO_HTTP_TOKEN` 可固定 |
-| `reference/doubao-work-source/` | 原项目源码存档（学习参考） |
 | `docs/` | ACP-ADAPTER（适配器细节）、PRINCIPLE（原理逆向）、REPLICATION（复刻记录） |
-| `scripts/` | 诊断/自检工具（`doctor` 见 `bin/doubaowork.mjs`、窗口就绪、busy 探测、并发、权限枚举、IndexedDB 探针、多页面并行…）；历史一次性探针已归档到 `scripts/archive/` |
+| `scripts/` | 诊断/自检工具（`doctor` 见 `bin/doubaowork.mjs`、窗口就绪、并发、权限设置、冒烟脚本等） |
 
 ---
 
@@ -191,7 +190,7 @@ idle（从未见运行态且无变化）/ total → 兜底（默认 10 分钟 / 
 | 单窗口并发 | 豆包一个输入区，**串行是常态**；锁保证不互踩，队列等待别当常态 |
 | 冷启动登录竞态 | 窗口拉起后 webview 加载期 `signedIn=false`（假阴性）→ 适配器轮询最多 60s 才判定 |
 | 服务端限流 | 重任务可能数分钟无正文（工具调用中）→ busy 判活已处理；极端时整体变慢，等恢复 |
-| 页面结构变更 | 豆包升级改 `data-testid` 会破坏选择器 → 先跑 `doubaowork doctor` 定位；历史探针在 `scripts/archive/` |
+| 页面结构变更 | 豆包升级改 `data-testid` 会破坏选择器 → 先跑 `doubaowork doctor` 定位 |
 | 147.0.7727.149 结构 | 模式按钮从 `chat_input_action_mode` 挪进 `config-action-toolbar`（读作「云端运行 / 本地运行」，菜单项「在云端运行 / 在本地电脑运行」）；模型菜单 20 项全部带 `aria-haspopup="menu"`（每项下挂「推理强度」子菜单），且不再有「自动」，改为「轻快 / 均衡 / 深入」档位 |
 | `brief_list` 冷读慢 | 刚切过任务/长时间空闲后，第一次 `brief_list` 实测可达 ~37s（之后 0.5–1.5s）；请求自带 15s 超时 + 1 次重试，冷读超时会让 `doctor` 的 `model-list` 判败一次，重跑即恢复 |
 | 长提示词 | 数千字提示词依赖输入框 `fill`，超长请分段或让客户端拆任务（`flatten` 默认 8 万字符预算，超限丢最旧轮次） |
@@ -201,6 +200,6 @@ idle（从未见运行态且无变化）/ total → 兜底（默认 10 分钟 / 
 
 ## 10. 来源与许可
 
-- 移植自 [@magpie-community/opencode-doubao-work-auth](https://www.npmjs.com/package/@magpie-community/opencode-doubao-work-auth)（MIT）——CDP 底座与 OpenAI API 层保留原设计，原源码存档在 `reference/`
+- 移植自 [@magpie-community/opencode-doubao-work-auth (`packages/doubao-work`)](https://github.com/magpie-community/plugins/tree/main/packages/doubao-work)（MIT）——CDP 底座与 OpenAI API 层保留原设计
 - 本扩展部分同样以 **MIT** 发布（见 `NOTICE.md`）
-- 非字节官方产品；豆包工作客户端的字体会说话——升级可能破坏选择器，`scripts/probe-*.mjs` 是你的朋友
+- 非字节官方产品；豆包工作客户端升级可能破坏选择器，可用 `doubaowork doctor` 定位

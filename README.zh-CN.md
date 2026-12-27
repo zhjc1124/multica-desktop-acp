@@ -4,7 +4,7 @@
 
 **通过 ACP v1 将 [Multica](https://github.com/multica-ai/multica) 接入 Windows 上的「豆包工作（Doubao Work）」和「Gemini Desktop」——全程运行在不可见的 Win32 隔离桌面中，不抢前台焦点、不污染剪贴板，支持完整的聊天/工单闭环与模块化协议适配层。**
 
-本项目参考并基于 [`@magpie-community/opencode-doubao-work-auth`](https://github.com/magpie-community)（MIT）与 [`Uderwood-TZ/gemini-desktop-bridge`](https://github.com/Uderwood-TZ/gemini-desktop-bridge)（MIT）二次开发与整合。
+本项目参考并基于 [`@magpie-community/opencode-doubao-work-auth`（`packages/doubao-work`）](https://github.com/magpie-community/plugins/tree/main/packages/doubao-work)（MIT）与 [`Uderwood-TZ/gemini-desktop-bridge`](https://github.com/Uderwood-TZ/gemini-desktop-bridge)（MIT）二次开发与整合。
 
 ## 架构图
 
@@ -142,7 +142,7 @@ py -3 -m unittest discover -s components/gemini-desktop-bridge/tests -v
 ## 致谢与开源协议
 
 本项目基于以下 MIT 协议开源项目二次开发与整合：
-- **`@magpie-community/opencode-doubao-work-auth`**（MIT，来源记录见 `components/doubao-acp/NOTICE.md`）
+- **[`@magpie-community/opencode-doubao-work-auth`（`packages/doubao-work`）](https://github.com/magpie-community/plugins/tree/main/packages/doubao-work)**（MIT，来源记录见 `components/doubao-acp/NOTICE.md`）
 - **[`Uderwood-TZ/gemini-desktop-bridge`](https://github.com/Uderwood-TZ/gemini-desktop-bridge)**（MIT）
 
 采用 [MIT License](LICENSE) 发布，完整第三方说明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

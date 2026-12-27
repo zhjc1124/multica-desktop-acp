@@ -4,7 +4,7 @@
 
 **Connect [Multica](https://github.com/multica-ai/multica) to Doubao Work (豆包工作) and Gemini Desktop on Windows via ACP v1 — running silently on invisible Win32 isolated desktops with zero focus stealing, full Chat/Issue closed-loop support, and a modular protocol adapter layer.**
 
-Built with reference to [`@magpie-community/opencode-doubao-work-auth`](https://github.com/magpie-community) (MIT) and [`Uderwood-TZ/gemini-desktop-bridge`](https://github.com/Uderwood-TZ/gemini-desktop-bridge) (MIT).
+Built with reference to [`@magpie-community/opencode-doubao-work-auth` (`packages/doubao-work`)](https://github.com/magpie-community/plugins/tree/main/packages/doubao-work) (MIT) and [`Uderwood-TZ/gemini-desktop-bridge`](https://github.com/Uderwood-TZ/gemini-desktop-bridge) (MIT).
 
 ## Architecture
 
@@ -142,7 +142,7 @@ py -3 -m unittest discover -s components/gemini-desktop-bridge/tests -v
 ## Credits & License
 
 This repository builds directly on the MIT-licensed work of:
-- **`@magpie-community/opencode-doubao-work-auth`** (MIT, upstream provenance in `components/doubao-acp/NOTICE.md`)
+- **[`@magpie-community/opencode-doubao-work-auth` (`packages/doubao-work`)](https://github.com/magpie-community/plugins/tree/main/packages/doubao-work)** (MIT, upstream provenance in `components/doubao-acp/NOTICE.md`)
 - **[`Uderwood-TZ/gemini-desktop-bridge`](https://github.com/Uderwood-TZ/gemini-desktop-bridge)** (MIT)
 
 Released under the [MIT License](LICENSE). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for details and upstream attribution.

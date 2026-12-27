@@ -15,7 +15,7 @@
 | `doubao-work.test.mjs`、`jsoncall.test.mjs` | `test/*.test.mjs` | **新增**离线测试（含从 `jsoncall.test.mjs` 移植的用例） |
 | `README.md` | `README.md` + `docs/` | 重写为本复刻的中文说明与原理剖析 |
 
-> 本复刻保留了上游 `reference/doubao-work-source/` 全文，方便逐行对照；许可见 `NOTICE.md`。
+> 上游来源：https://github.com/magpie-community/plugins/tree/main/packages/doubao-work （MIT，许可见 `NOTICE.md`）。
 
 ## 2. 复刻了哪些能力
 

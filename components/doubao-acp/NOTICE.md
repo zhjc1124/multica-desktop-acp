@@ -5,9 +5,8 @@
 ## 上游
 
 - 包名：`@magpie-community/opencode-doubao-work-auth`（version 0.1.22）
-- 仓库：https://github.com/magpie-community/plugins ，目录 `packages/doubao-work/`
+- 仓库：https://github.com/magpie-community/plugins/tree/main/packages/doubao-work
 - 许可：MIT License
-- 原始文件（已下载到 `reference/doubao-work-source/`，随本仓库保留以便对照）
 
 ## 本复刻的构成
 
