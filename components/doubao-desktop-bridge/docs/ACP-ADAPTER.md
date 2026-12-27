@@ -22,7 +22,7 @@
 - **Executable**：`node`（若不在 PATH，填 node 绝对路径，例如 `C:\Program Files\nodejs\node.exe`；或本机 DSH 自带 node）
 - **Arguments（每行一个，字面量，不展开 shell）**：
   ```
-  `C:\path\to\multica-desktop-acp\components\doubao-acp\bin\doubao-acp.mjs`
+  `C:\path\to\multica-desktop-acp\components\doubao-desktop-bridge\bin\doubao-acp.mjs`
   --mode
   local
   --project
@@ -82,7 +82,7 @@ Multica 内置 31 款工具没有豆包，但支持**自定义 runtime profile**
 1. **wrapper**（`command` 字段不支持 shell，复杂参数放进 `.cmd`）——存为 `C:\Users\<you>\.local\bin\doubao-acp.cmd`：
    ```bat
    @echo off
-   "C:\Program Files\nodejs\node.exe" "C:\path\to\multica-desktop-acp\components\doubao-acp\bin\doubao-acp.mjs" --permit full --model glm-5.4 %*
+   "C:\Program Files\nodejs\node.exe" "C:\path\to\multica-desktop-acp\components\doubao-desktop-bridge\bin\doubao-acp.mjs" --permit full --model glm-5.4 %*
    ```
    > 不写死 `--project`/`--cwd`：Multica 的 run 目录会经 `session/new` 的 `cwd` 传入自动匹配。
 2. **建 profile**（本机 Multica CLI 0.13.0 实测）：

@@ -4,7 +4,7 @@
 
 **Connect [Multica](https://github.com/multica-ai/multica) to Doubao Work (豆包工作) and Gemini Desktop on Windows via ACP v1 — running silently on invisible Win32 isolated desktops with zero focus stealing, full Chat/Issue closed-loop support, and a modular protocol adapter layer.**
 
-Built with reference to [`@magpie-community/opencode-doubao-work-auth` (`packages/doubao-work`)](https://github.com/magpie-community/plugins/tree/main/packages/doubao-work) (MIT) and [`Uderwood-TZ/gemini-desktop-bridge`](https://github.com/Uderwood-TZ/gemini-desktop-bridge) (MIT).
+Built with reference to [`magpie-community/plugins` (`packages/doubao-work`)](https://github.com/magpie-community/plugins/tree/main/packages/doubao-work) (MIT) and [`Uderwood-TZ/gemini-desktop-bridge`](https://github.com/Uderwood-TZ/gemini-desktop-bridge) (MIT).
 
 ## Architecture
 
@@ -29,7 +29,7 @@ flowchart TD
     H --> X["Doubao Driver (harness/drivers/doubao-driver.mjs)"]
     H --> Y["Gemini Driver (harness/drivers/gemini-driver.mjs)"]
 
-    X --> X1["components/doubao-acp (CDP)"]
+    X --> X1["components/doubao-desktop-bridge (CDP)"]
     X1 --> X2["Doubao Work Desktop (Win32 Isolated Desktop)"]
 
     Y --> Y1["components/gemini-desktop-bridge (UIA)"]
@@ -56,7 +56,7 @@ The Multica-specific protocol logic is cleanly isolated in `adapters/multica/` s
 ## Supported Desktop Apps
 
 ### 1. Doubao Work (`--driver doubao`)
-- **Transport**: Chrome DevTools Protocol (CDP) via `components/doubao-acp`.
+- **Transport**: Chrome DevTools Protocol (CDP) via `components/doubao-desktop-bridge`.
 - **Desktop isolation**: launches on an invisible non-input Win32 desktop (`MulticaDoubao`) via `desktop_isolation/win32.py`.
 - **Defaults**: `--mode local --project multica --permit full --on-resume-missing recreate`, supporting per-turn `workId` dialog reuse.
 - **Multi-model ready**: supports selecting Doubao Work models such as `kimi-k3.1-pro-fast`, `minimax-m4-fast`, `glm-5.4`, `qwen-4-max`, etc.
@@ -123,7 +123,7 @@ multica-desktop-acp/
 │   └── drivers/                      # Doubao (CDP) & Gemini (UIA) drivers
 ├── desktop_isolation/win32.py        # Non-input Win32 isolated desktop launcher & inspector
 ├── components/
-│   ├── doubao-acp/                   # Integrated Doubao Work CDP/ACP driver (MIT)
+│   ├── doubao-desktop-bridge/        # Integrated Doubao Work CDP/ACP driver (MIT)
 │   └── gemini-desktop-bridge/        # Integrated Gemini Desktop UIA bridge (MIT)
 ├── config/multica-bridge.example.json
 ├── scripts/                          # Windows .cmd launchers for Multica runtime profiles
@@ -134,7 +134,7 @@ multica-desktop-acp/
 
 ```powershell
 npm test
-node --test components/doubao-acp/test/cdp-launch.test.mjs components/doubao-acp/test/prompt-hygiene.test.mjs
+node --test components/doubao-desktop-bridge/test/cdp-launch.test.mjs components/doubao-desktop-bridge/test/prompt-hygiene.test.mjs
 py -3 -m unittest discover -s tests -v
 py -3 -m unittest discover -s components/gemini-desktop-bridge/tests -v
 ```
@@ -142,7 +142,7 @@ py -3 -m unittest discover -s components/gemini-desktop-bridge/tests -v
 ## Credits & License
 
 This repository builds directly on the MIT-licensed work of:
-- **[`@magpie-community/opencode-doubao-work-auth` (`packages/doubao-work`)](https://github.com/magpie-community/plugins/tree/main/packages/doubao-work)** (MIT, upstream provenance in `components/doubao-acp/NOTICE.md`)
+- **[`magpie-community/plugins` (`packages/doubao-work`)](https://github.com/magpie-community/plugins/tree/main/packages/doubao-work)** (MIT, upstream provenance in `components/doubao-desktop-bridge/NOTICE.md`)
 - **[`Uderwood-TZ/gemini-desktop-bridge`](https://github.com/Uderwood-TZ/gemini-desktop-bridge)** (MIT)
 
 Released under the [MIT License](LICENSE). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for details and upstream attribution.

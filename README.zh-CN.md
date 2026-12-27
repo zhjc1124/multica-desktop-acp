@@ -4,7 +4,7 @@
 
 **通过 ACP v1 将 [Multica](https://github.com/multica-ai/multica) 接入 Windows 上的「豆包工作（Doubao Work）」和「Gemini Desktop」——全程运行在不可见的 Win32 隔离桌面中，不抢前台焦点、不污染剪贴板，支持完整的聊天/工单闭环与模块化协议适配层。**
 
-本项目参考并基于 [`@magpie-community/opencode-doubao-work-auth`（`packages/doubao-work`）](https://github.com/magpie-community/plugins/tree/main/packages/doubao-work)（MIT）与 [`Uderwood-TZ/gemini-desktop-bridge`](https://github.com/Uderwood-TZ/gemini-desktop-bridge)（MIT）二次开发与整合。
+本项目参考并基于 [`magpie-community/plugins`（`packages/doubao-work`）](https://github.com/magpie-community/plugins/tree/main/packages/doubao-work)（MIT）与 [`Uderwood-TZ/gemini-desktop-bridge`](https://github.com/Uderwood-TZ/gemini-desktop-bridge)（MIT）二次开发与整合。
 
 ## 架构图
 
@@ -29,7 +29,7 @@ flowchart TD
     H --> X["Doubao Driver (harness/drivers/doubao-driver.mjs)"]
     H --> Y["Gemini Driver (harness/drivers/gemini-driver.mjs)"]
 
-    X --> X1["components/doubao-acp (CDP)"]
+    X --> X1["components/doubao-desktop-bridge (CDP)"]
     X1 --> X2["豆包工作桌面 App (Win32 隔离桌面)"]
 
     Y --> Y1["components/gemini-desktop-bridge (UIA)"]
@@ -56,7 +56,7 @@ flowchart TD
 ## 已支持的桌面客户端
 
 ### 1. 豆包工作 Doubao Work（`--driver doubao`）
-- **通信方式**：Chrome DevTools Protocol（CDP），代码位于 `components/doubao-acp`。
+- **通信方式**：Chrome DevTools Protocol（CDP），代码位于 `components/doubao-desktop-bridge`。
 - **桌面隔离**：通过 `desktop_isolation/win32.py` 在不可见的 Win32 桌面（`MulticaDoubao`）运行。
 - **默认参数**：`--mode local --project multica --permit full --on-resume-missing recreate`，支持按回合传入 `workId` 复用对话。
 - **多模型支持**：可配置 `kimi-k3.1-pro-fast`、`minimax-m4-fast`、`glm-5.4`、`qwen-4-max` 等模型。
@@ -123,7 +123,7 @@ multica-desktop-acp/
 │   └── drivers/                      # Doubao（CDP）与 Gemini（UIA）驱动
 ├── desktop_isolation/win32.py        # Win32 不可见隔离桌面启动与检查器
 ├── components/
-│   ├── doubao-acp/                   # 整合后的豆包工作 CDP/ACP 驱动（MIT）
+│   ├── doubao-desktop-bridge/        # 整合后的豆包工作 CDP/ACP 驱动（MIT）
 │   └── gemini-desktop-bridge/        # 整合后的 Gemini Desktop UIA 桥接（MIT）
 ├── config/multica-bridge.example.json
 ├── scripts/                          # Multica runtime profile Windows 启动脚本
@@ -134,7 +134,7 @@ multica-desktop-acp/
 
 ```powershell
 npm test
-node --test components/doubao-acp/test/cdp-launch.test.mjs components/doubao-acp/test/prompt-hygiene.test.mjs
+node --test components/doubao-desktop-bridge/test/cdp-launch.test.mjs components/doubao-desktop-bridge/test/prompt-hygiene.test.mjs
 py -3 -m unittest discover -s tests -v
 py -3 -m unittest discover -s components/gemini-desktop-bridge/tests -v
 ```
@@ -142,7 +142,7 @@ py -3 -m unittest discover -s components/gemini-desktop-bridge/tests -v
 ## 致谢与开源协议
 
 本项目基于以下 MIT 协议开源项目二次开发与整合：
-- **[`@magpie-community/opencode-doubao-work-auth`（`packages/doubao-work`）](https://github.com/magpie-community/plugins/tree/main/packages/doubao-work)**（MIT，来源记录见 `components/doubao-acp/NOTICE.md`）
+- **[`magpie-community/plugins`（`packages/doubao-work`）](https://github.com/magpie-community/plugins/tree/main/packages/doubao-work)**（MIT，来源记录见 `components/doubao-desktop-bridge/NOTICE.md`）
 - **[`Uderwood-TZ/gemini-desktop-bridge`](https://github.com/Uderwood-TZ/gemini-desktop-bridge)**（MIT）
 
 采用 [MIT License](LICENSE) 发布，完整第三方说明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

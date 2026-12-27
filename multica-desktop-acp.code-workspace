@@ -1,7 +1,7 @@
 {
   "folders": [
     { "name": "Multica Desktop ACP", "path": "." },
-    { "name": "Doubao ACP", "path": "components/doubao-acp" },
+    { "name": "Doubao Desktop Bridge", "path": "components/doubao-desktop-bridge" },
     { "name": "Gemini Desktop Bridge", "path": "components/gemini-desktop-bridge" }
   ]
 }

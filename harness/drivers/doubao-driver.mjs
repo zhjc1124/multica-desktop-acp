@@ -82,7 +82,7 @@ function createJsonRpcClient({ child, log }) {
 
 export function createDoubaoDriver({
   command = process.execPath,
-  entry = path.join(REPO_ROOT, "components", "doubao-acp", "bin", "doubao-acp.mjs"),
+  entry = path.join(REPO_ROOT, "components", "doubao-desktop-bridge", "bin", "doubao-acp.mjs"),
   args = [],
   desktopName = process.env.DOUBAO_ACP_DESKTOP || "MulticaDoubao",
   desktopHelper = process.env.DOUBAO_ACP_DESKTOP_HELPER || path.join(REPO_ROOT, "desktop_isolation", "win32.py"),

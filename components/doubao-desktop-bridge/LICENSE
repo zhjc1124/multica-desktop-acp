@@ -23,7 +23,7 @@ SOFTWARE.
 ---
 
 Third-party notice: this project ports code from
-`@magpie-community/opencode-doubao-work-auth` (MIT),
+`magpie-community/plugins (packages/doubao-work)` (MIT),
 https://github.com/magpie-community/plugins/tree/main/packages/doubao-work.
 That code is likewise MIT-licensed and remains Copyright (c) its original authors.
 See NOTICE.md for provenance.

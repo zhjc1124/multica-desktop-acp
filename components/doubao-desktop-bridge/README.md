@@ -2,7 +2,7 @@
 
 把**豆包工作桌面客户端**变成一个标准的 **ACP（Agent Client Protocol）agent**，可以被 Multica、Zed 等任何 ACP 客户端驱动。零 npm 依赖，登录用豆包桌面本身的会话（不需要 API key）。
 
-> 本项目是从 `@magpie-community/opencode-doubao-work-auth`（MIT，原项目只提供 OpenAI 兼容 HTTP API）移植并大幅扩展的独立实现：新增了 **ACP 协议层、本地项目绑定、跨进程并发锁、运行态判活（停止按钮探测）、run 级模型标记、错误上报** 等。非字节官方产品。
+> 本项目是从 `magpie-community/plugins (packages/doubao-work)`（MIT，原项目只提供 OpenAI 兼容 HTTP API）移植并大幅扩展的独立实现：新增了 **ACP 协议层、本地项目绑定、跨进程并发锁、运行态判活（停止按钮探测）、run 级模型标记、错误上报** 等。非字节官方产品。
 
 ---
 
@@ -200,6 +200,6 @@ idle（从未见运行态且无变化）/ total → 兜底（默认 10 分钟 / 
 
 ## 10. 来源与许可
 
-- 移植自 [@magpie-community/opencode-doubao-work-auth (`packages/doubao-work`)](https://github.com/magpie-community/plugins/tree/main/packages/doubao-work)（MIT）——CDP 底座与 OpenAI API 层保留原设计
+- 移植自 [magpie-community/plugins (`packages/doubao-work`)](https://github.com/magpie-community/plugins/tree/main/packages/doubao-work)（MIT）——CDP 底座与 OpenAI API 层保留原设计
 - 本扩展部分同样以 **MIT** 发布（见 `NOTICE.md`）
 - 非字节官方产品；豆包工作客户端升级可能破坏选择器，可用 `doubaowork doctor` 定位

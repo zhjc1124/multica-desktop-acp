@@ -1,10 +1,10 @@
 # 来源与许可 / Provenance & License
-本复刻项目（`doubao-acp`）是对开源插件 **`@magpie-community/opencode-doubao-work-auth`**
+本复刻项目（`doubao-desktop-bridge`）是对开源插件 **`magpie-community/plugins`（`packages/doubao-work`）**
 （Magpie 社区插件「豆包工作」）的独立复刻，用于学习其原理并在本机以独立进程运行。
 
 ## 上游
 
-- 包名：`@magpie-community/opencode-doubao-work-auth`（version 0.1.22）
+- 包名：`packages/doubao-work`（version 0.1.22）
 - 仓库：https://github.com/magpie-community/plugins/tree/main/packages/doubao-work
 - 许可：MIT License
 

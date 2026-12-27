@@ -1,6 +1,6 @@
 # 原理剖析：把「豆包工作」桌面版变成一个 OpenAI 兼容的模型
 
-> 本文讲清楚 `@magpie-community/opencode-doubao-work-auth`（下称「上游插件」）以及本复刻到底是怎么工作的。
+> 本文讲清楚 `magpie-community/plugins (packages/doubao-work)`（下称「上游插件」）以及本复刻到底是怎么工作的。
 > 源码引用以 `src/` 为准。
 
 ## 0. 核心结论
