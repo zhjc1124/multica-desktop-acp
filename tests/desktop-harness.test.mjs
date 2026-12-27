@@ -931,6 +931,11 @@ test("parseDoubaoErrorStatus classifies quota, rate_limit, auth, disconnect, and
   assert.equal(disc.scope, "process")
   assert.equal(disc.retryable, true)
 
+  const startTimeout = parseDoubaoErrorStatus("DoubaoWork.exe did not open its debugging port in 45s")
+  assert.equal(startTimeout.kind, "disconnect")
+  assert.equal(startTimeout.scope, "process")
+  assert.equal(startTimeout.retryable, true)
+
   assert.equal(parseDoubaoErrorStatus("syntax error in user code"), null)
 })
 

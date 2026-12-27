@@ -5,6 +5,7 @@ import ctypes
 import json
 import os
 import subprocess
+import time
 from ctypes import wintypes
 from pathlib import Path
 
@@ -338,11 +339,39 @@ def terminate_isolated_processes(desktop_name, executable_names, wait_ms=5000):
         }
 
 
+def wait_for_desktop_attach(desktop, process, hold_ms=5000, poll_ms=100):
+    """Hold the isolated desktop handle open until the child attaches or exits early.
+
+    Win32 destroys a newly created desktop object when the last handle closes.
+    Chromium/Electron launchers can fail DLL initialization (e.g. error 0x54F)
+    if CloseDesktop() runs before the child process loads user32.dll and opens
+    its own desktop reference.
+    """
+    _, kernel32 = _apis()
+    deadline = time.monotonic() + max(0, hold_ms) / 1000.0
+    while True:
+        try:
+            if desktop.inspect():
+                return {"attached": True, "exited_early": False, "exit_code": None}
+        except OSError:
+            pass
+        remaining_ms = int((deadline - time.monotonic()) * 1000)
+        wait_ms = max(0, min(poll_ms, remaining_ms))
+        res = kernel32.WaitForSingleObject(process.handle, wait_ms)
+        if res == WAIT_OBJECT_0:
+            code = wintypes.DWORD()
+            exit_code = int(code.value) if kernel32.GetExitCodeProcess(process.handle, ctypes.byref(code)) else -1
+            return {"attached": False, "exited_early": True, "exit_code": exit_code}
+        if time.monotonic() >= deadline:
+            return {"attached": False, "exited_early": False, "exit_code": None}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--desktop", required=True)
     parser.add_argument("--cwd")
     parser.add_argument("--command-json")
+    parser.add_argument("--hold-ms", type=int, default=5000, help="Hold isolated desktop open up to N ms until child attaches (0 disables).")
     parser.add_argument("--inspect", action="store_true")
     parser.add_argument("--inspect-default", action="store_true")
     parser.add_argument("--terminate-isolated", action="store_true")
@@ -365,13 +394,21 @@ def main():
             parser.error("--command-json is required unless --inspect or --inspect-default is passed.")
         with IsolatedDesktop(args.desktop) as desktop:
             command = json.loads(args.command_json)
-            process = desktop.launch(command, args.cwd)
+            cwd = args.cwd
+            if not cwd and command and Path(str(command[0])).is_file():
+                cwd = str(Path(str(command[0])).resolve().parent)
+            process = desktop.launch(command, cwd)
+            attach = wait_for_desktop_attach(desktop, process, hold_ms=args.hold_ms) if args.hold_ms > 0 else {"attached": False, "exited_early": False, "exit_code": None}
             result = {
                 "pid": process.pid,
                 "desktop": args.desktop,
                 "input_desktop": input_desktop_name(),
                 "launch_method": process.launch_method,
+                "attached": attach["attached"],
             }
+            if attach["exited_early"]:
+                result["exited_early"] = True
+                result["exit_code"] = attach["exit_code"]
             process.close()
     print(json.dumps(result, ensure_ascii=True))
 

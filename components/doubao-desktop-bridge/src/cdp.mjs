@@ -228,12 +228,15 @@ export function launchDetachedWin32(command, argv, { desktopName = "", run = exe
       : [helper, "--desktop", desktopName, "--command-json", JSON.stringify([command, ...argv])]
     try {
       const output = run(python, pyArgs, {
-        encoding: "utf8", timeout: 20000, windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
+        encoding: "utf8", timeout: 25000, windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
       })
       const result = JSON.parse(String(output).trim().split(/\r?\n/).at(-1))
       const validMethod = result.launch_method === "breakaway" || result.launch_method === "isolated_no_breakaway"
       if (!Number.isInteger(result.pid) || result.desktop !== desktopName || result.input_desktop === desktopName || !validMethod) {
         return { method: "failed", error: "Desktop helper returned an invalid launch result." }
+      }
+      if (result.exited_early) {
+        return { method: "failed", error: `Isolated process exited early (code ${result.exit_code}); refusing the default desktop.` }
       }
       return { method: result.launch_method, pid: result.pid, desktop: result.desktop, inputDesktop: result.input_desktop }
     } catch (error) {

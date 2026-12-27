@@ -12,8 +12,10 @@ from desktop_isolation.win32 import (
     ERROR_ACCESS_DENIED,
     IsolatedDesktop,
     WAIT_OBJECT_0,
+    WAIT_TIMEOUT,
     input_desktop_name,
     terminate_isolated_processes,
+    wait_for_desktop_attach,
 )
 
 
@@ -72,6 +74,31 @@ class DesktopIsolationTests(unittest.TestCase):
              mock.patch("desktop_isolation.win32.ctypes.get_last_error", return_value=6):
             with self.assertRaises(OSError):
                 input_desktop_name()
+
+    def test_wait_for_desktop_attach_reports_window_or_early_exit(self):
+        fake_desk = mock.MagicMock()
+        fake_desk.inspect.side_effect = [[], [{"pid": 42, "title": "Main"}]]
+        fake_proc = mock.MagicMock()
+        fake_proc.handle = 123
+        fake_k32 = mock.MagicMock()
+        fake_k32.WaitForSingleObject.return_value = WAIT_TIMEOUT
+        with mock.patch("desktop_isolation.win32._apis", return_value=(mock.MagicMock(), fake_k32)):
+            res = wait_for_desktop_attach(fake_desk, fake_proc, hold_ms=1000, poll_ms=10)
+        self.assertEqual(res, {"attached": True, "exited_early": False, "exit_code": None})
+
+        fake_desk_empty = mock.MagicMock()
+        fake_desk_empty.inspect.return_value = []
+        fake_k32_exit = mock.MagicMock()
+        fake_k32_exit.WaitForSingleObject.return_value = WAIT_OBJECT_0
+
+        def set_exit_code(_, ptr):
+            ptr._obj.value = 37
+            return True
+
+        fake_k32_exit.GetExitCodeProcess.side_effect = set_exit_code
+        with mock.patch("desktop_isolation.win32._apis", return_value=(mock.MagicMock(), fake_k32_exit)):
+            res = wait_for_desktop_attach(fake_desk_empty, fake_proc, hold_ms=1000, poll_ms=10)
+        self.assertEqual(res, {"attached": False, "exited_early": True, "exit_code": 37})
 
     def test_terminate_isolated_refuses_empty_executables(self):
         with self.assertRaises(ValueError):

@@ -29,7 +29,7 @@ const DOUBAO_ERROR_RULES = [
     kind: "disconnect",
     scope: "process",
     retryable: true,
-    re: /exited with code|browser_unavailable|cdp_timeout|CDP 调用超时|DevTools connection failed|ECONNREFUSED|connection refused|target closed|websocket.{0,12}closed|disconnected|isolated_instance_unverified/i,
+    re: /exited with code|browser_unavailable|cdp_timeout|CDP 调用超时|DevTools connection failed|ECONNREFUSED|connection refused|target closed|websocket.{0,12}closed|disconnected|isolated_instance_unverified|did not open its debugging port|app_start_timeout|isolated_launch_failed|exited early/i,
   },
 ]
 
