@@ -1235,6 +1235,7 @@ function Submit-Prompt([string]$prompt, [string]$mode, [string]$requestedModel, 
             }
         }
     } else {
+        $buttonNames = if ($mode -eq 'task') { @('任务', 'Tasks', 'Task') } else { @('对话', 'Chat') }
         if (!(Find-Composer $nodes)) {
             $dismissBtn = Find-Named $nodes @('完成', 'Done') $types::Button
             if ($dismissBtn) {
@@ -1244,32 +1245,54 @@ function Submit-Prompt([string]$prompt, [string]$mode, [string]$requestedModel, 
                 $nodes = @(Get-Nodes)
             }
         }
-        $newChat = Find-Named $nodes $newNames $types::Hyperlink
-        if (!$newChat) { throw 'New chat control not found. Open the main Gemini window.' }
-        $previousUrl = (Get-Conversation $nodes).conversation
-        Invoke-Control $newChat
-        $buttonNames = if ($mode -eq 'task') { @('任务', 'Tasks', 'Task') } else { @('对话', 'Chat') }
+        # If the isolated window is already on a fresh blank conversation, skip
+        # invoking New chat (avoids unnecessary SPA reloads under lock-screen throttling).
         $toggleButton = $null
-        for ($i = 0; $i -lt 40; $i++) {
-            Start-Sleep -Milliseconds 250
-            $nodes = @(Get-Nodes)
-            if (Get-Confirmation $nodes) { throw 'Gemini is awaiting confirmation.' }
-            $toggleButton = Find-Named $nodes $buttonNames $types::Button
-            $edit = Find-Composer $nodes
-            $oldQuery = Get-LatestQuery $nodes
-            if ($toggleButton -and $edit -and (Is-Blank $edit) -and !$oldQuery) { break }
-            if ($i -eq 12) {
-                $retryNew = Find-Named $nodes $newNames $types::Hyperlink
-                if ($retryNew) {
-                    try {
-                        [GeminiNative]::AssertIsolated()
-                        Invoke-Control $retryNew
-                    } catch {}
+        if (!(Get-Busy $nodes)) {
+            $curToggle = Find-Named $nodes $buttonNames $types::Button
+            $curEdit = Find-Composer $nodes
+            $curOldQuery = Get-LatestQuery $nodes
+            if ($curToggle -and $curEdit -and (Is-Blank $curEdit) -and !$curOldQuery) {
+                $toggleButton = $curToggle
+            }
+        }
+        if (!$toggleButton) {
+            $newChat = Find-Named $nodes $newNames $types::Hyperlink
+            if (!$newChat) { throw 'New chat control not found. Open the main Gemini window.' }
+            $previousUrl = (Get-Conversation $nodes).conversation
+            Invoke-Control $newChat
+            $lastToggle = $null
+            $lastEdit = $null
+            $lastBlank = $false
+            $lastOldQuery = $null
+            for ($i = 0; $i -lt 40; $i++) {
+                Start-Sleep -Milliseconds 250
+                $nodes = @(Get-Nodes)
+                if (Get-Confirmation $nodes) { throw 'Gemini is awaiting confirmation.' }
+                $lastToggle = Find-Named $nodes $buttonNames $types::Button
+                $lastEdit = Find-Composer $nodes
+                $lastBlank = [bool]($lastEdit -and (Is-Blank $lastEdit))
+                $lastOldQuery = Get-LatestQuery $nodes
+                if ($lastToggle -and $lastEdit -and $lastBlank -and !$lastOldQuery) {
+                    $toggleButton = $lastToggle
+                    break
+                }
+                if ($i -eq 12) {
+                    $retryNew = Find-Named $nodes $newNames $types::Hyperlink
+                    if ($retryNew) {
+                        try {
+                            [GeminiNative]::AssertIsolated()
+                            Invoke-Control $retryNew
+                        } catch {}
+                    }
                 }
             }
-            $toggleButton = $null
+            if (!$toggleButton) {
+                $inDesk = 'unknown'
+                try { $inDesk = [GeminiNative]::ActiveInputDesktop() } catch {}
+                throw "A fresh Gemini $mode conversation could not be verified (nodes=$($nodes.Count) toggle=$([bool]$lastToggle) edit=$([bool]$lastEdit) blank=$lastBlank oldQuery=$([bool]$lastOldQuery) input=$inDesk). No prompt was sent."
+            }
         }
-        if (!$toggleButton) { throw "A fresh Gemini $mode conversation could not be verified. No prompt was sent." }
         # Fresh views may expose the mode control before its toggle is usable.
         # Re-read its state after each attempt. Never toggle an already-selected mode.
         $modeVerified=$false
