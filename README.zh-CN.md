@@ -81,6 +81,7 @@ flowchart TD
 - Python 3.10+（`py.exe`）
 - PowerShell 7（`pwsh.exe`，Gemini Desktop UIA 必需）
 - 已登录的豆包工作 / Gemini 桌面客户端（隔离运行时勿在前台 `Default` 桌面同时打开同实例）
+- 锁屏/无人值守运行时，请保持电源计划为「可息屏/锁屏，但不进入睡眠或休眠」（隔离桌面在 `Winlogon` 锁屏态下可继续工作，不会切回前台 `Default` 桌面）。
 
 ## 快速开始与 Multica 注册
 

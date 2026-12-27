@@ -94,7 +94,13 @@ def input_desktop_name():
     user32, _ = _apis()
     handle = user32.OpenInputDesktop(0, False, 0x0001)
     if not handle:
-        raise ctypes.WinError(ctypes.get_last_error())
+        err = ctypes.get_last_error()
+        # A user-owned isolated desktop would always be readable if it were the
+        # active input desktop. ERROR_ACCESS_DENIED indicates a secure SYSTEM
+        # desktop (e.g. Winlogon lock screen or UAC prompt), never our hidden desktop.
+        if err == ERROR_ACCESS_DENIED:
+            return "<locked>"
+        raise ctypes.WinError(err)
     try:
         return _object_name(user32, handle)
     finally:

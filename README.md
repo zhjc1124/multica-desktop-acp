@@ -81,6 +81,7 @@ The Multica-specific protocol logic is cleanly isolated in `adapters/multica/` s
 - Python 3.10+ (`py.exe`)
 - PowerShell 7 (`pwsh.exe`) for Gemini Desktop UI Automation
 - Signed-in Doubao Work and/or Gemini Desktop app (not open on the visible `Default` desktop when running isolated)
+- Keep Windows power settings configured to allow display-off / screen lock **without** sleep or hibernation for unattended runs (both isolated desktops continue operating while Windows is locked on `Winlogon`).
 
 ## Quick Start & Multica Registration
 

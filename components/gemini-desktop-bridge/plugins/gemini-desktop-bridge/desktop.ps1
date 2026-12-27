@@ -11,7 +11,7 @@ public static class GeminiNative {
     private delegate bool WindowCallback(IntPtr window, IntPtr parameter);
     [DllImport("kernel32.dll")] private static extern uint GetCurrentThreadId();
     [DllImport("user32.dll")] private static extern IntPtr GetThreadDesktop(uint threadId);
-    [DllImport("user32.dll")] private static extern IntPtr OpenInputDesktop(uint flags, bool inherit, uint access);
+    [DllImport("user32.dll", SetLastError=true)] private static extern IntPtr OpenInputDesktop(uint flags, bool inherit, uint access);
     [DllImport("user32.dll")] private static extern bool CloseDesktop(IntPtr desktop);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] private static extern bool GetUserObjectInformation(IntPtr handle, int index, StringBuilder buffer, uint size, out uint needed);
     [DllImport("user32.dll")] private static extern bool EnumDesktopWindows(IntPtr desktop, WindowCallback callback, IntPtr parameter);
@@ -33,8 +33,15 @@ public static class GeminiNative {
     }
     public static string ActiveInputDesktop() {
         var input = OpenInputDesktop(0, false, 1);
+        if (input == IntPtr.Zero) {
+            int err = Marshal.GetLastWin32Error();
+            // A user-owned isolated desktop would always be readable if it were active;
+            // ERROR_ACCESS_DENIED (5) indicates a secure SYSTEM desktop (e.g. Winlogon lock screen).
+            if (err == 5) return "<locked>";
+            throw new InvalidOperationException("Failed to inspect active input desktop (Win32 error " + err + ").");
+        }
         try { return DesktopName(input); }
-        finally { if (input != IntPtr.Zero) CloseDesktop(input); }
+        finally { CloseDesktop(input); }
     }
     public static void AssertIsolated() {
         if (DesktopName(GetThreadDesktop(GetCurrentThreadId())) != IsolatedName || ActiveInputDesktop() == IsolatedName)

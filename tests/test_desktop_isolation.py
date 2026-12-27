@@ -9,6 +9,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from desktop_isolation.win32 import (
+    ERROR_ACCESS_DENIED,
     IsolatedDesktop,
     WAIT_OBJECT_0,
     input_desktop_name,
@@ -20,8 +21,8 @@ def _has_interactive_desktop():
     if os.name != "nt":
         return False
     try:
-        input_desktop_name()
-        return True
+        with IsolatedDesktop("CodexAgentTest"):
+            return True
     except OSError:
         return False
 
@@ -57,9 +58,20 @@ class DesktopIsolationTests(unittest.TestCase):
         self.assertEqual(completed.returncode, 0, completed.stderr)
         payload = json.loads(completed.stdout.strip())
         self.assertEqual(payload["desktop"], "CodexAgentTest")
-        self.assertEqual(payload["input_desktop"], "Default")
+        self.assertIn(payload["input_desktop"], ("Default", "<locked>"))
         self.assertIsInstance(payload["windows"], list)
         self.assertIsInstance(payload["default_windows"], list)
+
+    def test_input_desktop_name_returns_locked_on_access_denied(self):
+        fake_user32 = mock.MagicMock()
+        fake_user32.OpenInputDesktop.return_value = 0
+        with mock.patch("desktop_isolation.win32._apis", return_value=(fake_user32, mock.MagicMock())), \
+             mock.patch("desktop_isolation.win32.ctypes.get_last_error", return_value=ERROR_ACCESS_DENIED):
+            self.assertEqual(input_desktop_name(), "<locked>")
+        with mock.patch("desktop_isolation.win32._apis", return_value=(fake_user32, mock.MagicMock())), \
+             mock.patch("desktop_isolation.win32.ctypes.get_last_error", return_value=6):
+            with self.assertRaises(OSError):
+                input_desktop_name()
 
     def test_terminate_isolated_refuses_empty_executables(self):
         with self.assertRaises(ValueError):
