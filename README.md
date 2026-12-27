@@ -1,0 +1,148 @@
+# multica-desktop-acp
+
+[English](README.md) | [简体中文](README.zh-CN.md)
+
+**Connect [Multica](https://github.com/multica-ai/multica) to Doubao Work (豆包工作) and Gemini Desktop on Windows via ACP v1 — running silently on invisible Win32 isolated desktops with zero focus stealing, full Chat/Issue closed-loop support, and a modular protocol adapter layer.**
+
+Built with reference to [`@magpie-community/opencode-doubao-work-auth`](https://github.com/magpie-community) (MIT) and [`Uderwood-TZ/gemini-desktop-bridge`](https://github.com/Uderwood-TZ/gemini-desktop-bridge) (MIT).
+
+## Architecture
+
+```mermaid
+flowchart TD
+    M["Multica (or other ACP v1 client)"] --> R["ACP v1 Runtime (harness/acp-runtime.mjs)"]
+    R --> P["Protocol Adapter (--adapter multica | none)"]
+
+    subgraph AdapterLayer ["adapters/multica/"]
+        P1["sanitize.mjs — Prompt & env isolation"]
+        P2["bridge.mjs — Chat fast path / Issue closed loop / KB & skill prefetch"]
+    end
+    P --> P1
+    P --> P2
+
+    R --> H["Desktop Agent Harness (harness/desktop-harness.mjs)"]
+    H --> H1["Task Queue (maxConcurrency=1)"]
+    H --> H2["Session Reuse (chat_session_id / issue_id)"]
+    H --> H3["Timeout, Cancel & Recovery"]
+    H --> H4["Streaming Result Delivery"]
+
+    H --> X["Doubao Driver (harness/drivers/doubao-driver.mjs)"]
+    H --> Y["Gemini Driver (harness/drivers/gemini-driver.mjs)"]
+
+    X --> X1["components/doubao-acp (CDP)"]
+    X1 --> X2["Doubao Work Desktop (Win32 Isolated Desktop)"]
+
+    Y --> Y1["components/gemini-desktop-bridge (UIA)"]
+    Y1 --> Y2["Gemini Desktop (Win32 Isolated Desktop)"]
+```
+
+## Multica Protocol Support
+
+The Multica-specific protocol logic is cleanly isolated in `adapters/multica/` so the core harness stays standard ACP v1:
+
+- **ACP v1 / `hermes` protocol family**: implements `initialize`, `session/new`, `session/prompt`, `session/set_model`, `session/set_config_option`, `session/cancel`, and streaming `session/update` (`agent_message_chunk` / `agent_thought_chunk`), ignoring the trailing positional `acp` argument passed by Multica's `hermes` launcher.
+- **Chat Mode (`chat_session_id`)**:
+  - Zero-CLI fast path for casual messages (zero extra latency).
+  - On-demand expansion when messages include `@`-mentioned docs/issues/projects, named skills, or configured knowledge-base keywords (never calls `issue comment add`).
+- **Issue Mode (`issue_id`)**:
+  - Automatically pre-fetches project context (`.multica/project/resources.json`, `AGENTS.md` `## Project Context`, `## Repositories`), issue detail, triggering comment thread, parent issue summary, clean `## Agent Identity`, referenced KB docs, and dynamically discovered `SKILL.md` files (excluding `multica-platform`).
+  - Posts the completed answer back via idempotent `multica issue comment add --content-file --idempotency-key <sha256>`.
+- **Zero-leakage context & env isolation (`adapters/multica/sanitize.mjs`)**: strips Multica chat wrappers, `## On Behalf Of`, `## Session Continuity Notice`, MCP missing notices, CLI action lines, and desktop-clicking Feishu instructions; scrubs all `MULTICA_*` environment variables (keeping only `MULTICA_MODEL`) before spawning desktop apps.
+- **Cross-process dialog reuse**: reuses the underlying Doubao Work / Gemini Desktop conversation across separate ACP processes whenever `chat_session_id` or `issue_id` matches.
+- **Gemini 5h / weekly quota pass-through**: parses quota limit notices into `[GEMINI_QUOTA window=5h|weekly reset_utc8=...]` tags for ledger tracking.
+
+> **Compatibility note**: Multica is verified end-to-end today. Other ACP v1 clients (such as T3 Code, Zed, or `acp-ui`) have **not** been tested yet; use `--adapter none` to run the bare ACP v1 runtime without Multica-specific sanitization or bridges, or add a sibling adapter under `adapters/<client>/`.
+
+## Supported Desktop Apps
+
+### 1. Doubao Work (`--driver doubao`)
+- **Transport**: Chrome DevTools Protocol (CDP) via `components/doubao-acp`.
+- **Desktop isolation**: launches on an invisible non-input Win32 desktop (`MulticaDoubao`) via `desktop_isolation/win32.py`.
+- **Defaults**: `--mode local --project multica --permit full --on-resume-missing recreate`, supporting per-turn `workId` dialog reuse.
+- **Multi-model ready**: supports selecting Doubao Work models such as `kimi-k3.1-pro-fast`, `minimax-m4-fast`, `glm-5.4`, `qwen-4-max`, etc.
+- **Capability boundary**: in `local` mode, Doubao Work can execute local shell commands and authorized SSH tasks.
+
+### 2. Gemini Desktop (`--driver gemini`)
+- **Transport**: Windows UI Automation (UIA) via `components/gemini-desktop-bridge`.
+- **Desktop isolation**: launches on an invisible non-input Win32 desktop (`CodexGeminiIsolated`) via `isolation.py`.
+- **Windows folder picker (`#32770`)**: deterministic folder attach/switch using pure Win32 messages (`WM_SETTEXT` / `BM_CLICK`, no `SendKeys` / `SendInput`), defaulting to `%USERPROFILE%\Documents\multica` without leaking subfolder prefixes.
+- **Structured UIA-to-Markdown**: `Convert-BodyToMarkdown` preserves headings, bold text, ordered/unordered lists, nested lists, code blocks, tables, and hyperlinks while stripping inline citation chip noise (`U+FFFC`) — zero clipboard interference.
+- **UTF-8 safe & fast**: direct `py.exe -3 -X utf8 server.py` invocation with UTF-8 buffer decoding and same-process fast-completion polling.
+- **Model presets**: supports `helium`, `neon`, `carbon`, and `auto`.
+- **Capability boundary**: strictly limited to files inside the attached local folder (do not route SSH or local-terminal implementation/QA tasks to Gemini Desktop).
+
+## Requirements
+
+- Windows 10 / 11
+- Node.js >= 20
+- Python 3.10+ (`py.exe`)
+- PowerShell 7 (`pwsh.exe`) for Gemini Desktop UI Automation
+- Signed-in Doubao Work and/or Gemini Desktop app (not open on the visible `Default` desktop when running isolated)
+
+## Quick Start & Multica Registration
+
+1. **Optional: configure workspace-specific Multica bridge rules** (`.local.json` is gitignored):
+
+   ```powershell
+   Copy-Item config\multica-bridge.example.json config\multica-bridge.local.json
+   ```
+
+   Lookup order: `DESKTOP_ACP_BRIDGE_CONFIG` env var → `config/multica-bridge.local.json` → `%USERPROFILE%\.config\multica-desktop-acp\multica-bridge.json`.
+
+2. **Register runtimes in Multica**:
+
+   ```powershell
+   $multicaCli = "<path-to-multica.exe>"
+   $repoRoot = "C:\path\to\multica-desktop-acp"
+
+   # Doubao Work (isolated Win32 desktop, shared concurrency 1)
+   & $multicaCli --profile <your-profile> runtime profile create --protocol-family hermes --command-name doubao-acp --display-name "Doubao Work" --description "Doubao Work via multica-desktop-acp"
+   & $multicaCli --profile <your-profile> runtime profile set-path <doubao-profile-id> --path "$repoRoot\scripts\doubao-isolated-acp.cmd"
+   & $multicaCli --profile <your-profile> runtime concurrency <doubao-runtime-id> 1
+
+   # Gemini Desktop (isolated Win32 desktop, shared concurrency 1)
+   & $multicaCli --profile <your-profile> runtime profile create --protocol-family hermes --command-name gemini-acp --display-name "Gemini Desktop" --description "Gemini Desktop via multica-desktop-acp"
+   & $multicaCli --profile <your-profile> runtime profile set-path <gemini-profile-id> --path "$repoRoot\scripts\gemini-acp.cmd"
+   & $multicaCli --profile <your-profile> runtime concurrency <gemini-runtime-id> 1
+   ```
+
+3. **Pure ACP v1 mode (without Multica adapter, experimental/untested)**:
+
+   ```powershell
+   node harness\acp-runtime.mjs --driver gemini --adapter none
+   ```
+
+## Repository Structure
+
+```text
+multica-desktop-acp/
+├── adapters/multica/                 # Multica-specific sanitization, KB/skill prefetch, Issue bridge
+├── harness/
+│   ├── acp-runtime.mjs               # ACP v1 stdio entrypoint (--driver, --adapter)
+│   ├── desktop-harness.mjs           # Generic single-window harness (queue, timeout, delivery)
+│   └── drivers/                      # Doubao (CDP) & Gemini (UIA) drivers
+├── desktop_isolation/win32.py        # Non-input Win32 isolated desktop launcher & inspector
+├── components/
+│   ├── doubao-acp/                   # Integrated Doubao Work CDP/ACP driver (MIT)
+│   └── gemini-desktop-bridge/        # Integrated Gemini Desktop UIA bridge (MIT)
+├── config/multica-bridge.example.json
+├── scripts/                          # Windows .cmd launchers for Multica runtime profiles
+└── tests/                            # Unit & isolation tests
+```
+
+## Verification
+
+```powershell
+npm test
+node --test components/doubao-acp/test/cdp-launch.test.mjs components/doubao-acp/test/prompt-hygiene.test.mjs
+py -3 -m unittest discover -s tests -v
+py -3 -m unittest discover -s components/gemini-desktop-bridge/tests -v
+```
+
+## Credits & License
+
+This repository builds directly on the MIT-licensed work of:
+- **`@magpie-community/opencode-doubao-work-auth`** (MIT, upstream provenance in `components/doubao-acp/NOTICE.md`)
+- **[`Uderwood-TZ/gemini-desktop-bridge`](https://github.com/Uderwood-TZ/gemini-desktop-bridge)** (MIT)
+
+Released under the [MIT License](LICENSE). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for details and upstream attribution.

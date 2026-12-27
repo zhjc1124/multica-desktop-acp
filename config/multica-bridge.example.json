@@ -1,0 +1,38 @@
+{
+  "blockedDocIds": [
+    "00000000-0000-4000-8000-000000000000"
+  ],
+  "blockedDocTitlePatterns": [
+    "internal-quota-ledger"
+  ],
+  "excludedSkills": [
+    "multica-platform"
+  ],
+  "defaultIssueSkills": [
+    "repo-and-delivery"
+  ],
+  "kbCuePattern": "(?:runbook|architecture|playbook|ssh|storage|wiki)",
+  "chatDocKeywordRules": [
+    {
+      "test": "(?:ssh|server|bastion)",
+      "titleMatch": "SSH|Server\\s*Runbook"
+    },
+    {
+      "test": "(?:storage|nfs|object-store)",
+      "titleMatch": "Storage|NFS"
+    },
+    {
+      "test": "(?:wiki|handbook)",
+      "titleMatch": "Wiki|Handbook"
+    }
+  ],
+  "skillDomainRules": [
+    {
+      "lineMatch": "\\bdemo-project\\b|git\\.example\\.com",
+      "corpusMatch": "\\bdemo-project\\b|git\\.example\\.com"
+    }
+  ],
+  "projectAliases": {
+    "my-cli": "my-project"
+  }
+}

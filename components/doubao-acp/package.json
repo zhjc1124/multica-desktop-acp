@@ -1,0 +1,19 @@
+{
+    "name":  "doubao-acp",
+    "version":  "0.2.0",
+    "private":  true,
+    "type":  "module",
+    "description":  "Doubao Work (豆包工作) desktop app as an ACP (Agent Client Protocol) agent — drives the Electron client via CDP. Standalone extraction; MIT-ported from @magpie-community/opencode-doubao-work-auth. Not an official ByteDance product.",
+    "bin":  {
+                "doubao-acp":  "./bin/doubao-acp.mjs"
+            },
+    "scripts":  {
+                    "test":  "node --test \"test/*.test.mjs\"",
+                    "doctor":  "node bin/doubaowork.mjs doctor",
+                    "release":  "node bin/doubao-release.mjs"
+                },
+    "engines":  {
+                    "node":  "\u003e=22"
+                },
+    "license":  "MIT"
+}

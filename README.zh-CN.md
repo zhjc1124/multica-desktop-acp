@@ -1,0 +1,148 @@
+# multica-desktop-acp
+
+[English](README.md) | [简体中文](README.zh-CN.md)
+
+**通过 ACP v1 将 [Multica](https://github.com/multica-ai/multica) 接入 Windows 上的「豆包工作（Doubao Work）」和「Gemini Desktop」——全程运行在不可见的 Win32 隔离桌面中，不抢前台焦点、不污染剪贴板，支持完整的聊天/工单闭环与模块化协议适配层。**
+
+本项目参考并基于 [`@magpie-community/opencode-doubao-work-auth`](https://github.com/magpie-community)（MIT）与 [`Uderwood-TZ/gemini-desktop-bridge`](https://github.com/Uderwood-TZ/gemini-desktop-bridge)（MIT）二次开发与整合。
+
+## 架构图
+
+```mermaid
+flowchart TD
+    M["Multica（或其他 ACP v1 客户端）"] --> R["ACP v1 Runtime (harness/acp-runtime.mjs)"]
+    R --> P["协议适配层 (--adapter multica | none)"]
+
+    subgraph AdapterLayer ["adapters/multica/"]
+        P1["sanitize.mjs — 上下文清洗与环境变量脱敏"]
+        P2["bridge.mjs — Chat 直通 / Issue 闭环 / 知识库与 Skill 按需预取"]
+    end
+    P --> P1
+    P --> P2
+
+    R --> H["通用 Desktop Agent Harness (harness/desktop-harness.mjs)"]
+    H --> H1["任务队列 (maxConcurrency=1)"]
+    H --> H2["跨进程会话复用 (chat_session_id / issue_id)"]
+    H --> H3["超时取消与恢复"]
+    H --> H4["流式结果回传"]
+
+    H --> X["Doubao Driver (harness/drivers/doubao-driver.mjs)"]
+    H --> Y["Gemini Driver (harness/drivers/gemini-driver.mjs)"]
+
+    X --> X1["components/doubao-acp (CDP)"]
+    X1 --> X2["豆包工作桌面 App (Win32 隔离桌面)"]
+
+    Y --> Y1["components/gemini-desktop-bridge (UIA)"]
+    Y1 --> Y2["Gemini 桌面 App (Win32 隔离桌面)"]
+```
+
+## 已支持的 Multica 协议能力
+
+所有与 Multica 强耦合的协议处理都已抽离至独立模块 `adapters/multica/`，核心 Harness 保持标准 ACP v1：
+
+- **ACP v1 / `hermes` 协议族**：完整实现 `initialize`、`session/new`、`session/prompt`、`session/set_model`、`session/set_config_option`、`session/cancel` 与流式 `session/update`（`agent_message_chunk` / `agent_thought_chunk`），并兼容 Multica `hermes` 启动时追加的位置参数 `acp`。
+- **聊天模式（`chat_session_id`）**：
+  - 普通对话走零 CLI 快速通道（无额外开销）。
+  - 检测到 `@` 文档/工单/项目、点名 Skill 或命中配置的知识库关键词时，由上层 Harness 按需预取并清洗后注入（绝不调用 `issue comment add`）。
+- **工单模式（`issue_id`）**：
+  - 自动并发预取项目上下文（`.multica/project/resources.json`、`AGENTS.md` 中的 `## Project Context` 与 `## Repositories`）、工单详情、触发讨论串、父单摘要、干净的 `## Agent Identity`、关联知识库文档及动态扫描的 `SKILL.md`（自动排除 `multica-platform`）。
+  - 仅在执行成功且未取消时，通过幂等 `multica issue comment add --content-file --idempotency-key <sha256>` 自动回帖。
+- **零泄露上下文与环境隔离（`adapters/multica/sanitize.mjs`）**：剥离聊天包装头、`## On Behalf Of`、`## Session Continuity Notice`、MCP 缺失提示、所有 `multica` CLI 行及飞书桌面点击指令；向子进程传递环境前剔除 `MULTICA_*`（仅保留 `MULTICA_MODEL`）。
+- **跨进程对话框复用**：按 `chat_session_id` / `issue_id` 持久化绑定底层对话，多次唤醒尽量复用同一上下文窗口。
+- **Gemini 5 小时 / 周限额透传**：解析额度提示并附带 `[GEMINI_QUOTA window=5h|weekly reset_utc8=...]` 供上层额度台账更新。
+
+> **兼容性说明**：当前已完整端到端验证的客户端是 **Multica**。T3 Code / Zed / `acp-ui` 等其他 ACP v1 客户端**尚未实测**；如需接入，可用 `--adapter none` 启动无 Multica 逻辑的纯净 ACP Runtime，或在 `adapters/<client>/` 下新增对应适配模块。
+
+## 已支持的桌面客户端
+
+### 1. 豆包工作 Doubao Work（`--driver doubao`）
+- **通信方式**：Chrome DevTools Protocol（CDP），代码位于 `components/doubao-acp`。
+- **桌面隔离**：通过 `desktop_isolation/win32.py` 在不可见的 Win32 桌面（`MulticaDoubao`）运行。
+- **默认参数**：`--mode local --project multica --permit full --on-resume-missing recreate`，支持按回合传入 `workId` 复用对话。
+- **多模型支持**：可配置 `kimi-k3.1-pro-fast`、`minimax-m4-fast`、`glm-5.4`、`qwen-4-max` 等模型。
+- **能力边界**：`local` 模式下支持本机 Shell 与已授权服务器 SSH 操作。
+
+### 2. Gemini Desktop（`--driver gemini`）
+- **通信方式**：Windows UI Automation（UIA），代码位于 `components/gemini-desktop-bridge`。
+- **桌面隔离**：通过 `isolation.py` 在不可见的 Win32 桌面（`CodexGeminiIsolated`）运行。
+- **Windows 文件夹选择器（`#32770`）**：纯 Win32 消息驱动目录添加与切换（`WM_SETTEXT` / `BM_CLICK`，零 `SendKeys` / `SendInput`），默认挂载 `%USERPROFILE%\Documents\multica` 且不泄露子目录前缀。
+- **UIA → Markdown 结构化提取**：`Convert-BodyToMarkdown` 直接遍历 UIA 树还原标题、粗体、无序/有序/嵌套列表、代码块、表格和超链接，自动过滤引用角标与 `U+FFFC` 占位符，不干扰剪贴板。
+- **UTF-8 安全与性能优化**：直接以 `py.exe -3 -X utf8 server.py` 启动并做 UTF-8 解码，支持同进程快速完成轮询。
+- **模型预设**：支持 `helium`、`neon`、`carbon` 与 `auto`。
+- **能力边界**：仅限已附加的本地文件夹内读写分析（请勿将需要 SSH 或本机终端的实施/QA 派给 Gemini Desktop）。
+
+## 环境要求
+
+- Windows 10 / 11
+- Node.js >= 20
+- Python 3.10+（`py.exe`）
+- PowerShell 7（`pwsh.exe`，Gemini Desktop UIA 必需）
+- 已登录的豆包工作 / Gemini 桌面客户端（隔离运行时勿在前台 `Default` 桌面同时打开同实例）
+
+## 快速开始与 Multica 注册
+
+1. **可选：配置工作区私有桥接规则**（`.local.json` 已被 `.gitignore` 忽略）：
+
+   ```powershell
+   Copy-Item config\multica-bridge.example.json config\multica-bridge.local.json
+   ```
+
+   读取优先级：`DESKTOP_ACP_BRIDGE_CONFIG` 环境变量 → `config/multica-bridge.local.json` → `%USERPROFILE%\.config\multica-desktop-acp\multica-bridge.json`。
+
+2. **在 Multica 中注册运行时**：
+
+   ```powershell
+   $multicaCli = "<path-to-multica.exe>"
+   $repoRoot = "C:\path\to\multica-desktop-acp"
+
+   # 豆包工作（Win32 隔离桌面，共享并发 1）
+   & $multicaCli --profile <your-profile> runtime profile create --protocol-family hermes --command-name doubao-acp --display-name "豆包工作" --description "Doubao Work via multica-desktop-acp"
+   & $multicaCli --profile <your-profile> runtime profile set-path <doubao-profile-id> --path "$repoRoot\scripts\doubao-isolated-acp.cmd"
+   & $multicaCli --profile <your-profile> runtime concurrency <doubao-runtime-id> 1
+
+   # Gemini Desktop（Win32 隔离桌面，共享并发 1）
+   & $multicaCli --profile <your-profile> runtime profile create --protocol-family hermes --command-name gemini-acp --display-name "Gemini Desktop" --description "Gemini Desktop via multica-desktop-acp"
+   & $multicaCli --profile <your-profile> runtime profile set-path <gemini-profile-id> --path "$repoRoot\scripts\gemini-acp.cmd"
+   & $multicaCli --profile <your-profile> runtime concurrency <gemini-runtime-id> 1
+   ```
+
+3. **纯净 ACP v1 模式（不启用 Multica 适配层，实验性/未实测）**：
+
+   ```powershell
+   node harness\acp-runtime.mjs --driver gemini --adapter none
+   ```
+
+## 目录结构
+
+```text
+multica-desktop-acp/
+├── adapters/multica/                 # Multica 协议适配层（清洗、知识库/Skill 预取、工单闭环）
+├── harness/
+│   ├── acp-runtime.mjs               # ACP v1 stdio 入口（--driver, --adapter）
+│   ├── desktop-harness.mjs           # 通用单实例桌面 Harness（队列、超时、回传）
+│   └── drivers/                      # Doubao（CDP）与 Gemini（UIA）驱动
+├── desktop_isolation/win32.py        # Win32 不可见隔离桌面启动与检查器
+├── components/
+│   ├── doubao-acp/                   # 整合后的豆包工作 CDP/ACP 驱动（MIT）
+│   └── gemini-desktop-bridge/        # 整合后的 Gemini Desktop UIA 桥接（MIT）
+├── config/multica-bridge.example.json
+├── scripts/                          # Multica runtime profile Windows 启动脚本
+└── tests/                            # 单元与隔离测试
+```
+
+## 测试验证
+
+```powershell
+npm test
+node --test components/doubao-acp/test/cdp-launch.test.mjs components/doubao-acp/test/prompt-hygiene.test.mjs
+py -3 -m unittest discover -s tests -v
+py -3 -m unittest discover -s components/gemini-desktop-bridge/tests -v
+```
+
+## 致谢与开源协议
+
+本项目基于以下 MIT 协议开源项目二次开发与整合：
+- **`@magpie-community/opencode-doubao-work-auth`**（MIT，来源记录见 `components/doubao-acp/NOTICE.md`）
+- **[`Uderwood-TZ/gemini-desktop-bridge`](https://github.com/Uderwood-TZ/gemini-desktop-bridge)**（MIT）
+
+采用 [MIT License](LICENSE) 发布，完整第三方说明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

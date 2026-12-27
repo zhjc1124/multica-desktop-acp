@@ -1,0 +1,277 @@
+﻿# Exercise the real matching functions against synthetic UI Automation nodes.
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+$types = [System.Windows.Automation.ControlType]
+$path = Join-Path $PSScriptRoot '../plugins/gemini-desktop-bridge/desktop.ps1'
+$tokens = $null
+$errors = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$tokens, [ref]$errors)
+if ($errors) { throw $errors[0] }
+$functions = @('Get-LatestQuery', 'Normalize-Query', 'Query-Matches', 'Conversation-Url',
+               'Find-Named', 'Find-AllNamed', 'Get-Confirmation', 'Get-Login', 'Get-LoginPending', 'Get-Busy', 'Get-JobView',
+               'Get-FinalBody', 'Detach-JobView', 'Stop-JobView', 'Read-BridgeRequest',
+               'Test-MessageElement', 'Get-LatestBodyIndex', 'Save-SendCheckpoint')
+$functions += @('Get-FolderNames', 'Find-FolderRemoveButtons', 'Test-FolderAttached')
+$functions += @('Get-ElementChildren', 'Get-ElementValue', 'Get-ElementFontWeight', 'Get-ElementHeadingLevel',
+                'Clean-InlineMarkdown', 'Format-InlineNode', 'Format-CodeBlock', 'Format-Table',
+                'Format-List', 'Convert-BodyToMarkdown', 'Get-Response')
+$script:folderRemoveNames = @('移除附加的文件夹', '移除', 'Remove attached folder', 'Remove folder', 'Remove')
+foreach ($statement in $ast.EndBlock.Statements) {
+    if ($statement -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $statement.Name -in $functions) {
+        . ([scriptblock]::Create($statement.Extent.Text))
+    }
+}
+
+function New-TestNode($type, $class, $name, $children = @()) {
+    $node = [pscustomobject]@{ Current = @{ControlType=$type; ClassName=$class; Name=$name; IsEnabled=$true}; Children=$children }
+    $node | Add-Member -MemberType ScriptMethod -Name FindAll -Value { return $this.Children }
+    return $node
+}
+
+$prefix = '长文本 sample ' * 18
+$prompt = $prefix + "`r`n`r`nCase A + β"
+$label = New-TestNode $types::Text 'screen-reader-user-query-label' ('你说 ' + $prefix.Substring(0, 99) + '…')
+$bubble = New-TestNode $types::Group 'user-query-bubble-with-background luminous-collapsed' '' @(
+    $label
+    New-TestNode $types::Text '' $prefix.Trim()
+    New-TestNode $types::Text '' 'Case A + β'
+    New-TestNode $types::Button '' '展开'
+)
+$query = @($bubble, $label)
+if (!(Query-Matches $query $prompt)) { throw 'Collapsed multiline prompt was lost.' }
+if (Query-Matches $query ($prefix + 'Case B + β')) { throw 'Common prefix matched a different suffix.' }
+if (Query-Matches $query ($prefix + 'case A + β')) { throw 'Case-sensitive content was ignored.' }
+if (Query-Matches @($label) $prompt) { throw 'Incomplete preview was accepted.' }
+$short = New-TestNode $types::Text 'screen-reader-user-query-label' 'You said: next'
+if (!(Query-Matches @($short) 'next')) { throw 'Short label fallback failed.' }
+if (Query-Matches @($bubble, $label, $short) $prompt) { throw 'Earlier turn matched a later reply.' }
+if ((Conversation-Url 'https://gemini.google.com/u/1/app/abc_42?x=1') -cne 'https://gemini.google.com/u/1/app/abc_42') {
+    throw 'The account-specific conversation URL was lost.'
+}
+if (Conversation-Url 'https://example.org/app/abc_42') { throw 'Unexpected conversation host.' }
+
+$copy = New-TestNode $types::Button '' 'Copy'
+$old = New-TestNode $types::Group '' ''
+$old.Current.AutomationId = 'model-response-message-content-1'
+$next = New-TestNode $types::Group '' '' @($copy)
+$next.Current.AutomationId = 'model-response-message-content-2'
+$turns = @($bubble, $label, $old, $copy, $short)
+if (Get-FinalBody $turns) { throw 'A previous answer leaked into a new turn.' }
+if (Get-FinalBody ($turns + @($next, $copy))) { throw 'Code block copy control counted as completion.' }
+if ((Get-FinalBody ($turns + @($next, $copy, $copy))) -ne $next) { throw 'Latest answer was lost.' }
+if (Get-Busy @((New-TestNode $types::Text '' 'Stop response'))) { throw 'Answer text mistaken for stop control.' }
+foreach ($phrase in @('Task is running', 'Gemini 正在输入', 'Signing in...', 'Delegate tasks to Gemini')) {
+    $printed = New-TestNode $types::Text '' $phrase
+    $reply = New-TestNode $types::Group '' '' @($printed)
+    $reply.Current.AutomationId = 'model-response-message-content-test'
+    $tree = @($short, $reply, $printed, $copy)
+    if ((Get-Busy $tree) -or (Get-LoginPending $tree) -or (Get-Confirmation $tree)) {
+        throw "Assistant text was treated as bridge state: $phrase"
+    }
+    $question = New-TestNode $types::Group 'query-content' '' @($printed)
+    $tree = @($question, $printed)
+    if ((Get-Busy $tree) -or (Get-LoginPending $tree) -or (Get-Confirmation $tree)) {
+        throw "User question was treated as bridge state: $phrase"
+    }
+}
+if (!(Get-Busy @((New-TestNode $types::Text '' 'Task is running')))) { throw 'Real busy indicator ignored.' }
+if (!(Get-Confirmation @((New-TestNode $types::Button '' 'Allow once')))) { throw 'Permission control ignored.' }
+if (!(Get-LoginPending @((New-TestNode $types::Text '' 'Signing in...')))) { throw 'Sign-in notice ignored.' }
+if ((Get-LatestBodyIndex $turns) -ne -1) { throw 'Old body counted as progress.' }
+$folderPath = 'C:\work\演示'
+if (@(Get-FolderNames $folderPath) -join '|' -cne '演示') { throw 'The selected folder name did not match the Gemini chip.' }
+if (!(Test-FolderAttached @((New-TestNode $types::Button '' '演示'), (New-TestNode $types::Button '' '移除')) $folderPath)) {
+    throw 'Gemini folder attachment was not recognized.'
+}
+if (!(Test-FolderAttached @((New-TestNode $types::Button 'folder-chip has-selection' '演示'), (New-TestNode $types::Button 'clear-folder-button' '移除附加的文件夹')) $folderPath)) {
+    throw 'Gemini 1.29.3 folder attachment was not recognized.'
+}
+if (Test-FolderAttached @((New-TestNode $types::Button '' '演示')) $folderPath) {
+    throw 'A folder name without Gemini remove control was treated as attached.'
+}
+$json = '{"action":"submit","mode":"chat","prompt":"2026-07-13T04:02:03Z"}'
+$request = Read-BridgeRequest $json
+if ($request.prompt -isnot [string] -or $request.prompt -cne '2026-07-13T04:02:03Z') { throw 'ISO timestamp silently changed.' }
+if ((Detach-JobView 'test').status -ne 'detached') { throw 'Local detach failed.' }
+
+# Test structured UIA-to-Markdown extraction before mock overrides.
+function New-RichNode($type, $class, $name, $children = @(), $extra = @{}) {
+    $current = @{ ControlType = $type; ClassName = $class; Name = $name; IsEnabled = $true; AutomationId = '' }
+    foreach ($k in $extra.Keys) { $current[$k] = $extra[$k] }
+    $node = [pscustomobject]@{ Current = $current; Children = $children }
+    $node | Add-Member -MemberType ScriptMethod -Name FindAll -Value { return $this.Children }
+    return $node
+}
+
+# 1. Exact "今天是什么日子？" structure with bold spans, citation chips, and mid-sentence superscript.
+$sup = New-RichNode $types::Group '' '' @((New-RichNode $types::Text 'superscript' '')) @{ FontWeight = 370 }
+$cite = { param($src) New-RichNode $types::Group 'ng-star-inserted' '' @((New-RichNode $types::Button 'button multiple-button ng-star-inserted' "查看来自`"$src`"的引用内容的来源详情。")) }
+$todayBody = New-RichNode $types::Group 'markdown' '' @(
+    (New-RichNode $types::Group '' '' @(
+        (New-RichNode $types::Text '' '今天是' @() @{ FontWeight = 400 })
+        (New-RichNode $types::Text '' '2026年12月27日，星期日' @() @{ FontWeight = 700 })
+        (New-RichNode $types::Text '' '。' @() @{ FontWeight = 400 })
+        $sup
+        (New-RichNode $types::Text '' '   ' @() @{ FontWeight = 400 })
+        (& $cite 'wannianlipro.com')
+    ) @{ AutomationId = 'p-1' })
+    (New-RichNode $types::List '' '' @(
+        (New-RichNode $types::ListItem '' '农历：丙午年（马年）冬月十九（十一月十九）   通勝萬年曆' @(
+            (New-RichNode $types::Group '' '' @(
+                (New-RichNode $types::Text '' '农历' @() @{ FontWeight = 700 })
+                (New-RichNode $types::Text '' '：丙午年（马年）冬月十九（十一月十九）' @() @{ FontWeight = 400 })
+                $sup
+                (New-RichNode $types::Text '' '   ' @() @{ FontWeight = 400 })
+                (& $cite '通勝萬年曆')
+            ))
+        ))
+        (New-RichNode $types::ListItem '' '节气：冬至第6天，距离小寒还有9天   日历网' @(
+            (New-RichNode $types::Group '' '' @(
+                (New-RichNode $types::Text '' '节气' @() @{ FontWeight = 700 })
+                (New-RichNode $types::Text '' '：冬至第6天，距离小寒还有9天' @() @{ FontWeight = 400 })
+                $sup
+                (New-RichNode $types::Text '' '   ' @() @{ FontWeight = 400 })
+                (& $cite '日历网')
+            ))
+        ))
+        (New-RichNode $types::ListItem '' '假期：今天是普通的星期日，紧接着香港的圣诞节假期（12月25日、26日）之后，本身没有其他额外的公众假期。   GovHK' @(
+            (New-RichNode $types::Group '' '' @(
+                (New-RichNode $types::Text '' '假期' @() @{ FontWeight = 700 })
+                (New-RichNode $types::Text '' '：今天是普通的星期日，紧接着香港的圣诞节假期（12月25日、26日）之后' @() @{ FontWeight = 400 })
+                (New-RichNode $types::Text '' '，' @() @{ FontWeight = 400 })
+                $sup
+                (New-RichNode $types::Text '' '本身没有其他额外的公众假期。' @() @{ FontWeight = 400 })
+                (New-RichNode $types::Text '' '   ' @() @{ FontWeight = 400 })
+                (& $cite 'GovHK')
+            ))
+        ))
+    ))
+    (New-RichNode $types::Group '' '' @(
+        (New-RichNode $types::Text '' '另外，现在距离2027年元旦还有5天。' @() @{ FontWeight = 400 })
+    ))
+) @{ AutomationId = 'model-response-message-content-today' }
+$todayMd = Get-Response (@($short, $todayBody) + $todayBody.Children + @($copy))
+$expectedToday = @(
+    '今天是**2026年12月27日，星期日**。'
+    ''
+    '- **农历**：丙午年（马年）冬月十九（十一月十九）'
+    '- **节气**：冬至第6天，距离小寒还有9天'
+    '- **假期**：今天是普通的星期日，紧接着香港的圣诞节假期（12月25日、26日）之后，本身没有其他额外的公众假期。'
+    ''
+    '另外，现在距离2027年元旦还有5天。'
+) -join "`n"
+if ($todayMd -cne $expectedToday) {
+    throw "Today Markdown mismatch.`nGot:`n$todayMd`nExpected:`n$expectedToday"
+}
+if ($todayMd -match '\uFFFC|wannianlipro|GovHK') {
+    throw "Citation artifact leaked into Markdown: $todayMd"
+}
+
+# 2. Ordered list + nested list preserve numbering and indentation.
+$nestedList = New-RichNode $types::List '' '' @(
+    (New-RichNode $types::ListItem '' '子项 A' @((New-RichNode $types::Text '' '子项 A')))
+)
+$orderedList = New-RichNode $types::List '' '' @(
+    (New-RichNode $types::ListItem '' '1. 第一步' @((New-RichNode $types::Text '' '第一步'), $nestedList))
+    (New-RichNode $types::ListItem '' '2. 第二步' @((New-RichNode $types::Text '' '第二步')))
+)
+$orderedMd = Convert-BodyToMarkdown (New-RichNode $types::Group 'markdown' '' @($orderedList)) $null
+$expectedOrdered = "1. 第一步`n  - 子项 A`n2. 第二步"
+if ($orderedMd -cne $expectedOrdered) {
+    throw "Ordered/nested list mismatch.`nGot:`n$orderedMd"
+}
+
+# 3. Real hyperlink with URL renders [label](https://...).
+$linkBody = New-RichNode $types::Group 'markdown' '' @(
+    (New-RichNode $types::Group '' '' @(
+        (New-RichNode $types::Text '' '参考 ')
+        (New-RichNode $types::Hyperlink '' '官方文档' @((New-RichNode $types::Text '' '官方文档')) @{ Value = 'https://example.com/docs' })
+        (New-RichNode $types::Text '' '。')
+    ))
+)
+$linkMd = Convert-BodyToMarkdown $linkBody $null
+if ($linkMd -cne '参考 [官方文档](https://example.com/docs)。') {
+    throw "Hyperlink Markdown mismatch: $linkMd"
+}
+
+# 4. Heading, code block (stripping copy button), and table.
+$richComplex = New-RichNode $types::Group 'markdown' '' @(
+    (New-RichNode $types::Group '' '' @((New-RichNode $types::Text '' '小节')) @{ HeadingLevel = 2 })
+    (New-RichNode $types::Group 'code-block' '' @(
+        (New-RichNode $types::Group 'code-block-decoration' '' @(
+            (New-RichNode $types::Text '' 'Python')
+            (New-RichNode $types::Button '' '复制代码')
+        ))
+        (New-RichNode $types::Group 'code-container' '' @(
+            (New-RichNode $types::Text '' "print('hi')")
+        ))
+    ))
+    (New-RichNode $types::Table '' '' @(
+        (New-RichNode $types::Header '' '' @(
+            (New-RichNode $types::HeaderItem '' 'A' @((New-RichNode $types::Text '' 'A')))
+            (New-RichNode $types::HeaderItem '' 'B' @((New-RichNode $types::Text '' 'B')))
+        ))
+        (New-RichNode $types::DataItem '' '' @(
+            (New-RichNode $types::DataItem '' '1' @((New-RichNode $types::Text '' '1')))
+            (New-RichNode $types::DataItem '' '2|3' @((New-RichNode $types::Text '' '2|3')))
+        ))
+    ))
+)
+$complexMd = Convert-BodyToMarkdown $richComplex $null
+$fence = '```'
+$expectedComplex = @(
+    '## 小节'
+    ''
+    "${fence}python`nprint('hi')`n${fence}"
+    ''
+    "| A | B |`n| --- | --- |`n| 1 | 2\|3 |"
+) -join "`n"
+if ($complexMd -cne $expectedComplex) {
+    throw "Complex Markdown mismatch.`nGot:`n$complexMd`nExpected:`n$expectedComplex"
+}
+
+# During navigation the first snapshot can be empty, or show the same text under another ID.
+$script:reads = 0
+$url = 'https://gemini.google.com/app/test'
+function Get-Nodes {
+    $script:reads++
+    if ($script:reads -gt 1) { return $query }
+}
+function Get-Conversation($nodes) {
+    if ($script:reads -lt 3) { return @{conversation='https://gemini.google.com/app/other'} }
+    return @{conversation=$url}
+}
+function Find-Composer($nodes) { return $null }
+function Get-Response($nodes) {
+    if ($script:reads -lt 3) { throw 'Read a response from the wrong conversation.' }
+    return ''
+}
+$view = Get-JobView $prompt 'chat' $url
+if ($view.status -ne 'running' -or $view.conversation -cne $url -or $script:reads -ne 3) {
+    throw 'Navigation retry failed.'
+}
+
+function Get-Nodes { return $query + @($old, $copy, (New-TestNode $types::Button '' 'Stop response')) }
+function Get-Response { throw 'Read a partial response while Gemini was still generating.' }
+if ((Get-JobView $prompt 'chat' $url).status -ne 'running') { throw 'Premature completion.' }
+
+$jobId = 'gd-' + [guid]::NewGuid().ToString('N')
+$RequestFile = Join-Path ([IO.Path]::GetTempPath()) 'synthetic-request.json'
+$checkpoint = Join-Path ([IO.Path]::GetTempPath()) "send-$jobId.json"
+try {
+    Save-SendCheckpoint $jobId $url
+    if ((Get-Content -LiteralPath $checkpoint -Raw | ConvertFrom-Json).previous -cne $url) {
+        throw 'Previous conversation was lost.'
+    }
+    $duplicate = $false
+    try { Save-SendCheckpoint $jobId 'another' } catch { $duplicate = $true }
+    if (!$duplicate) { throw 'A repeated send replaced the first checkpoint.' }
+} finally {
+    if (Test-Path -LiteralPath $checkpoint) { Remove-Item -LiteralPath $checkpoint }
+}
+
+function Get-JobView { return @{status='running';conversation=$url} }
+function Get-Conversation { return @{conversation='https://gemini.google.com/app/other'} }
+function Invoke-Control { throw 'Stop invoked on an unrelated conversation.' }
+if ((Stop-JobView $prompt 'chat' '').status -ne 'unavailable') { throw 'Stopped an unbound conversation.' }
+if ((Stop-JobView $prompt 'chat' $url).status -ne 'unavailable') { throw 'Unsafe cancellation.' }

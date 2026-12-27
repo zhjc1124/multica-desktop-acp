@@ -1,0 +1,32 @@
+{
+  "name": "multica-desktop-acp",
+  "version": "0.2.0",
+  "description": "Connect Multica (and any ACP v1 client) to Doubao Work & Gemini Desktop on isolated Win32 desktops — zero focus stealing, full Chat/Issue closed loop, UIA-to-Markdown, and modular protocol adapters.",
+  "type": "module",
+  "license": "MIT",
+  "bin": {
+    "multica-desktop-acp": "./harness/acp-runtime.mjs"
+  },
+  "scripts": {
+    "test": "node --test tests/desktop-harness.test.mjs tests/multica-harness.test.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "keywords": [
+    "multica",
+    "multica-doubao",
+    "multica-gemini",
+    "doubao",
+    "doubao-work",
+    "gemini",
+    "gemini-desktop",
+    "acp",
+    "agent-client-protocol",
+    "desktop-agent",
+    "harness",
+    "win32",
+    "ui-automation",
+    "cdp"
+  ]
+}

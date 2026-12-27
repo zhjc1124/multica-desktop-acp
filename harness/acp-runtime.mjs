@@ -1,0 +1,146 @@
+#!/usr/bin/env node
+// 自定义 ACP Runtime：Multica (hermes/ACP family) -> Desktop Agent Harness -> Doubao/Gemini Driver.
+// All diagnostics go strictly to stderr; stdout carries NDJSON JSON-RPC 2.0 only.
+import readline from "node:readline"
+import path from "node:path"
+import os from "node:os"
+import fs from "node:fs"
+import { fileURLToPath } from "node:url"
+import { createDesktopHarness } from "./desktop-harness.mjs"
+import { createDoubaoDriver } from "./drivers/doubao-driver.mjs"
+import { createGeminiDriver } from "./drivers/gemini-driver.mjs"
+import { createMulticaAdapter } from "../adapters/multica/index.mjs"
+
+export function parseRuntimeArgs(argv = []) {
+  let driver = ""
+  let adapter = "multica"
+  let model = ""
+  let effort = ""
+  let mode = ""
+  let project = ""
+  let permit = ""
+  let defaultFolder = ""
+  let timeoutMs = 30 * 60 * 1000
+  let concurrency = 1
+  const passthrough = []
+
+  for (let i = 0; i < argv.length; i++) {
+    const token = argv[i]
+    const next = () => argv[++i]
+    if (token === "--driver") driver = next() || ""
+    else if (token === "--adapter") adapter = (next() || "none").toLowerCase()
+    else if (token === "--model") model = next() || ""
+    else if (token === "--effort") effort = next() || ""
+    else if (token === "--mode") mode = next() || ""
+    else if (token === "--project") project = next() || ""
+    else if (token === "--permit") permit = next() || ""
+    else if (token === "--default-folder") defaultFolder = next() || ""
+    else if (token === "--timeout-ms") {
+      const n = Number(next())
+      if (Number.isFinite(n) && n > 0) timeoutMs = n
+    } else if (token === "--concurrency") {
+      const n = Number(next())
+      if (Number.isInteger(n) && n >= 1 && n <= 4) concurrency = n
+    } else if (token === "acp") {
+      // Multica's hermes protocol family appends positional `acp` on launch; ignore gracefully.
+      continue
+    } else {
+      passthrough.push(token)
+    }
+  }
+  return { driver, adapter, model, effort, mode, project, permit, defaultFolder, timeoutMs, concurrency, passthrough }
+}
+
+export function buildDoubaoArgs(options = {}) {
+  const effectiveMode = options.mode || "local"
+  const effectivePermit = options.permit || "full"
+  const effectiveProject = options.project || (effectiveMode === "local" ? "multica" : "")
+  const extraArgs = [...(options.passthrough ?? [])]
+  extraArgs.push("--mode", effectiveMode)
+  if (effectiveMode === "local" && effectiveProject) extraArgs.push("--project", effectiveProject)
+  extraArgs.push("--permit", effectivePermit)
+  if (!extraArgs.includes("--on-resume-missing")) extraArgs.push("--on-resume-missing", "recreate")
+  if (options.model) extraArgs.push("--model", options.model)
+  if (options.effort) extraArgs.push("--effort", options.effort)
+  return extraArgs
+}
+
+function resolveDefaultGeminiFolder(explicitFolder = "") {
+  const candidate = explicitFolder || process.env.GEMINI_DEFAULT_FOLDER || path.join(os.homedir(), "Documents", "multica")
+  if (!candidate) return ""
+  try {
+    return fs.statSync(candidate).isDirectory() ? path.resolve(candidate) : ""
+  } catch {
+    return ""
+  }
+}
+
+function buildDriver(options, log) {
+  if (options.driver === "doubao") {
+    return createDoubaoDriver({ args: buildDoubaoArgs(options), log })
+  }
+  if (options.driver === "gemini") {
+    const defaultFolder = resolveDefaultGeminiFolder(options.defaultFolder)
+    return createGeminiDriver({
+      defaultFolder,
+      defaultModel: options.model || "auto",
+      defaultEffort: options.effort || "auto",
+      log,
+    })
+  }
+  throw new Error(`Unsupported --driver value: "${options.driver}". Use "doubao" or "gemini".`)
+}
+
+async function main() {
+  const options = parseRuntimeArgs(process.argv.slice(2))
+  const log = (...parts) =>
+    process.stderr.write(`[acp-runtime:${options.driver || "unknown"} ${new Date().toISOString()}] ${parts.join(" ")}\n`)
+
+  const driver = buildDriver(options, log)
+  const adapter =
+    options.adapter === "multica"
+      ? createMulticaAdapter({ env: process.env, log })
+      : options.adapter === "none"
+        ? null
+        : (() => {
+            throw new Error(`Unsupported --adapter value: "${options.adapter}". Use "multica" or "none".`)
+          })()
+  const send = (msg) => process.stdout.write(`${JSON.stringify(msg)}\n`)
+  const harness = createDesktopHarness({
+    driver,
+    send,
+    log,
+    maxConcurrency: options.concurrency,
+    timeoutMs: options.timeoutMs,
+    requireExistingCwd: options.driver === "gemini",
+    sanitizeMulticaCli: Boolean(adapter),
+    issueBridge: adapter?.issueBridge ?? null,
+  })
+
+  const rl = readline.createInterface({ input: process.stdin })
+  rl.on("line", (line) => {
+    const trimmed = line.trim()
+    if (!trimmed) return
+    let msg
+    try {
+      msg = JSON.parse(trimmed)
+    } catch {
+      return log("Ignored invalid JSON line on stdin.")
+    }
+    Promise.resolve(harness.handleMessage(msg)).catch((err) => log("Unhandled error:", String(err?.message ?? err)))
+  })
+  rl.on("close", () => {
+    const force = setTimeout(() => process.exit(0), 45000)
+    force.unref?.()
+    harness.shutdown().finally(() => process.exit(0))
+  })
+
+  log(`ready driver=${options.driver} concurrency=${options.concurrency} timeoutMs=${options.timeoutMs}`)
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(new URL(import.meta.url))) {
+  main().catch((err) => {
+    process.stderr.write(`[acp-runtime] fatal: ${err?.message ?? err}\n`)
+    process.exit(1)
+  })
+}

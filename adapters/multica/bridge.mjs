@@ -1,0 +1,1001 @@
+import fs from "node:fs"
+import os from "node:os"
+import path from "node:path"
+import { fileURLToPath } from "node:url"
+import { spawn } from "node:child_process"
+import { createHash } from "node:crypto"
+
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..")
+
+export const KNOWN_SKILLS = [
+  "acceptance-and-spec",
+  "review-report",
+  "test-discipline",
+  "systematic-debugging",
+  "karpathy-guidelines",
+  "tech-doc-style-chinese",
+  "qu-ai-wei",
+  "repo-and-delivery",
+]
+
+// Pure Multica CLI manual — never forwarded to desktop apps.
+export const DEFAULT_EXCLUDED_SKILLS = new Set([
+  "multica-platform",
+])
+
+const TRANSIENT_ERROR_RE = /TLS handshake timed out|connection lost|context deadline exceeded|\bEOF\b|i\/o timeout/i
+
+const MULTICA_CLI_LINE_RE =
+  /\bmultica(?:\.exe)?["']?\s+(?:issue|doc|squad|agent|workflow|skill|runtime|attachment|repo|chat|daemon|workspace|app|project)\s+[a-z-]+|--content-(?:file|stdin)|--idempotency-key|\bMULTICA_CLI_PATH\b|\bMULTICA_GH_PATH\b|Remove-Item\s+[^\s]*reply\.md|\brm\s+[^\s]*reply\.md/i
+
+const FEISHU_DESKTOP_CLICK_RE =
+  /(?:^|[，,；;。])\s*(?:请\s*)?(?:(?:(?:先|再)?(?:打开|启动|切换到)[^，,；;。]*?(?:飞书|Lark|Feishu)(?:桌面)?(?:客户端|应用)|(?:通过|使用|用)(?:桌面操控|模拟点击)[^，,；;。]*|(?:open|launch)\s+(?:the\s+)?(?:signed[- ]in\s+)?(?:Lark|Feishu)(?:\s+desktop)?\s+(?:client|app))\s*)(?:[，,；;。]\s*(?:再|然后)?(?:进入|打开|点击)(?:飞书)?(?:日历|聊天|文档)[^，,；;。]*)*(?:[，,；;。]\s*(?:然后|再)?\s*)?/gi
+
+const UUID_RE = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+
+function dedupe(arr) {
+  return [...new Set((arr || []).filter(Boolean))]
+}
+
+function compileRegex(pattern, flags = "i", log = () => {}, label = "pattern") {
+  if (!pattern) return null
+  if (pattern instanceof RegExp) return pattern
+  try {
+    return new RegExp(String(pattern), flags)
+  } catch (err) {
+    log(`issue-bridge warn: invalid regex for ${label}: ${err?.message ?? err}`)
+    return null
+  }
+}
+
+function normalizeBridgeConfig(raw = {}, log = () => {}) {
+  const src = raw && typeof raw === "object" ? raw : {}
+  const blockedDocIds = new Set(
+    (Array.isArray(src.blockedDocIds) ? src.blockedDocIds : [])
+      .map((id) => String(id ?? "").trim().toLowerCase())
+      .filter(Boolean),
+  )
+  const blockedDocTitlePatterns = (Array.isArray(src.blockedDocTitlePatterns) ? src.blockedDocTitlePatterns : [])
+    .map((p, i) => compileRegex(p, "i", log, `blockedDocTitlePatterns[${i}]`))
+    .filter(Boolean)
+  const excludedSkills = new Set(
+    (Array.isArray(src.excludedSkills) ? src.excludedSkills : [...DEFAULT_EXCLUDED_SKILLS])
+      .map((s) => String(s ?? "").trim().toLowerCase())
+      .filter(Boolean),
+  )
+  const defaultIssueSkills = dedupe(
+    (Array.isArray(src.defaultIssueSkills) ? src.defaultIssueSkills : [])
+      .map((s) => String(s ?? "").trim())
+      .filter(Boolean),
+  )
+  const kbCuePattern = compileRegex(src.kbCuePattern, "i", log, "kbCuePattern")
+  const chatDocKeywordRules = (Array.isArray(src.chatDocKeywordRules) ? src.chatDocKeywordRules : [])
+    .map((r, i) => {
+      const test = compileRegex(r?.test, "i", log, `chatDocKeywordRules[${i}].test`)
+      const titleMatch = compileRegex(r?.titleMatch, "i", log, `chatDocKeywordRules[${i}].titleMatch`)
+      return test && titleMatch ? { test, titleMatch } : null
+    })
+    .filter(Boolean)
+  const skillDomainRules = (Array.isArray(src.skillDomainRules) ? src.skillDomainRules : [])
+    .map((r, i) => {
+      const lineMatch = compileRegex(r?.lineMatch, "i", log, `skillDomainRules[${i}].lineMatch`)
+      const corpusMatch = compileRegex(r?.corpusMatch, "i", log, `skillDomainRules[${i}].corpusMatch`)
+      return lineMatch && corpusMatch ? { lineMatch, corpusMatch } : null
+    })
+    .filter(Boolean)
+  const projectAliases = {}
+  if (src.projectAliases && typeof src.projectAliases === "object" && !Array.isArray(src.projectAliases)) {
+    for (const [k, v] of Object.entries(src.projectAliases)) {
+      if (k && typeof v === "string" && v.trim()) {
+        projectAliases[k] = v.trim()
+      }
+    }
+  }
+  return {
+    blockedDocIds,
+    blockedDocTitlePatterns,
+    excludedSkills,
+    defaultIssueSkills,
+    kbCuePattern,
+    chatDocKeywordRules,
+    skillDomainRules,
+    projectAliases,
+  }
+}
+
+const EMPTY_BRIDGE_CONFIG = normalizeBridgeConfig({})
+
+/**
+ * Loads optional workspace-specific Multica bridge rules from disk without
+ * embedding private IDs or internal keywords in source code.
+ * When `explicitConfig` is provided, disk config files are skipped for test isolation.
+ */
+export function loadBridgeConfig({ env = process.env, configPath = "", explicitConfig = null, log = () => {} } = {}) {
+  if (explicitConfig !== null && explicitConfig !== undefined) {
+    return normalizeBridgeConfig(explicitConfig, log)
+  }
+  const homeDir = env?.USERPROFILE || env?.HOME || os.homedir()
+  const candidates = [
+    configPath || "",
+    env?.DESKTOP_ACP_BRIDGE_CONFIG || "",
+    path.join(REPO_ROOT, "config", "multica-bridge.local.json"),
+    homeDir ? path.join(homeDir, ".config", "multica-desktop-acp", "multica-bridge.json") : "",
+  ].filter(Boolean)
+
+  for (const candidate of candidates) {
+    try {
+      const rawText = fs.readFileSync(candidate, "utf8")
+      const parsed = JSON.parse(rawText.replace(/^\uFEFF/, ""))
+      if (parsed && typeof parsed === "object") {
+        return normalizeBridgeConfig(parsed, log)
+      }
+    } catch (err) {
+      if (err?.code !== "ENOENT") {
+        log(`issue-bridge warn: failed to load bridge config ${candidate}: ${err?.message ?? err}`)
+      }
+    }
+  }
+  return EMPTY_BRIDGE_CONFIG
+}
+
+function isBlockedDoc(id, title = "", cfg = EMPTY_BRIDGE_CONFIG) {
+  if (id && cfg.blockedDocIds.has(String(id).toLowerCase())) return true
+  if (title && cfg.blockedDocTitlePatterns.some((re) => re.test(String(title)))) return true
+  return false
+}
+
+/**
+ * Reads <cwd>/.multica/daemon_task_context.json written by Multica Daemon
+ * to determine whether the current ACP session is an issue task or a chat turn.
+ */
+export function detectMulticaTaskContext(cwd) {
+  if (!cwd || typeof cwd !== "string") return null
+  const contextPath = path.join(cwd, ".multica", "daemon_task_context.json")
+  let raw
+  try {
+    raw = fs.readFileSync(contextPath, "utf8")
+  } catch {
+    return null
+  }
+  let parsed
+  try {
+    parsed = JSON.parse(raw.replace(/^\uFEFF/, ""))
+  } catch {
+    return null
+  }
+  if (!parsed || typeof parsed !== "object") return null
+  const issueId = typeof parsed.issue_id === "string" ? parsed.issue_id.trim() : ""
+  const chatSessionId = typeof parsed.chat_session_id === "string" ? parsed.chat_session_id.trim() : ""
+  const agentId = typeof parsed.agent_id === "string" ? parsed.agent_id.trim() : ""
+  if (issueId) return { mode: "issue", issueId, agentId }
+  if (chatSessionId) return { mode: "chat", chatSessionId, agentId }
+  return null
+}
+
+/**
+ * Extracts Multica document / issue / project UUID references from raw text
+ * BEFORE stripPlatformNoise removes CLI commands and mention URLs.
+ */
+export function extractMulticaReferences(text, cfg = EMPTY_BRIDGE_CONFIG) {
+  const src = String(text ?? "")
+  const docIds = []
+  const issueIds = []
+  const projectIds = []
+
+  const docCliRe = new RegExp(`\\bmultica(?:\\.exe)?["']?\\s+doc\\s+get\\s+["']?(${UUID_RE})["']?`, "gi")
+  const docMentionRe = new RegExp(`mention://doc/(${UUID_RE})`, "gi")
+  const docUrlRe = new RegExp(`/docs?/(${UUID_RE})`, "gi")
+  const issueMentionRe = new RegExp(`mention://issue/(${UUID_RE})`, "gi")
+  const projectMentionRe = new RegExp(`mention://project/(${UUID_RE})`, "gi")
+
+  for (const re of [docCliRe, docMentionRe, docUrlRe]) {
+    for (const m of src.matchAll(re)) {
+      const id = m[1].toLowerCase()
+      if (!isBlockedDoc(id, "", cfg)) docIds.push(id)
+    }
+  }
+  for (const m of src.matchAll(issueMentionRe)) issueIds.push(m[1].toLowerCase())
+  for (const m of src.matchAll(projectMentionRe)) projectIds.push(m[1].toLowerCase())
+
+  return {
+    docIds: dedupe(docIds),
+    issueIds: dedupe(issueIds),
+    projectIds: dedupe(projectIds),
+  }
+}
+
+/**
+ * Parses thread/reply identifiers and issue references from the raw Multica trigger prompt
+ * BEFORE CLI lines are stripped.
+ */
+export function parseIssueTriggerFromPrompt(rawPrompt) {
+  const text = String(rawPrompt ?? "")
+  const parentMatch = text.match(new RegExp(`--parent\\s+["']?(${UUID_RE})["']?`, "i"))
+  const triggerMatch = text.match(new RegExp(`trigger(?:ing)?\\s+comment[^\\n0-9a-f]*(${UUID_RE})`, "i"))
+  const threadMatch = text.match(new RegExp(`--thread\\s+["']?(${UUID_RE})["']?`, "i"))
+  const issueMatch = text.match(
+    new RegExp(`\\bmultica(?:\\.exe)?["']?\\s+issue\\s+(?:get|comment\\s+add)\\s+["']?(${UUID_RE}|[A-Z]+-\\d+)["']?`, "i"),
+  )
+  const parentCommentId = parentMatch?.[1] || triggerMatch?.[1] || threadMatch?.[1] || ""
+  const threadId = threadMatch?.[1] || parentCommentId || ""
+  const issueIdFromPrompt = issueMatch?.[1] || ""
+  return { parentCommentId, threadId, issueIdFromPrompt }
+}
+
+/**
+ * Discovers existing skill directories in priority order, including Multica's
+ * hermes-sessions skill cache for custom ACP runtimes.
+ */
+export function discoverSkillRoots(cwd, env = process.env, taskCtx = null) {
+  const candidates = []
+  if (cwd) candidates.push(path.join(cwd, ".agents", "skills"))
+  if (env?.HERMES_HOME) candidates.push(path.join(env.HERMES_HOME, "skills"))
+  if (cwd) candidates.push(path.join(cwd, "..", "hermes-home", "skills"))
+
+  const homeDir = env?.USERPROFILE || env?.HOME || os.homedir()
+  const profilesDir = homeDir ? path.join(homeDir, ".multica", "profiles") : ""
+  if (profilesDir && fs.existsSync(profilesDir)) {
+    try {
+      const profiles = fs.readdirSync(profilesDir, { withFileTypes: true }).filter((d) => d.isDirectory())
+      for (const p of profiles) {
+        const hsBase = path.join(profilesDir, p.name, "hermes-sessions")
+        if (!fs.existsSync(hsBase)) continue
+        const agentId = taskCtx?.agentId || ""
+        const agentDirs = agentId
+          ? [path.join(hsBase, agentId, "default")]
+          : fs.readdirSync(hsBase, { withFileTypes: true })
+            .filter((d) => d.isDirectory())
+            .map((d) => path.join(hsBase, d.name, "default"))
+
+        for (const agentDefault of agentDirs) {
+          if (!fs.existsSync(agentDefault)) continue
+          if (taskCtx?.mode === "chat" && taskCtx?.chatSessionId) {
+            candidates.push(path.join(agentDefault, `chat_${taskCtx.chatSessionId}`, "skills"))
+          }
+          if (taskCtx?.mode === "issue" && taskCtx?.issueId) {
+            candidates.push(path.join(agentDefault, `issue_${taskCtx.issueId}`, "skills"))
+          }
+          try {
+            const siblings = fs.readdirSync(agentDefault, { withFileTypes: true })
+              .filter((d) => d.isDirectory())
+              .map((d) => {
+                const skillDir = path.join(agentDefault, d.name, "skills")
+                try {
+                  return { skillDir, mtimeMs: fs.statSync(skillDir).mtimeMs }
+                } catch {
+                  return null
+                }
+              })
+              .filter(Boolean)
+              .sort((a, b) => b.mtimeMs - a.mtimeMs)
+            if (siblings.length > 0) candidates.push(siblings[0].skillDir)
+          } catch {
+            // ignore unreadable sibling session dirs
+          }
+        }
+      }
+    } catch {
+      // ignore unreadable profile roots
+    }
+  }
+
+  const seen = new Set()
+  const roots = []
+  for (const dir of candidates) {
+    if (!dir) continue
+    const resolved = path.resolve(dir)
+    const key = resolved.toLowerCase()
+    if (seen.has(key)) continue
+    try {
+      if (fs.statSync(resolved).isDirectory()) {
+        seen.add(key)
+        roots.push(resolved)
+      }
+    } catch {
+      // skip missing dirs
+    }
+  }
+  return roots
+}
+
+/**
+ * Lists available non-excluded skill names discovered on disk, falling back to KNOWN_SKILLS.
+ */
+export function listAvailableSkillNames(cwd, env = process.env, taskCtx = null, cfg = EMPTY_BRIDGE_CONFIG) {
+  const roots = discoverSkillRoots(cwd, env, taskCtx)
+  const names = new Set()
+  for (const root of roots) {
+    try {
+      for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue
+        if (cfg.excludedSkills.has(entry.name.toLowerCase())) continue
+        if (fs.existsSync(path.join(root, entry.name, "SKILL.md"))) {
+          names.add(entry.name)
+        }
+      }
+    } catch {
+      // ignore unreadable root
+    }
+  }
+  if (names.size === 0) {
+    return KNOWN_SKILLS.filter((n) => !cfg.excludedSkills.has(n.toLowerCase()))
+  }
+  return [...names].sort()
+}
+
+/**
+ * Extracts technical skill names referenced in prompt or comment text.
+ */
+export function extractReferencedSkills(text, candidateSkills = KNOWN_SKILLS, cfg = EMPTY_BRIDGE_CONFIG) {
+  const src = String(text ?? "")
+  const found = []
+  for (const name of candidateSkills) {
+    if (!name || cfg.excludedSkills.has(String(name).toLowerCase())) continue
+    const escaped = String(name).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+    if (new RegExp(`(?<![A-Za-z0-9_-])${escaped}(?![A-Za-z0-9_-])`, "i").test(src)) {
+      found.push(name)
+    }
+  }
+  return dedupe(found)
+}
+
+/**
+ * Removes Multica CLI instructions, wrapper headers, platform boilerplate sections,
+ * and Feishu desktop-clicking phrases while keeping ordinary local paths and business text.
+ */
+export function stripPlatformNoise(text) {
+  let s = String(text ?? "").replace(/\r\n/g, "\n").replace(/\r/g, "\n")
+
+  // Convert Multica mention links to plain readable names.
+  s = s.replace(/\[@([^\]]+)\]\(mention:\/\/[^)]+\)/g, "@$1")
+  s = s.replace(/\[([^\]]+)\]\(mention:\/\/[^)]+\)/g, "$1")
+
+  // Strip wrapper headers.
+  s = s.replace(/^\s*You are running as a chat assistant for a Multica workspace\.\s*\n+/i, "")
+  s = s.replace(/^\s*Audience:\s*[^\n]+\n+/i, "")
+  s = s.replace(/^\s*User message:\s*\n+/i, "")
+
+  // Strip Multica boilerplate blocks.
+  s = s.replace(/(?:^|\n)To include a file or image you produced in your reply, run `?multica attachment upload[\s\S]*?(?=\n\s*\n|$)/gi, "\n")
+  s = s.replace(/(?:^|\n)For repository work, use the listed checkout command directly with --ref[\s\S]*?(?=\n\s*\n|$)/gi, "\n")
+  s = s.replace(/(?:^|\n)##\s+On Behalf Of\b[ \t]*\n+[\s\S]*?(?=\n##\s+|\nThis runtime could not load|\n\s*\n\s*\n|$)/gi, "\n")
+  s = s.replace(/(?:^|\n)##\s+Session Continuity Notice\b[ \t]*\n+[\s\S]*?(?=\n##\s+|\n\s*\n\s*\n|$)/gi, "\n")
+  s = s.replace(/(?:^|\n)This runtime could not load these MCP servers in this run:[\s\S]*?(?=\n\s*\n|$)/gi, "\n")
+  s = s.replace(/^\s*\*\*You are:.*?\*\*\s*(?:\(ID:[^)]+\))?\s*$/gim, "")
+
+  return s
+    .split("\n")
+    .filter((line) => !MULTICA_CLI_LINE_RE.test(line))
+    .filter((line) => !/^\s*`?&?\s*"?\$env:MULTICA_CLI_PATH"?/i.test(line))
+    .filter((line) => !/^\s*`?"?\$MULTICA_CLI_PATH"?/i.test(line))
+    .map((line) => (/飞书|\b(?:Feishu|Lark)\b/i.test(line) ? line.replace(FEISHU_DESKTOP_CLICK_RE, "") : line))
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim()
+}
+
+function extractMarkdownSection(content, headingTitle) {
+  const escaped = headingTitle.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+  const re = new RegExp(`^##\\s+${escaped}\\s*\\r?\\n([\\s\\S]*?)(?=^##\\s+|<!-- END MULTICA-RUNTIME|(?![\\s\\S]))`, "m")
+  const match = String(content ?? "").match(re)
+  return match ? match[1] : ""
+}
+
+/**
+ * Extracts ONLY the `## Agent Identity` section from `<cwd>/AGENTS.md` and strips platform noise.
+ */
+export function extractCleanAgentIdentity(cwd) {
+  if (!cwd) return ""
+  const agentsPath = path.join(cwd, "AGENTS.md")
+  let content
+  try {
+    content = fs.readFileSync(agentsPath, "utf8")
+  } catch {
+    return ""
+  }
+  const raw = extractMarkdownSection(content, "Agent Identity")
+  return raw ? stripPlatformNoise(raw) : ""
+}
+
+/**
+ * Extracts project context (`resources.json` + `AGENTS.md ## Project Context`),
+ * workspace Git repositories (`## Repositories`), and embedded KB doc IDs.
+ */
+export function extractProjectAndRepoContext(cwd, cfg = EMPTY_BRIDGE_CONFIG) {
+  const empty = { projectText: "", repoUrls: [], docIds: [], projectTitle: "" }
+  if (!cwd) return empty
+
+  const docIds = []
+  const repoUrls = []
+  const parts = []
+  let projectTitle = ""
+  let rawProjectDesc = ""
+  const resourceLines = []
+
+  const resourcesPath = path.join(cwd, ".multica", "project", "resources.json")
+  try {
+    const parsed = safeJsonParse(fs.readFileSync(resourcesPath, "utf8"))
+    if (parsed && typeof parsed === "object") {
+      if (typeof parsed.project_title === "string") projectTitle = parsed.project_title.trim()
+      if (typeof parsed.project_description === "string") rawProjectDesc = parsed.project_description
+      if (Array.isArray(parsed.resources)) {
+        for (const r of parsed.resources) {
+          if (!r || typeof r !== "object") continue
+          const serialized = JSON.stringify(r)
+          docIds.push(...extractMulticaReferences(serialized, cfg).docIds)
+          const rLabel = [r.title || r.name, r.url || r.path || r.uri].filter(Boolean).join(" — ")
+          if (rLabel) resourceLines.push(`- ${stripPlatformNoise(rLabel)}`)
+        }
+      }
+    }
+  } catch {
+    // resources.json is optional
+  }
+
+  let agentsContent = ""
+  try {
+    agentsContent = fs.readFileSync(path.join(cwd, "AGENTS.md"), "utf8")
+  } catch {
+    // AGENTS.md is optional
+  }
+
+  const rawAgentsProject = agentsContent ? extractMarkdownSection(agentsContent, "Project Context") : ""
+  const rawAgentsRepos = agentsContent ? extractMarkdownSection(agentsContent, "Repositories") : ""
+
+  docIds.push(...extractMulticaReferences(rawProjectDesc, cfg).docIds)
+  docIds.push(...extractMulticaReferences(rawAgentsProject, cfg).docIds)
+
+  if (rawAgentsRepos) {
+    const urlMatches = rawAgentsRepos.match(/(?:https?:\/\/[^\s)>"']+|git@[^\s)>"']+)/gi) || []
+    repoUrls.push(...urlMatches.map((u) => u.replace(/[.,;]+$/, "")))
+  }
+
+  if (projectTitle) parts.push(`当前项目：${projectTitle}`)
+  const cleanedDesc = stripPlatformNoise(rawProjectDesc)
+  if (cleanedDesc) {
+    parts.push(`项目说明：\n${cleanedDesc}`)
+  } else if (rawAgentsProject) {
+    const cleanedAgentsProject = stripPlatformNoise(rawAgentsProject)
+      .replace(/^The active project for this task is[^\n]*\n*/i, "")
+      .replace(/^Project description[^\n]*\n*/i, "")
+      .replace(/^This project has no resources attached yet\.?\s*$/gim, "")
+      .trim()
+    if (cleanedAgentsProject) parts.push(`项目说明：\n${cleanedAgentsProject}`)
+  }
+
+  if (resourceLines.length > 0) {
+    parts.push(`项目挂载资源：\n${resourceLines.join("\n")}`)
+  }
+
+  const uniqueRepos = dedupe(repoUrls)
+  if (uniqueRepos.length > 0) {
+    parts.push(`工作区仓库：\n${uniqueRepos.map((u) => `- ${u}`).join("\n")}`)
+  }
+
+  return {
+    projectText: parts.join("\n\n").trim(),
+    repoUrls: uniqueRepos,
+    docIds: dedupe(docIds).filter((id) => !isBlockedDoc(id, "", cfg)),
+    projectTitle,
+  }
+}
+
+function stripYamlFrontmatter(md) {
+  return String(md ?? "").replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, "")
+}
+
+/**
+ * Loads referenced pure-technical SKILL.md docs from discovered skill dirs and strips platform CLI noise.
+ */
+export function loadCleanSkillDocs(
+  cwd,
+  env = process.env,
+  skillNames = [],
+  maxPerSkill = 4500,
+  taskCtx = null,
+  cfg = EMPTY_BRIDGE_CONFIG,
+) {
+  if (!Array.isArray(skillNames) || skillNames.length === 0) return []
+  const searchRoots = discoverSkillRoots(cwd, env, taskCtx)
+  const docs = []
+  for (const name of dedupe(skillNames)) {
+    if (!name || cfg.excludedSkills.has(String(name).toLowerCase())) continue
+    let raw = ""
+    for (const root of searchRoots) {
+      const candidate = path.join(root, name, "SKILL.md")
+      try {
+        raw = fs.readFileSync(candidate, "utf8")
+        break
+      } catch {
+        continue
+      }
+    }
+    if (!raw) continue
+    let body = stripPlatformNoise(stripYamlFrontmatter(raw))
+    if (!body) continue
+    if (body.length > maxPerSkill) {
+      body = `${body.slice(0, maxPerSkill)}\n...(truncated)`
+    }
+    docs.push({ name, content: body, raw })
+  }
+  return docs
+}
+
+/**
+ * Extracts KB doc IDs referenced inside loaded skills when the task/chat context
+ * satisfies configured `skillDomainRules`.
+ */
+export function extractSkillDocIds(skillDocs, contextCorpus = "", cfg = EMPTY_BRIDGE_CONFIG) {
+  const corpus = String(contextCorpus ?? "")
+  const docIds = []
+  for (const skill of skillDocs || []) {
+    const raw = String(skill?.raw ?? "")
+    if (!raw) continue
+    for (const line of raw.split(/\r?\n/)) {
+      const refs = extractMulticaReferences(line, cfg).docIds
+      if (refs.length === 0) continue
+      const blockedByDomain = cfg.skillDomainRules.some(
+        (rule) => rule.lineMatch.test(line) && !rule.corpusMatch.test(corpus),
+      )
+      if (blockedByDomain) continue
+      docIds.push(...refs)
+    }
+  }
+  return dedupe(docIds).filter((id) => !isBlockedDoc(id, "", cfg))
+}
+
+function ensureTlsMlKemDisabled(godebug = "") {
+  const value = String(godebug ?? "").trim()
+  if (!value) return "tlsmlkem=0"
+  if (/\btlsmlkem=/i.test(value)) return value
+  return `${value},tlsmlkem=0`
+}
+
+function runCliOnce(cliPath, args, { cwd, env, timeoutMs = 45000 }) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(cliPath, args, {
+      cwd: cwd || undefined,
+      env,
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+      shell: false,
+    })
+    let stdout = ""
+    let stderr = ""
+    let settled = false
+    const timer = setTimeout(() => {
+      if (settled) return
+      settled = true
+      try { child.kill() } catch {}
+      reject(new Error(`multica CLI timed out after ${timeoutMs}ms: ${args.slice(0, 3).join(" ")}`))
+    }, timeoutMs)
+    child.stdout.on("data", (d) => { stdout += d.toString() })
+    child.stderr.on("data", (d) => { stderr += d.toString() })
+    child.on("error", (err) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      reject(err)
+    })
+    child.on("exit", (code) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      if (code !== 0) {
+        const detail = stderr.trim() || stdout.trim() || `exit code ${code}`
+        return reject(new Error(`multica CLI failed (${code}): ${detail}`))
+      }
+      resolve(stdout)
+    })
+  })
+}
+
+function sleep(ms) {
+  return new Promise((r) => setTimeout(r, ms))
+}
+
+/**
+ * Creates a resilient runner for the Multica CLI (never passed to desktop child apps).
+ */
+export function createMulticaCliRunner({ env = process.env, log = () => {}, maxRetries = 3, retryDelayMs = 2000 } = {}) {
+  const defaultCli = path.join(
+    env.LOCALAPPDATA || "",
+    "Programs",
+    "@multicadesktop",
+    "resources",
+    "app.asar.unpacked",
+    "resources",
+    "bin",
+    "multica.exe",
+  )
+  const cliPath = env.MULTICA_CLI_PATH || defaultCli
+
+  return async function runCli(args, { cwd, timeoutMs = 45000 } = {}) {
+    const childEnv = {
+      ...env,
+      GODEBUG: ensureTlsMlKemDisabled(env.GODEBUG),
+    }
+    let lastError
+    for (let attempt = 1; attempt <= maxRetries; attempt++) {
+      try {
+        return await runCliOnce(cliPath, args, { cwd, env: childEnv, timeoutMs })
+      } catch (err) {
+        lastError = err
+        const isTransient = TRANSIENT_ERROR_RE.test(String(err?.message ?? err))
+        if (!isTransient || attempt >= maxRetries) throw err
+        log(`multica CLI transient retry ${attempt}/${maxRetries}: ${err?.message ?? err}`)
+        await sleep(retryDelayMs)
+      }
+    }
+    throw lastError
+  }
+}
+
+function safeJsonParse(raw) {
+  try {
+    return JSON.parse(String(raw ?? "").replace(/^\uFEFF/, ""))
+  } catch {
+    return null
+  }
+}
+
+function formatCommentEntry(c) {
+  if (!c || typeof c !== "object") return ""
+  const who = c.author_type === "member" ? "负责人" : c.author_type === "agent" ? "成员" : "系统"
+  const body = stripPlatformNoise(c.content ?? "")
+  if (!body) return ""
+  return `- [${who}] (${c.created_at || ""}): ${body}`
+}
+
+function assembleBoundedPrompt(sections, maxPromptChars) {
+  const ordered = sections.filter((s) => s && s.content && s.content.trim())
+  const priorityOrder = ["task", "discussion", "project", "trigger", "docs", "role", "skills"]
+  const included = new Map()
+  let used = 0
+
+  for (const key of priorityOrder) {
+    const sec = ordered.find((s) => s.key === key)
+    if (!sec) continue
+    const block = `[${sec.title}]\n${sec.content.trim()}`
+    if (used + block.length + 2 <= maxPromptChars) {
+      included.set(key, block)
+      used += block.length + 2
+    } else if (maxPromptChars - used > 300) {
+      const budget = maxPromptChars - used - 32
+      included.set(key, `${block.slice(0, budget)}\n...(truncated)`)
+      used = maxPromptChars
+    }
+  }
+
+  const displayOrder = ["role", "project", "task", "discussion", "trigger", "docs", "skills"]
+  return displayOrder.map((k) => included.get(k)).filter(Boolean).join("\n\n").trim()
+}
+
+/**
+ * Harness-managed Multica Issue & Knowledge Bridge:
+ *   - Issue Mode: pre-fetches project context, repo URLs, issue, comments, parent summary,
+ *                 clean Agent Identity, referenced KB docs, and dynamic pure-technical SKILL.md docs.
+ *                 Delivers reply via idempotent `multica issue comment add`.
+ *   - Chat Mode: zero-CLI fast path for ordinary chat; on-demand expands @mentioned docs/issues/projects,
+ *                explicitly named skills, and configured KB keyword matches (never calls comment add).
+ */
+export function createMulticaIssueBridge({
+  env = process.env,
+  cliRunner,
+  log = () => {},
+  maxPromptChars = 40000,
+  bridgeConfig = null,
+  configPath = "",
+} = {}) {
+  const runCli = cliRunner ?? createMulticaCliRunner({ env, log })
+  const cfg = loadBridgeConfig({ env, configPath, explicitConfig: bridgeConfig, log })
+
+  async function tryReadJson(args, cwd, label) {
+    try {
+      const out = await runCli(args, { cwd })
+      return safeJsonParse(out)
+    } catch (err) {
+      log(`issue-bridge warn (${label}): ${err?.message ?? err}`)
+      return null
+    }
+  }
+
+  async function fetchCleanDocs(docIds, cwd, maxPerDoc = 8000) {
+    const ids = dedupe(docIds).filter((id) => !isBlockedDoc(id, "", cfg)).slice(0, 6)
+    if (ids.length === 0) return ""
+    const results = await Promise.all(
+      ids.map((id) => tryReadJson(["doc", "get", id, "--output", "json"], cwd, `doc get ${id}`)),
+    )
+    const blocks = []
+    for (const doc of results) {
+      if (!doc || typeof doc !== "object") continue
+      const title = String(doc.title || "").trim()
+      if (isBlockedDoc(doc.id, title, cfg)) continue
+      let body = stripPlatformNoise(doc.content ?? "")
+      if (!body) continue
+      if (body.length > maxPerDoc) {
+        body = `${body.slice(0, maxPerDoc)}\n...(truncated)`
+      }
+      blocks.push(`## 参考文档：${title || doc.id}\n${body}`)
+    }
+    return blocks.join("\n\n")
+  }
+
+  async function prepareChatMode({ ctx, cwd, rawPrompt }) {
+    const refs = extractMulticaReferences(rawPrompt, cfg)
+    const availableSkills = listAvailableSkillNames(cwd, env, ctx, cfg)
+    const referencedSkills = extractReferencedSkills(rawPrompt, availableSkills, cfg)
+    const hasKbCue = cfg.kbCuePattern ? cfg.kbCuePattern.test(String(rawPrompt ?? "")) : false
+
+    // Fast path: ordinary casual chat stays 100% zero-CLI and zero-latency.
+    if (
+      refs.docIds.length === 0 &&
+      refs.issueIds.length === 0 &&
+      refs.projectIds.length === 0 &&
+      referencedSkills.length === 0 &&
+      !hasKbCue
+    ) {
+      return { isIssue: false }
+    }
+
+    const docIds = [...refs.docIds]
+    const projectBlocks = []
+    const matchedProjects = []
+
+    if (hasKbCue || refs.projectIds.length > 0) {
+      const [docsListRaw, projectsListRaw] = await Promise.all([
+        hasKbCue ? tryReadJson(["doc", "list", "--output", "json"], cwd, "doc list") : Promise.resolve(null),
+        tryReadJson(["project", "list", "--output", "json"], cwd, "project list"),
+      ])
+      const allDocs = Array.isArray(docsListRaw?.docs)
+        ? docsListRaw.docs
+        : Array.isArray(docsListRaw)
+          ? docsListRaw
+          : []
+      const allProjects = Array.isArray(projectsListRaw) ? projectsListRaw : []
+
+      for (const rule of cfg.chatDocKeywordRules) {
+        if (!rule.test.test(String(rawPrompt ?? ""))) continue
+        for (const d of allDocs) {
+          if (!d?.id || isBlockedDoc(d.id, d.title, cfg)) continue
+          if (rule.titleMatch.test(String(d.title || ""))) docIds.push(String(d.id).toLowerCase())
+        }
+      }
+
+      for (const p of allProjects) {
+        if (!p?.id) continue
+        const pId = String(p.id).toLowerCase()
+        const pTitle = String(p.title || "")
+        const titleMatched =
+          pTitle &&
+          pTitle.length >= 2 &&
+          new RegExp(pTitle.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i").test(String(rawPrompt ?? ""))
+        const aliasMatched = Object.entries(cfg.projectAliases).some(([alias, target]) => {
+          const aliasRe = compileRegex(alias, "i")
+          return aliasRe && aliasRe.test(String(rawPrompt ?? "")) && pTitle.toLowerCase().includes(target.toLowerCase())
+        })
+        if (refs.projectIds.includes(pId) || titleMatched || aliasMatched) {
+          matchedProjects.push(p)
+        }
+      }
+    }
+
+    for (const p of matchedProjects.slice(0, 3)) {
+      const rawDesc = String(p.description || "")
+      docIds.push(...extractMulticaReferences(rawDesc, cfg).docIds)
+      const cleanedDesc = stripPlatformNoise(rawDesc)
+      projectBlocks.push(`- 项目：${p.title}${cleanedDesc ? `\n${cleanedDesc}` : ""}`)
+    }
+
+    const issueBlocks = []
+    if (refs.issueIds.length > 0) {
+      const issues = await Promise.all(
+        refs.issueIds.slice(0, 3).map((id) => tryReadJson(["issue", "get", id, "--compact", "--output", "json"], cwd, `issue get ${id}`)),
+      )
+      for (const iss of issues) {
+        if (!iss || typeof iss !== "object") continue
+        const label = [iss.identifier, iss.title].filter(Boolean).join(" · ")
+        const desc = stripPlatformNoise(iss.description || "").slice(0, 2000)
+        if (label || desc) issueBlocks.push(`- ${label}${iss.status ? ` (${iss.status})` : ""}${desc ? `\n${desc}` : ""}`)
+      }
+    }
+
+    const skillDocs = loadCleanSkillDocs(cwd, env, referencedSkills, 4500, ctx, cfg)
+    docIds.push(...extractSkillDocIds(skillDocs, `${rawPrompt}\n${projectBlocks.join("\n")}`, cfg))
+
+    const docsContent = await fetchCleanDocs(docIds, cwd)
+    const projectContent = projectBlocks.join("\n\n")
+    const issueContent = issueBlocks.join("\n\n")
+    const skillsContent = skillDocs.map((s) => `## 规范：${s.name}\n${s.content}`).join("\n\n")
+
+    if (!docsContent && !projectContent && !issueContent && !skillsContent) {
+      return { isIssue: false }
+    }
+
+    const cleanedUser = stripPlatformNoise(rawPrompt)
+    const prompt = assembleBoundedPrompt(
+      [
+        { key: "project", title: "项目上下文", content: projectContent },
+        { key: "task", title: "参考工单", content: issueContent },
+        { key: "docs", title: "参考文档", content: docsContent },
+        { key: "skills", title: "相关执行规范", content: skillsContent },
+        { key: "trigger", title: "用户问题", content: cleanedUser },
+      ],
+      maxPromptChars,
+    )
+
+    return { isIssue: false, prompt }
+  }
+
+  return {
+    async prepare({ cwd, rawPrompt }) {
+      const ctx = detectMulticaTaskContext(cwd)
+      if (!ctx || ctx.mode !== "issue") {
+        return prepareChatMode({ ctx, cwd, rawPrompt })
+      }
+      const trigger = parseIssueTriggerFromPrompt(rawPrompt)
+      const issueId = ctx.issueId || trigger.issueIdFromPrompt
+      if (!issueId) {
+        return prepareChatMode({ ctx, cwd, rawPrompt })
+      }
+
+      log(`issue-bridge prepare issue=${issueId} parent=${trigger.parentCommentId || "(top-level)"}`)
+      const projectCtx = extractProjectAndRepoContext(cwd, cfg)
+      const [issue, rootsRaw, prefetchedThreadRaw] = await Promise.all([
+        tryReadJson(["issue", "get", issueId, "--compact", "--output", "json"], cwd, "issue get"),
+        tryReadJson(
+          ["issue", "comment", "list", issueId, "--roots-only", "--summary", "--compact", "--output", "json"],
+          cwd,
+          "comment list roots",
+        ),
+        trigger.threadId
+          ? tryReadJson(
+            ["issue", "comment", "list", issueId, "--thread", trigger.threadId, "--tail", "20", "--compact", "--output", "json"],
+            cwd,
+            "comment list thread",
+          )
+          : Promise.resolve(null),
+      ])
+      const roots = Array.isArray(rootsRaw) ? rootsRaw : []
+
+      let threadId = trigger.threadId
+      let threadRaw = prefetchedThreadRaw
+      if (!threadId && roots.length > 0) {
+        const lastRoot = roots[roots.length - 1]
+        if (lastRoot?.id) {
+          threadId = lastRoot.id
+          threadRaw = await tryReadJson(
+            ["issue", "comment", "list", issueId, "--thread", threadId, "--tail", "20", "--compact", "--output", "json"],
+            cwd,
+            "comment list thread",
+          )
+        }
+      }
+      const threadComments = Array.isArray(threadRaw) ? threadRaw : []
+
+      const parentIssue = issue?.parent_issue_id
+        ? await tryReadJson(
+          ["issue", "get", issue.parent_issue_id, "--fields", "identifier,title,status,description", "--compact", "--output", "json"],
+          cwd,
+          "parent issue get",
+        )
+        : null
+
+      const roleContent = extractCleanAgentIdentity(cwd)
+
+      const taskLines = []
+      if (issue) {
+        const label = [issue.identifier, issue.title].filter(Boolean).join(" · ")
+        if (label) taskLines.push(`标题：${label}`)
+        if (issue.status) taskLines.push(`当前状态：${issue.status}`)
+        if (issue.description) taskLines.push(`描述：\n${stripPlatformNoise(issue.description)}`)
+        if (Array.isArray(issue.pinned_comments) && issue.pinned_comments.length > 0) {
+          const pinned = issue.pinned_comments.map(formatCommentEntry).filter(Boolean)
+          if (pinned.length > 0) taskLines.push(`置顶结论：\n${pinned.join("\n")}`)
+        }
+      } else {
+        taskLines.push(`工单 ID：${issueId}（详情读取失败，请依据下方讨论与指令完成）`)
+      }
+      if (parentIssue) {
+        const pLabel = [parentIssue.identifier, parentIssue.title].filter(Boolean).join(" · ")
+        const pDesc = stripPlatformNoise(parentIssue.description || "").slice(0, 1200)
+        taskLines.push(`所属父单：${pLabel}${parentIssue.status ? ` (${parentIssue.status})` : ""}${pDesc ? `\n${pDesc}` : ""}`)
+      }
+      const taskContent = taskLines.join("\n\n")
+
+      const discussionLines = []
+      if (threadComments.length > 0) {
+        const formatted = threadComments.map(formatCommentEntry).filter(Boolean)
+        if (formatted.length > 0) discussionLines.push(`当前讨论串：\n${formatted.join("\n")}`)
+      }
+      const otherRoots = roots.filter((r) => r && r.id && r.id !== threadId).slice(-8)
+      if (otherRoots.length > 0) {
+        const summary = otherRoots.map(formatCommentEntry).filter(Boolean)
+        if (summary.length > 0) discussionLines.push(`其他近期讨论摘要：\n${summary.join("\n")}`)
+      }
+      const discussionContent = discussionLines.join("\n\n")
+
+      const cleanedTrigger = stripPlatformNoise(rawPrompt)
+      const isDupOfThread =
+        cleanedTrigger &&
+        threadComments.some((c) => stripPlatformNoise(c?.content || "") === cleanedTrigger)
+      const triggerContent = cleanedTrigger && !isDupOfThread ? cleanedTrigger : ""
+
+      const availableSkills = listAvailableSkillNames(cwd, env, ctx, cfg)
+      const skillCorpus = [
+        rawPrompt,
+        issue?.description || "",
+        parentIssue?.description || "",
+        projectCtx.projectText,
+        ...threadComments.map((c) => c?.content || ""),
+      ].join("\n")
+      const referencedSkills = extractReferencedSkills(skillCorpus, availableSkills, cfg)
+      const defaultSkills = cfg.defaultIssueSkills.filter((s) => availableSkills.includes(s))
+      const orderedSkills = dedupe([...defaultSkills, ...referencedSkills])
+      const skillDocs = loadCleanSkillDocs(cwd, env, orderedSkills, 4500, ctx, cfg)
+      const skillsContent = skillDocs.map((s) => `## 规范：${s.name}\n${s.content}`).join("\n\n")
+
+      const pinnedTexts = Array.isArray(issue?.pinned_comments) ? issue.pinned_comments.map((c) => c?.content || "") : []
+      const directDocIds = [
+        ...projectCtx.docIds,
+        ...extractMulticaReferences(rawPrompt, cfg).docIds,
+        ...extractMulticaReferences(issue?.description || "", cfg).docIds,
+        ...extractMulticaReferences(parentIssue?.description || "", cfg).docIds,
+        ...pinnedTexts.flatMap((t) => extractMulticaReferences(t, cfg).docIds),
+        ...threadComments.flatMap((c) => extractMulticaReferences(c?.content || "", cfg).docIds),
+        ...extractSkillDocIds(skillDocs, skillCorpus, cfg),
+      ]
+      const docsContent = await fetchCleanDocs(directDocIds, cwd)
+
+      const prompt = assembleBoundedPrompt(
+        [
+          { key: "role", title: "角色与边界", content: roleContent },
+          { key: "project", title: "项目与仓库信息", content: projectCtx.projectText },
+          { key: "task", title: "任务目标", content: taskContent },
+          { key: "discussion", title: "当前触发指令与相关讨论", content: discussionContent },
+          { key: "trigger", title: "本轮补充说明", content: triggerContent },
+          { key: "docs", title: "参考文档", content: docsContent },
+          { key: "skills", title: "相关执行规范", content: skillsContent },
+        ],
+        maxPromptChars,
+      )
+
+      return {
+        isIssue: true,
+        issueId,
+        parentCommentId: trigger.parentCommentId || "",
+        prompt: prompt || cleanedTrigger || "请根据当前工作目录和任务上下文完成本轮任务。",
+      }
+    },
+
+    async deliver({ issueId, parentCommentId, answer, cwd, taskId }) {
+      if (!issueId) throw new Error("Missing issueId for comment delivery.")
+      const body = String(answer ?? "").trim()
+      if (!body) throw new Error("Refusing to deliver an empty issue comment.")
+      const targetDir = cwd && fs.existsSync(cwd) ? cwd : process.cwd()
+      const safeTaskId = String(taskId || "reply").replace(/[^A-Za-z0-9_-]/g, "")
+      const replyFile = path.join(targetDir, `.multica-reply-${safeTaskId}.md`)
+      const idempotencyKey = createHash("sha256")
+        .update(`${issueId}\0${parentCommentId || ""}\0${body}`, "utf8")
+        .digest("hex")
+
+      fs.writeFileSync(replyFile, body, "utf8")
+      const args = ["issue", "comment", "add", issueId]
+      if (parentCommentId) args.push("--parent", parentCommentId)
+      args.push("--content-file", replyFile, "--idempotency-key", idempotencyKey, "--output", "json")
+
+      try {
+        const out = await runCli(args, { cwd: targetDir })
+        return safeJsonParse(out) ?? { ok: true }
+      } finally {
+        try {
+          fs.unlinkSync(replyFile)
+        } catch (err) {
+          if (err?.code !== "ENOENT") {
+            log(`issue-bridge warn: failed to clean temp reply file ${replyFile}: ${err?.message ?? err}`)
+          }
+        }
+      }
+    },
+  }
+}
