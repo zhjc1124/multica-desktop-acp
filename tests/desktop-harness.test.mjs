@@ -15,6 +15,13 @@ import {
 import { checkGeminiHealth, checkDoubaoHealth } from "../harness/desktop-health.mjs"
 import { parseRuntimeArgs, buildDoubaoArgs } from "../harness/acp-runtime.mjs"
 import {
+  computeDynamicWeeklyCap,
+  createGeminiQuotaGuardLoader,
+  evaluateQuotaGuard,
+  getActiveReserveWindows,
+  parseUtc8Timestamp,
+} from "../harness/gemini-quota-guard.mjs"
+import {
   loadBridgeConfig,
   detectMulticaTaskContext,
   parseIssueTriggerFromPrompt,
@@ -1110,6 +1117,410 @@ test("health checks never kill or restart when Win32 desktop is locked or inacce
   assert.equal(d.repaired, false)
   assert.equal(d.action_needed, "unlock_desktop")
   assert.equal(dCalls.length, 1)
+})
+
+test("gemini driver persistent MCP bridge reuses one server.py process, respawns after crash, and closes cleanly", async (t) => {
+  const dir = makeTempDir(t)
+  let spawnCount = 0
+  const calls = []
+  let crashNextGet = false
+
+  const makeChild = () => {
+    spawnCount += 1
+    const child = new EventEmitter()
+    child.stdin = new PassThrough()
+    child.stdout = new PassThrough()
+    child.stderr = new PassThrough()
+    child.exitCode = null
+    child.kill = () => { child.exitCode = 0; child.emit("exit", 0) }
+    child.stdin.on("end", () => { if (child.exitCode === null) { child.exitCode = 0; child.emit("exit", 0) } })
+    child.stdin.on("data", (buf) => {
+      for (const line of buf.toString().split(/\r?\n/).filter(Boolean)) {
+        const msg = JSON.parse(line)
+        if (msg.method === "initialize") {
+          calls.push({ method: "initialize", spawnCount })
+          child.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-11-25" } }) + "\n")
+        } else if (msg.method === "tools/call") {
+          const { name, arguments: args } = msg.params
+          calls.push({ method: name, args, spawnCount })
+          let payload
+          if (name === "start_task") {
+            payload = { job_id: "gd-persist", status: "running" }
+          } else if (name === "get_job") {
+            if (crashNextGet) {
+              crashNextGet = false
+              child.exitCode = 1
+              child.emit("exit", 1)
+              return
+            }
+            payload = { job_id: args.job_id, status: "completed", answer: "fast-reply" }
+          } else if (name === "get_quota") {
+            payload = {
+              status: "ready",
+              plan: "PRO",
+              five_hour: { used_percent: 10, reset_raw: "3:20", raw: "当前用量已使用 10%重置时间：3:20" },
+              weekly: { used_percent: 25, reset_raw: "12月29日15:20", raw: "每周限额重置时间：12月29日15:20已使用 25%" },
+            }
+          } else if (name === "stop_job") {
+            payload = { job_id: args.job_id, status: "cancelled" }
+          }
+          child.stdout.write(JSON.stringify({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: { content: [{ type: "text", text: JSON.stringify(payload) }], isError: false },
+          }) + "\n")
+        }
+      }
+    })
+    return child
+  }
+
+  const driver = createGeminiDriver({
+    bridgeDir: dir,
+    workDir: dir,
+    pollIntervalMs: 5,
+    maxTransientErrors: 2,
+    persistentBridge: true,
+    spawnImpl: () => makeChild(),
+  })
+  const session = await driver.createSession()
+  const res = await driver.runTurn({
+    sessionId: "sp1",
+    session,
+    prompt: "hello persistent",
+    cwd: dir,
+    scopeKey: "agent-a:chat:c1",
+    signal: new AbortController().signal,
+  })
+  assert.equal(res.finalText, "fast-reply")
+  assert.equal(spawnCount, 1)
+  const startCall = calls.find((c) => c.method === "start_task")
+  assert.equal(startCall.args.folder, dir)
+  assert.equal(startCall.args.scope, "agent-a:chat:c1")
+  assert.equal(startCall.args.prompt.includes("hello persistent"), true)
+
+  const quota = await driver.getQuota()
+  assert.equal(quota.available, true)
+  assert.equal(spawnCount, 1)
+
+  // Crash during get_job -> driver retries poll and respawns a second server.py cleanly.
+  crashNextGet = true
+  const res2 = await driver.runTurn({
+    sessionId: "sp2",
+    session,
+    prompt: "recover after crash",
+    cwd: dir,
+    signal: new AbortController().signal,
+  })
+  assert.equal(res2.finalText, "fast-reply")
+  assert.equal(spawnCount, 2)
+
+  await driver.close()
+})
+
+test("gemini driver quota guard is disabled by default with zero quota polling", async (t) => {
+  const dir = makeTempDir(t)
+  const calls = []
+  const driver = createGeminiDriver({
+    bridgeDir: dir,
+    workDir: dir,
+    pollIntervalMs: 5,
+    runBridge: async (args) => {
+      calls.push(args[0])
+      if (args[0] === "task") return { job_id: "gd-open", status: "completed", answer: "ok" }
+      throw new Error(`unexpected bridge call: ${args.join(" ")}`)
+    },
+  })
+  const session = await driver.createSession()
+  const res = await driver.runTurn({ sessionId: "s-open", session, prompt: "hi", cwd: dir, signal: new AbortController().signal })
+  assert.equal(res.finalText, "ok")
+  assert.deepEqual(calls, ["task"])
+  assert.equal(driver.inspectQuotaGuard().configured, false)
+  assert.equal(driver.inspectQuotaGuard().allowed, true)
+})
+
+test("gemini quota guard blocks at 5h cap, short-circuits until reset, and recovers after reset", async (t) => {
+  const dir = makeTempDir(t)
+  let now = new Date("2026-12-28T01:00:00Z") // 2026-12-28 09:00 UTC+8
+  let quotaCalls = 0
+  let taskCalls = 0
+  let currentUsed = 76
+  const driver = createGeminiDriver({
+    bridgeDir: dir,
+    workDir: dir,
+    pollIntervalMs: 5,
+    nowImpl: () => now,
+    quotaGuard: { maxFiveHourPercent: 75, warnCacheTtlMs: 60_000, safeCacheTtlMs: 900_000 },
+    runBridge: async (args) => {
+      if (args[0] === "quota") {
+        quotaCalls += 1
+        return {
+          status: "ready",
+          plan: "PRO",
+          five_hour: { used_percent: currentUsed, reset_raw: "11:00", raw: `当前用量已使用 ${currentUsed}%重置时间：11:00` },
+          weekly: { used_percent: 20, reset_raw: "12月31日15:00", raw: "每周限额重置时间：12月31日15:00已使用 20%" },
+        }
+      }
+      if (args[0] === "task") {
+        taskCalls += 1
+        return { job_id: `gd-${taskCalls}`, status: "completed", answer: "after-reset" }
+      }
+      throw new Error(`unexpected call: ${args.join(" ")}`)
+    },
+  })
+  const session = await driver.createSession()
+
+  // 1. Live fetch hits 76% >= 75% cap -> throws gemini_quota_guard
+  await assert.rejects(
+    () => driver.runTurn({ sessionId: "sq-1", session, prompt: "hi", cwd: dir, signal: new AbortController().signal }),
+    (err) => {
+      assert.equal(err.code, "gemini_quota_guard")
+      assert.match(err.message, /\[GEMINI_QUOTA window=5h reset_utc8=2026-12-28 11:00 reason=quota_guard_5h used=76% cap=75%\]/)
+      return true
+    },
+  )
+  assert.equal(quotaCalls, 1)
+  assert.equal(taskCalls, 0)
+
+  // 2. Before reset (10:30 UTC+8, past warnCacheTtlMs) -> short-circuits with 0 extra quota calls
+  now = new Date("2026-12-28T02:30:00Z")
+  await assert.rejects(
+    () => driver.runTurn({ sessionId: "sq-2", session, prompt: "hi", cwd: dir, signal: new AbortController().signal }),
+    (err) => err.code === "gemini_quota_guard",
+  )
+  assert.equal(quotaCalls, 1)
+  assert.equal(taskCalls, 0)
+
+  // 3. After reset (11:01 UTC+8) -> refreshes quota, sees 5%, allows task
+  now = new Date("2026-12-28T03:01:00Z")
+  currentUsed = 5
+  const res = await driver.runTurn({ sessionId: "sq-3", session, prompt: "hi", cwd: dir, signal: new AbortController().signal })
+  assert.equal(res.finalText, "after-reset")
+  assert.equal(quotaCalls, 2)
+  assert.equal(taskCalls, 1)
+})
+
+test("gemini quota guard applies adaptive safe vs warn cache TTL", async (t) => {
+  const dir = makeTempDir(t)
+  let now = new Date("2026-12-28T01:00:00Z") // 09:00 UTC+8
+  let quotaCalls = 0
+  let used5h = 20
+  const driver = createGeminiDriver({
+    bridgeDir: dir,
+    workDir: dir,
+    pollIntervalMs: 5,
+    nowImpl: () => now,
+    quotaGuard: {
+      maxFiveHourPercent: 75,
+      safeCacheTtlMs: 15 * 60 * 1000,
+      warnCacheTtlMs: 3 * 60 * 1000,
+      warnMarginPercent: 15,
+    },
+    runBridge: async (args) => {
+      if (args[0] === "quota") {
+        quotaCalls += 1
+        return {
+          status: "ready",
+          five_hour: { used_percent: used5h, reset_raw: "13:00", raw: `当前用量已使用 ${used5h}%重置时间：13:00` },
+          weekly: { used_percent: 10, reset_raw: "12月31日15:00", raw: "每周限额重置时间：12月31日15:00已使用 10%" },
+        }
+      }
+      if (args[0] === "task") return { job_id: "gd-ttl", status: "completed", answer: "ok" }
+      throw new Error(`unexpected call: ${args.join(" ")}`)
+    },
+  })
+  const session = await driver.createSession()
+
+  // Initial fetch (20% used, margin 55% > 15% -> safe TTL 15m)
+  await driver.runTurn({ sessionId: "t1", session, prompt: "p", cwd: dir, signal: new AbortController().signal })
+  assert.equal(quotaCalls, 1)
+
+  // +5 min: still within safe TTL -> cached
+  now = new Date("2026-12-28T01:05:00Z")
+  await driver.runTurn({ sessionId: "t2", session, prompt: "p", cwd: dir, signal: new AbortController().signal })
+  assert.equal(quotaCalls, 1)
+
+  // +16 min: safe TTL expired -> refreshes, now 65% used (margin 10% <= 15% -> warn TTL 3m)
+  now = new Date("2026-12-28T01:16:00Z")
+  used5h = 65
+  await driver.runTurn({ sessionId: "t3", session, prompt: "p", cwd: dir, signal: new AbortController().signal })
+  assert.equal(quotaCalls, 2)
+
+  // +4 min (from 01:16 -> 01:20): warn TTL (3m) expired -> refreshes again
+  now = new Date("2026-12-28T01:20:00Z")
+  await driver.runTurn({ sessionId: "t4", session, prompt: "p", cwd: dir, signal: new AbortController().signal })
+  assert.equal(quotaCalls, 3)
+})
+
+test("computeDynamicWeeklyCap tightens with more remaining runs and relaxes near reset", () => {
+  const dyn = {
+    enabled: true,
+    dailyScanWeeklyPercent: 3,
+    safetyMultiplier: 1.3,
+    userBufferPercent: 8,
+    daysOfWeek: [1, 2, 3, 4, 5, 6, 7],
+    runTimeUtc8: "09:00",
+  }
+  const weeklyReset = "2026-12-31 15:00" // Thursday 15:00 UTC+8
+  // Mon 2026-12-28 08:00 UTC+8 -> Mon/Tue/Wed/Thu 09:00 = 4 runs left
+  const early = computeDynamicWeeklyCap(dyn, weeklyReset, new Date(parseUtc8Timestamp("2026-12-28 08:00")))
+  assert.equal(early.remainingRuns, 4)
+  assert.equal(early.cap, Math.floor(100 - (4 * 3 * 1.3 + 8)))
+
+  // Thu 2026-12-31 08:00 UTC+8 -> 1 run left (Thu 09:00)
+  const late = computeDynamicWeeklyCap(dyn, weeklyReset, new Date(parseUtc8Timestamp("2026-12-31 08:00")))
+  assert.equal(late.remainingRuns, 1)
+  assert.equal(late.cap, Math.floor(100 - (1 * 3 * 1.3 + 8)))
+  assert.ok(late.cap > early.cap)
+})
+
+test("reserveWindows enforce stricter caps, overnight spans, and blockAll without quota calls", async (t) => {
+  const dir = makeTempDir(t)
+  const cfg = {
+    maxFiveHourPercent: 80,
+    reserveWindows: [
+      { name: "overnight-guard", startUtc8: "22:00", endUtc8: "02:00", daysOfWeek: [1, 2, 3, 4, 5, 6, 7], maxFiveHourPercent: 60 },
+      { name: "scan-blackout", startUtc8: "08:30", endUtc8: "09:00", daysOfWeek: [1, 2, 3, 4, 5], blockAll: true },
+    ],
+  }
+  // 2026-12-29 01:00 UTC+8 (Tuesday early morning inside overnight window started Mon 22:00)
+  const inOvernight = new Date(parseUtc8Timestamp("2026-12-29 01:00"))
+  assert.equal(getActiveReserveWindows(cfg, inOvernight).length, 1)
+  const evalBlocked = evaluateQuotaGuard({
+    config: cfg,
+    summary: { status: "ready", five_hour: { used_percent: 62, reset_utc8: "2026-12-29 03:00" }, weekly: { used_percent: 10, reset_utc8: "2026-12-31 15:00" } },
+    now: inOvernight,
+  })
+  assert.equal(evalBlocked.blocked, true)
+  assert.equal(evalBlocked.capPercent, 60)
+
+  // Outside overnight window (2026-12-29 12:00 UTC+8) -> global 80% applies, 62% allowed
+  const outside = new Date(parseUtc8Timestamp("2026-12-29 12:00"))
+  const evalAllowed = evaluateQuotaGuard({
+    config: cfg,
+    summary: { status: "ready", five_hour: { used_percent: 62, reset_utc8: "2026-12-29 15:00" }, weekly: { used_percent: 10, reset_utc8: "2026-12-31 15:00" } },
+    now: outside,
+  })
+  assert.equal(evalAllowed.allowed, true)
+  assert.equal(evalAllowed.effectiveCaps.five_hour, 80)
+
+  // Inside blockAll window (Tue 2026-12-29 08:40 UTC+8) -> 0 quota calls
+  let calls = 0
+  const driver = createGeminiDriver({
+    bridgeDir: dir,
+    workDir: dir,
+    nowImpl: () => new Date(parseUtc8Timestamp("2026-12-29 08:40")),
+    quotaGuard: cfg,
+    runBridge: async () => { calls += 1; return {} },
+  })
+  const session = await driver.createSession()
+  await assert.rejects(
+    () => driver.runTurn({ sessionId: "sw1", session, prompt: "hi", cwd: dir, signal: new AbortController().signal }),
+    (err) => {
+      assert.equal(err.code, "gemini_quota_guard")
+      assert.match(err.message, /reason=reserve_window/)
+      assert.match(err.message, /reset_utc8=2026-12-29 09:00/)
+      return true
+    },
+  )
+  assert.equal(calls, 0)
+})
+
+test("pauseFile blocks immediately with zero quota calls and resumes when removed", async (t) => {
+  const dir = makeTempDir(t)
+  const pauseFile = path.join(dir, "quota-pause.flag")
+  fs.writeFileSync(pauseFile, "manual Q&A session", "utf8")
+  let calls = 0
+  const driver = createGeminiDriver({
+    bridgeDir: dir,
+    workDir: dir,
+    pollIntervalMs: 5,
+    quotaGuard: { pauseFile },
+    runBridge: async (args) => {
+      calls += 1
+      if (args[0] === "task") return { job_id: "gd-resumed", status: "completed", answer: "resumed" }
+      throw new Error(`unexpected call: ${args.join(" ")}`)
+    },
+  })
+  const session = await driver.createSession()
+  await assert.rejects(
+    () => driver.runTurn({ sessionId: "sp-1", session, prompt: "hi", cwd: dir, signal: new AbortController().signal }),
+    (err) => {
+      assert.equal(err.code, "gemini_quota_guard")
+      assert.match(err.message, /reason=manual_pause/)
+      assert.match(err.message, /manual Q&A session/)
+      return true
+    },
+  )
+  assert.equal(calls, 0)
+
+  fs.unlinkSync(pauseFile)
+  const res = await driver.runTurn({ sessionId: "sp-2", session, prompt: "hi", cwd: dir, signal: new AbortController().signal })
+  assert.equal(res.finalText, "resumed")
+  assert.equal(calls, 1)
+})
+
+test("gemini quota guard respects failClosed=false (default) vs failClosed=true on busy/error quota fetch", async (t) => {
+  const dir = makeTempDir(t)
+  const failOpenDriver = createGeminiDriver({
+    bridgeDir: dir,
+    workDir: dir,
+    pollIntervalMs: 5,
+    quotaGuard: { maxFiveHourPercent: 70, failClosed: false },
+    runBridge: async (args) => {
+      if (args[0] === "quota") return { status: "busy" }
+      if (args[0] === "task") return { job_id: "gd-fo", status: "completed", answer: "open-ok" }
+      throw new Error(`unexpected: ${args.join(" ")}`)
+    },
+  })
+  const s1 = await failOpenDriver.createSession()
+  const r1 = await failOpenDriver.runTurn({ sessionId: "fo", session: s1, prompt: "hi", cwd: dir, signal: new AbortController().signal })
+  assert.equal(r1.finalText, "open-ok")
+
+  const failClosedDriver = createGeminiDriver({
+    bridgeDir: dir,
+    workDir: dir,
+    pollIntervalMs: 5,
+    quotaGuard: { maxFiveHourPercent: 70, failClosed: true },
+    runBridge: async (args) => {
+      if (args[0] === "quota") throw new Error("bridge timeout")
+      throw new Error(`should not reach ${args.join(" ")}`)
+    },
+  })
+  const s2 = await failClosedDriver.createSession()
+  await assert.rejects(
+    () => failClosedDriver.runTurn({ sessionId: "fc", session: s2, prompt: "hi", cwd: dir, signal: new AbortController().signal }),
+    (err) => err.code === "gemini_quota_guard",
+  )
+})
+
+test("createGeminiQuotaGuardLoader hot-reloads config and parseRuntimeArgs parses quota flags", (t) => {
+  const dir = makeTempDir(t)
+  const cfgPath = path.join(dir, "bridge.json")
+  fs.writeFileSync(cfgPath, JSON.stringify({ geminiQuotaGuard: { maxFiveHourPercent: null } }), "utf8")
+  const loader = createGeminiQuotaGuardLoader({ configPath: cfgPath, env: {} })
+  assert.equal(loader().maxFiveHourPercent, null)
+
+  fs.writeFileSync(cfgPath, JSON.stringify({ geminiQuotaGuard: { maxFiveHourPercent: 68, maxWeeklyPercent: 82 } }), "utf8")
+  const future = new Date(Date.now() + 2000)
+  fs.utimesSync(cfgPath, future, future)
+  assert.equal(loader().maxFiveHourPercent, 68)
+  assert.equal(loader().maxWeeklyPercent, 82)
+
+  const defaults = parseRuntimeArgs(["--driver", "gemini"])
+  assert.equal(defaults.maxFiveHourPercent, null)
+  assert.equal(defaults.maxWeeklyPercent, null)
+  assert.equal(defaults.quotaPauseFile, "")
+
+  const parsed = parseRuntimeArgs([
+    "--driver", "gemini",
+    "--max-5h-percent", "70",
+    "--max-weekly-percent", "85",
+    "--quota-pause-file", "C:\\temp\\pause.flag",
+  ])
+  assert.equal(parsed.maxFiveHourPercent, 70)
+  assert.equal(parsed.maxWeeklyPercent, 85)
+  assert.equal(parsed.quotaPauseFile, "C:\\temp\\pause.flag")
 })
 
 test("sanitizeDesktopPrompt and stripPlatformNoise remove issue wrappers and reply shell templates", () => {

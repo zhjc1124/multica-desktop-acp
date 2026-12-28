@@ -1,7 +1,25 @@
-﻿param([Parameter(Mandatory=$true)][string]$RequestFile, [Parameter(Mandatory=$true)][string]$ResultFile)
+﻿param(
+    [string]$RequestFile = '',
+    [string]$ResultFile = '',
+    [string]$WorkerDir = '',
+    [string]$WorkerId = '',
+    [int]$ParentPid = 0,
+    [int]$IdleTimeoutSeconds = 120
+)
 $ErrorActionPreference = 'Stop'
+$script:persistentMode = [bool]($WorkerDir -and $WorkerId)
+$script:stateRoot = if ($WorkerDir) {
+    $WorkerDir
+} elseif ($RequestFile) {
+    [IO.Path]::GetDirectoryName($RequestFile)
+} else {
+    [IO.Path]::Combine($env:LOCALAPPDATA, 'GeminiDesktopBridge', 'state')
+}
+if ($script:persistentMode -and !$RequestFile) {
+    $RequestFile = [IO.Path]::Combine($WorkerDir, "worker-$WorkerId.req.json")
+}
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
-Add-Type -TypeDefinition @'
+$nativeSource = @'
 using System;
 using System.Diagnostics;
 using System.Text;
@@ -125,15 +143,102 @@ public static class GeminiNative {
     }
 }
 '@
+if (-not ([System.Management.Automation.PSTypeName]'GeminiNative').Type) {
+    $nativeHashBytes = [System.Security.Cryptography.SHA256]::HashData(
+        [Text.Encoding]::UTF8.GetBytes("$([Environment]::Version)`n$nativeSource")
+    )
+    $nativeHash = [Convert]::ToHexString($nativeHashBytes).Substring(0, 16).ToLowerInvariant()
+    $dllPath = [IO.Path]::Combine($script:stateRoot, "GeminiNative-$nativeHash.dll")
+    try {
+        if ($script:stateRoot -and -not (Test-Path -LiteralPath $script:stateRoot)) {
+            [void][IO.Directory]::CreateDirectory($script:stateRoot)
+        }
+        if (Test-Path -LiteralPath $dllPath) {
+            Add-Type -Path $dllPath
+        } else {
+            $tmpDll = "$dllPath.$([guid]::NewGuid().ToString('N')).tmp.dll"
+            try {
+                Add-Type -TypeDefinition $nativeSource -OutputAssembly $tmpDll
+                try {
+                    if (-not (Test-Path -LiteralPath $dllPath)) {
+                        [IO.File]::Move($tmpDll, $dllPath)
+                    } else {
+                        Remove-Item -LiteralPath $tmpDll -Force -ErrorAction SilentlyContinue
+                    }
+                } catch [IO.IOException] {
+                    Remove-Item -LiteralPath $tmpDll -Force -ErrorAction SilentlyContinue
+                }
+                Add-Type -Path $dllPath
+            } finally {
+                if (Test-Path -LiteralPath $tmpDll) {
+                    Remove-Item -LiteralPath $tmpDll -Force -ErrorAction SilentlyContinue
+                }
+            }
+        }
+    } catch {
+        if (-not ([System.Management.Automation.PSTypeName]'GeminiNative').Type) {
+            Add-Type -TypeDefinition $nativeSource
+        }
+    }
+}
 
 $scope = [System.Windows.Automation.TreeScope]::Descendants
 $types = [System.Windows.Automation.ControlType]
 $condition = [System.Windows.Automation.Condition]::TrueCondition
+$script:nodeCacheRequest = New-Object System.Windows.Automation.CacheRequest
+$script:nodeCacheRequest.TreeScope = [System.Windows.Automation.TreeScope]::Element
+$script:nodeCacheRequest.AutomationElementMode = [System.Windows.Automation.AutomationElementMode]::Full
+foreach ($prop in @(
+    [System.Windows.Automation.AutomationElement]::NameProperty,
+    [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+    [System.Windows.Automation.AutomationElement]::ClassNameProperty,
+    [System.Windows.Automation.AutomationElement]::AutomationIdProperty,
+    [System.Windows.Automation.AutomationElement]::IsEnabledProperty,
+    [System.Windows.Automation.AutomationElement]::IsOffscreenProperty,
+    [System.Windows.Automation.AutomationElement]::LocalizedControlTypeProperty
+)) {
+    [void]$script:nodeCacheRequest.Add($prop)
+}
+$script:countCacheRequest = New-Object System.Windows.Automation.CacheRequest
+$script:countCacheRequest.TreeScope = [System.Windows.Automation.TreeScope]::Element
+$script:countCacheRequest.AutomationElementMode = [System.Windows.Automation.AutomationElementMode]::None
+[void]$script:countCacheRequest.Add([System.Windows.Automation.AutomationElement]::ControlTypeProperty)
+$script:rawSubtreeCacheRequest = New-Object System.Windows.Automation.CacheRequest
+$script:rawSubtreeCacheRequest.TreeScope = [System.Windows.Automation.TreeScope]::Subtree
+$script:rawSubtreeCacheRequest.TreeFilter = [System.Windows.Automation.Automation]::RawViewCondition
+$script:rawSubtreeCacheRequest.AutomationElementMode = [System.Windows.Automation.AutomationElementMode]::Full
+foreach ($prop in @(
+    [System.Windows.Automation.AutomationElement]::NameProperty,
+    [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+    [System.Windows.Automation.AutomationElement]::ClassNameProperty,
+    [System.Windows.Automation.AutomationElement]::AutomationIdProperty,
+    [System.Windows.Automation.AutomationElement]::IsEnabledProperty,
+    [System.Windows.Automation.AutomationElement]::IsOffscreenProperty,
+    [System.Windows.Automation.AutomationElement]::LocalizedControlTypeProperty
+)) {
+    [void]$script:rawSubtreeCacheRequest.Add($prop)
+}
 $script:window = [IntPtr]::Zero
 $script:sendAttempted = $false
 $inputNames = @('为 Gemini 输入提示', 'Enter a prompt for Gemini', 'Enter prompt for Gemini', 'Ask Gemini')
 $blankValues = @('', '问问 Gemini', '描述任务', '接着提问', '输入 @ 可使用关联应用、skill 等更多功能', 'Ask Gemini', 'Describe your task', 'Describe task', 'Ask a follow-up', 'Follow up')
 $newNames = @('发起新对话', 'New chat', 'Gemini – 发起新对话', 'Gemini – New chat')
+
+function Get-NodeProps($node) {
+    if ($node -is [System.Windows.Automation.AutomationElement]) {
+        try { return $node.Cached } catch { return $node.Current }
+    }
+    return $node.Current
+}
+
+function Get-DescendantCount($node) {
+    if ($node -is [System.Windows.Automation.AutomationElement] -and $script:countCacheRequest) {
+        $pop = $script:countCacheRequest.Activate()
+        try { return $node.FindAll($scope, $condition).Count }
+        finally { $pop.Dispose() }
+    }
+    return $node.FindAll($scope, $condition).Count
+}
 
 function Get-Root {
     [GeminiNative]::AssertIsolated()
@@ -143,6 +248,11 @@ function Get-Root {
 
 function Get-Nodes {
     $root = Get-Root
+    if ($script:nodeCacheRequest) {
+        $pop = $script:nodeCacheRequest.Activate()
+        try { return $root.FindAll($scope, $condition) }
+        finally { $pop.Dispose() }
+    }
     return $root.FindAll($scope, $condition)
 }
 
@@ -166,13 +276,20 @@ function Read-BridgeRequest([string]$json) {
     }
 }
 
-function Test-MessageElement($nodes, [int]$index) {
+function Test-MessageElement($nodes, [int]$index, [hashtable]$countCache = $null) {
     # UIA lists descendants contiguously. Check only candidate status labels.
     for ($i = $index; $i -ge 0; $i--) {
-        $item = $nodes[$i].Current
+        $item = Get-NodeProps $nodes[$i]
         if ($item.AutomationId -like 'model-response-message-content*' -or
             $item.ClassName -match '\b(user-query-bubble-with-background|query-content|screen-reader-user-query-label)\b') {
-            if ($i -eq $index -or $index -le $i + $nodes[$i].FindAll($scope, $condition).Count) { return $true }
+            if ($i -eq $index) { return $true }
+            if ($null -ne $countCache -and $countCache.ContainsKey($i)) {
+                $descCount = $countCache[$i]
+            } else {
+                $descCount = Get-DescendantCount $nodes[$i]
+                if ($null -ne $countCache) { $countCache[$i] = $descCount }
+            }
+            if ($index -le $i + $descCount) { return $true }
             if ($item.AutomationId -like 'model-response-message-content*') { break }
         }
     }
@@ -182,13 +299,14 @@ function Test-MessageElement($nodes, [int]$index) {
 function Find-Named($nodes, [string[]]$names, $controlType = $null, [switch]$OutsideMessages) {
     # Read each accessible name once, preserving the requested order of controls.
     $matchesByName = @{}
+    $countCache = @{}
     for ($i = 0; $i -lt $nodes.Count; $i++) {
         $node = $nodes[$i]
         try {
-            $item = $node.Current
+            $item = Get-NodeProps $node
             $name = $item.Name
             if ($name -notin $names -or ($controlType -and $item.ControlType -ne $controlType)) { continue }
-            if ($OutsideMessages -and (Test-MessageElement $nodes $i)) { continue }
+            if ($OutsideMessages -and (Test-MessageElement $nodes $i $countCache)) { continue }
             if ($name -eq $names[0]) { return $node }
             if (!$matchesByName.ContainsKey($name)) { $matchesByName[$name] = $node }
         } catch [System.Windows.Automation.ElementNotAvailableException] {}
@@ -203,7 +321,8 @@ function Find-Composer($nodes) {
     $edit = Find-Named $nodes $inputNames $types::Edit
     if ($edit) { return $edit }
     foreach ($node in $nodes) {
-        if ($node.Current.ControlType -eq $types::Edit -and $node.Current.ClassName -match '\bql-editor\b') {
+        $item = Get-NodeProps $node
+        if ($item.ControlType -eq $types::Edit -and $item.ClassName -match '\bql-editor\b') {
             return $node
         }
     }
@@ -272,8 +391,9 @@ function Get-LatestQuery($nodes) {
     $label = $null
     for ($i = $nodes.Count - 1; $i -ge 0; $i--) {
         $node = $nodes[$i]
-        if ($label -and $node.Current.AutomationId -like 'model-response-message-content*') { break }
-        $class = $node.Current.ClassName
+        $item = Get-NodeProps $node
+        if ($label -and $item.AutomationId -like 'model-response-message-content*') { break }
+        $class = $item.ClassName
         if ($class -match '\bscreen-reader-user-query-label\b') {
             if ($label) { break }
             $label = $node
@@ -292,8 +412,9 @@ function Query-Matches($nodes, [string]$prompt) {
     if (!$query) { return $false }
     $expected = Normalize-Query $prompt
     if (!$expected) { return $false }
-    if ($query.Current.ClassName -match '\bscreen-reader-user-query-label\b') {
-        $label = $query.Current.Name
+    $queryProps = Get-NodeProps $query
+    if ($queryProps.ClassName -match '\bscreen-reader-user-query-label\b') {
+        $label = $queryProps.Name
     } else {
         # Prefer TextPattern on the query bubble so Hyperlink nodes (emails/URLs) match seamlessly.
         if ($query -is [System.Windows.Automation.AutomationElement]) {
@@ -313,7 +434,7 @@ function Query-Matches($nodes, [string]$prompt) {
         }
         $label = ''
         $parts = foreach ($child in $query.FindAll($scope, $condition)) {
-            $item = $child.Current
+            $item = Get-NodeProps $child
             if ($item.ClassName -match '\bscreen-reader-user-query-label\b') {
                 $label = $item.Name
             } elseif ($item.ControlType -eq $types::Text) {
@@ -343,10 +464,11 @@ function Conversation-Url([string]$value) {
 
 function Get-Conversation($nodes) {
     foreach ($node in $nodes) {
-        if ($node.Current.ControlType -eq $types::Document) {
+        $item = Get-NodeProps $node
+        if ($item.ControlType -eq $types::Document) {
             try {
                 $url = Conversation-Url (Get-Value $node)
-                if ($url) { return @{conversation=$url; title=$node.Current.Name} }
+                if ($url) { return @{conversation=$url; title=$item.Name} }
             } catch {}
         }
     }
@@ -355,7 +477,8 @@ function Get-Conversation($nodes) {
 
 function Find-ConversationLink($nodes, [string]$url) {
     foreach ($node in $nodes) {
-        if ($node.Current.ControlType -eq $types::Hyperlink) {
+        $item = Get-NodeProps $node
+        if ($item.ControlType -eq $types::Hyperlink) {
             try {
                 if ((Conversation-Url (Get-Value $node)) -ceq $url) { return $node }
             } catch {}
@@ -402,7 +525,7 @@ function Open-SavedConversation($nodes, [string]$url) {
 function Get-LatestBodyIndex($nodes) {
     $bodyIndex = -1
     for ($i = $nodes.Count - 1; $i -ge 0; $i--) {
-        $item = $nodes[$i].Current
+        $item = Get-NodeProps $nodes[$i]
         if ($item.ClassName -match '\b(user-query-bubble-with-background|query-content|screen-reader-user-query-label)\b') {
             return $bodyIndex
         }
@@ -418,10 +541,10 @@ function Get-FinalBody($nodes) {
     $bodyIndex = Get-LatestBodyIndex $nodes
     if ($bodyIndex -lt 0) { return $null }
     $body = $nodes[$bodyIndex]
-    $after = $bodyIndex + 1 + $body.FindAll($scope, $condition).Count
+    $after = $bodyIndex + 1 + (Get-DescendantCount $body)
     if ($after -ge $nodes.Count) { return $null }
     $copy = Find-Named $nodes[$after..($nodes.Count - 1)] @('复制', 'Copy', 'Copy response', '复制回答') $types::Button
-    if ($copy -and $copy.Current.IsEnabled) { return $body }
+    if ($copy -and (Get-NodeProps $copy).IsEnabled) { return $body }
     return $null
 }
 
@@ -429,6 +552,13 @@ function Get-ElementChildren($el) {
     $children = New-Object System.Collections.Generic.List[object]
     if (!$el) { return @() }
     if ($el -is [System.Windows.Automation.AutomationElement]) {
+        try {
+            $cachedChildren = $el.CachedChildren
+            if ($null -ne $cachedChildren) {
+                foreach ($c in $cachedChildren) { $children.Add($c) }
+                return $children.ToArray()
+            }
+        } catch {}
         $walker = [System.Windows.Automation.TreeWalker]::RawViewWalker
         try {
             $child = $walker.GetFirstChild($el)
@@ -493,7 +623,10 @@ function Get-ElementHeadingLevel($el, $tp) {
             } catch {}
         }
         try {
-            $loc = [string]$el.GetCurrentPropertyValue([System.Windows.Automation.AutomationElement]::LocalizedControlTypeProperty)
+            $loc = [string](Get-NodeProps $el).LocalizedControlType
+            if (!$loc) {
+                $loc = [string]$el.GetCurrentPropertyValue([System.Windows.Automation.AutomationElement]::LocalizedControlTypeProperty)
+            }
             if ($loc -match '(?i)^(?:标题|heading)\s*([1-6])?$') {
                 if ($matches[1]) { return [int]$matches[1] }
                 return 3
@@ -529,7 +662,7 @@ function Clean-InlineMarkdown([string]$text) {
 function Format-InlineNode($el, $tp) {
     if (!$el) { return '' }
     try {
-        $item = $el.Current
+        $item = Get-NodeProps $el
     } catch { return '' }
     $ct = $item.ControlType
     $cls = [string]$item.ClassName
@@ -586,12 +719,14 @@ function Format-CodeBlock($el, $tp) {
     while ($queue.Count -gt 0) {
         $cur = $queue.Dequeue()
         if (!$cur) { continue }
-        $ct = $cur.Current.ControlType
-        $cls = [string]$cur.Current.ClassName
+        $curProps = Get-NodeProps $cur
+        $ct = $curProps.ControlType
+        $cls = [string]$curProps.ClassName
         if ($cls -match '\bcode-block-decoration\b') {
             foreach ($hc in @(Get-ElementChildren $cur)) {
-                if ($hc.Current.ControlType -eq $types::Text) {
-                    $t = ([string]$hc.Current.Name -replace '[\uFFFC\u200B]', '').Trim()
+                $hcProps = Get-NodeProps $hc
+                if ($hcProps.ControlType -eq $types::Text) {
+                    $t = ([string]$hcProps.Name -replace '[\uFFFC\u200B]', '').Trim()
                     [void]$headerTextNodes.Add($hc)
                     if (!$lang -and $t -and ($t -notin $ignoredLabels) -and $t -match '^[A-Za-z0-9_+#.-]{1,24}$') {
                         $lang = $t.ToLowerInvariant()
@@ -605,14 +740,14 @@ function Format-CodeBlock($el, $tp) {
             continue
         }
         if (!$lang -and $ct -eq $types::Text) {
-            $t = ([string]$cur.Current.Name -replace '[\uFFFC\u200B]', '').Trim()
+            $t = ([string]$curProps.Name -replace '[\uFFFC\u200B]', '').Trim()
             if ($t -and ($t -notin $ignoredLabels) -and $t -match '^[A-Za-z0-9_+#.-]{1,24}$') {
                 $lang = $t.ToLowerInvariant()
                 [void]$headerTextNodes.Add($cur)
             }
         }
         foreach ($sub in @(Get-ElementChildren $cur)) {
-            if ($sub.Current.ControlType -ne $types::Button) { $queue.Enqueue($sub) }
+            if ((Get-NodeProps $sub).ControlType -ne $types::Button) { $queue.Enqueue($sub) }
         }
     }
     $code = ''
@@ -626,10 +761,12 @@ function Format-CodeBlock($el, $tp) {
         $buf = New-Object System.Collections.Generic.List[string]
         $collect = {
             param($node)
-            if (!$node -or $node.Current.ControlType -eq $types::Button) { return }
+            if (!$node) { return }
+            $nodeProps = Get-NodeProps $node
+            if ($nodeProps.ControlType -eq $types::Button) { return }
             if ($headerTextNodes.Contains($node)) { return }
-            if ($node.Current.ControlType -eq $types::Text) {
-                $t = ([string]$node.Current.Name) -replace '[\uFFFC\u200B]', ''
+            if ($nodeProps.ControlType -eq $types::Text) {
+                $t = ([string]$nodeProps.Name) -replace '[\uFFFC\u200B]', ''
                 if ($t -and ($t.Trim() -notin $ignoredLabels)) { $buf.Add($t) }
                 return
             }
@@ -647,11 +784,11 @@ function Format-Table($el, $tp) {
     $collectRows = {
         param($node)
         foreach ($child in @(Get-ElementChildren $node)) {
-            $ct = $child.Current.ControlType
+            $ct = (Get-NodeProps $child).ControlType
             $kids = @(Get-ElementChildren $child)
             $hasCell = $false
             foreach ($k in $kids) {
-                if ($k.Current.ControlType -in @($types::HeaderItem, $types::DataItem, $types::Custom)) {
+                if ((Get-NodeProps $k).ControlType -in @($types::HeaderItem, $types::DataItem, $types::Custom)) {
                     $hasCell = $true; break
                 }
             }
@@ -667,7 +804,7 @@ function Format-Table($el, $tp) {
     $lines = New-Object System.Collections.Generic.List[string]
     $headerCells = @($rows[0] | ForEach-Object {
         $c = Clean-InlineMarkdown (Format-InlineNode $_ $tp)
-        if (!$c) { $c = ([string]$_.Current.Name -replace '[\uFFFC\u200B]', '').Trim() }
+        if (!$c) { $c = ([string](Get-NodeProps $_).Name -replace '[\uFFFC\u200B]', '').Trim() }
         ($c -replace "`r?`n", ' ') -replace '\|', '\|'
     })
     $colCount = $headerCells.Count
@@ -677,7 +814,7 @@ function Format-Table($el, $tp) {
     for ($r = 1; $r -lt $rows.Count; $r++) {
         $cells = @($rows[$r] | ForEach-Object {
             $c = Clean-InlineMarkdown (Format-InlineNode $_ $tp)
-            if (!$c) { $c = ([string]$_.Current.Name -replace '[\uFFFC\u200B]', '').Trim() }
+            if (!$c) { $c = ([string](Get-NodeProps $_).Name -replace '[\uFFFC\u200B]', '').Trim() }
             ($c -replace "`r?`n", ' ') -replace '\|', '\|'
         })
         while ($cells.Count -lt $colCount) { $cells += '' }
@@ -690,21 +827,23 @@ function Format-List($el, $tp, [int]$depth = 0) {
     $lines = New-Object System.Collections.Generic.List[string]
     $indent = '  ' * $depth
     foreach ($item in @(Get-ElementChildren $el)) {
-        if ($item.Current.ControlType -ne $types::ListItem) { continue }
+        $itemProps = Get-NodeProps $item
+        if ($itemProps.ControlType -ne $types::ListItem) { continue }
         $inlineParts = New-Object System.Collections.Generic.List[string]
         $nestedLists = New-Object System.Collections.Generic.List[object]
         foreach ($child in @(Get-ElementChildren $item)) {
-            if ($child.Current.ControlType -eq $types::List) {
+            $childProps = Get-NodeProps $child
+            if ($childProps.ControlType -eq $types::List) {
                 $nestedLists.Add($child)
             } else {
                 $subKids = @(Get-ElementChildren $child)
                 $hasNested = $false
                 foreach ($sk in $subKids) {
-                    if ($sk.Current.ControlType -eq $types::List) { $hasNested = $true; break }
+                    if ((Get-NodeProps $sk).ControlType -eq $types::List) { $hasNested = $true; break }
                 }
-                if ($hasNested -and $child.Current.ControlType -in @($types::Group, $types::Custom, $types::Pane)) {
+                if ($hasNested -and $childProps.ControlType -in @($types::Group, $types::Custom, $types::Pane)) {
                     foreach ($sk in $subKids) {
-                        if ($sk.Current.ControlType -eq $types::List) { $nestedLists.Add($sk) }
+                        if ((Get-NodeProps $sk).ControlType -eq $types::List) { $nestedLists.Add($sk) }
                         else { $inlineParts.Add((Format-InlineNode $sk $tp)) }
                     }
                 } else {
@@ -714,11 +853,11 @@ function Format-List($el, $tp, [int]$depth = 0) {
         }
         $inline = Clean-InlineMarkdown ($inlineParts -join '')
         if (!$inline -and $nestedLists.Count -eq 0) {
-            $fallback = ([string]$item.Current.Name -replace '[\uFFFC\u200B]', '').Trim()
+            $fallback = ([string]$itemProps.Name -replace '[\uFFFC\u200B]', '').Trim()
             if ($fallback) { $inline = $fallback }
         }
         if ($inline) {
-            $itemName = ([string]$item.Current.Name -replace '[\uFFFC\u200B]', '').Trim()
+            $itemName = ([string]$itemProps.Name -replace '[\uFFFC\u200B]', '').Trim()
             if ($inline -match '^\d+[.)]\s+') {
                 $lines.Add("${indent}${inline}")
             } elseif ($itemName -match '^(\d+[.)])\s+') {
@@ -743,7 +882,7 @@ function Convert-BodyToMarkdown($body, $tp) {
         param($container)
         foreach ($child in @(Get-ElementChildren $container)) {
             if (!$child) { continue }
-            $item = $child.Current
+            $item = Get-NodeProps $child
             $ct = $item.ControlType
             $cls = [string]$item.ClassName
             if ($ct -eq $types::Button) { continue }
@@ -776,14 +915,15 @@ function Convert-BodyToMarkdown($body, $tp) {
                 $kids = @(Get-ElementChildren $child)
                 $hasBlockChild = $false
                 foreach ($k in $kids) {
-                    $kct = $k.Current.ControlType
-                    $kcls = [string]$k.Current.ClassName
+                    $kProps = Get-NodeProps $k
+                    $kct = $kProps.ControlType
+                    $kcls = [string]$kProps.ClassName
                     if ($kct -in @($types::List, $types::Table, $types::DataGrid, $types::Separator) -or
                         $kcls -match '\b(code-block|formatted-code-block)\b' -or
                         (Get-ElementHeadingLevel $k $tp) -gt 0 -or
                         ($kct -in @($types::Group, $types::Pane) -and @(Get-ElementChildren $k).Count -gt 0 -and
                          $kcls -notmatch '\bng-star-inserted\b' -and
-                         ($k.Current.AutomationId -like 'p-*'))) {
+                         ($kProps.AutomationId -like 'p-*'))) {
                         $hasBlockChild = $true
                         break
                     }
@@ -818,7 +958,11 @@ function Get-Response($nodes) {
             try { $textPattern = $parent.GetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern) } catch {}
         }
     }
-    $markdown = Convert-BodyToMarkdown $body $textPattern
+    $cachedBody = $body
+    if ($body -is [System.Windows.Automation.AutomationElement] -and $script:rawSubtreeCacheRequest) {
+        try { $cachedBody = $body.GetUpdatedCache($script:rawSubtreeCacheRequest) } catch { $cachedBody = $body }
+    }
+    $markdown = Convert-BodyToMarkdown $cachedBody $textPattern
     if ($markdown) { return $markdown }
     if ($textPattern) {
         try {
@@ -834,12 +978,13 @@ function Get-Response($nodes) {
     return ($parts -join "`n").Trim()
 }
 
-function Get-JobView([string]$prompt, [string]$mode, [string]$conversation) {
+function Get-JobView([string]$prompt, [string]$mode, [string]$conversation, $initialNodes = $null) {
     # Navigation briefly removes the query from the accessibility tree.
     $timer = [Diagnostics.Stopwatch]::StartNew()
     $navigationAttempted = $false
     while ($true) {
-        $nodes = @(Get-Nodes)
+        $nodes = if ($null -ne $initialNodes) { $initialNodes } else { @(Get-Nodes) }
+        $initialNodes = $null
         if (Get-Confirmation $nodes) { return @{status='needs_confirmation'; message='Gemini is awaiting confirmation. Review the request in the Gemini desktop app.'} }
         if ((Get-Login $nodes) -or (Get-LoginPending $nodes)) {
             return @{status='unavailable'; message='Gemini sign-in is unavailable. Tracking is retained.'}
@@ -871,7 +1016,7 @@ function Save-SendCheckpoint([string]$jobId, [string]$previous) {
     # Older MCP clients don't pass an ID. Never derive a path from free-form text.
     if (!$jobId) { return }
     if ($jobId -cnotmatch '\Agd-[a-f0-9]{32}\z') { throw 'Invalid submission ID.' }
-    $root = [IO.Path]::GetDirectoryName($RequestFile)
+    $root = if ($RequestFile) { [IO.Path]::GetDirectoryName($RequestFile) } else { $script:stateRoot }
     $path = [IO.Path]::Combine($root, "send-$jobId.json")
     $stream = [IO.File]::Open($path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
     try {
@@ -892,7 +1037,7 @@ function Get-ModelId([string]$label) {
 function Find-ModelSelector($nodes) {
     foreach ($node in $nodes) {
         try {
-            $item = $node.Current
+            $item = Get-NodeProps $node
             if ($item.ControlType -eq $types::Button -and
                 $item.ClassName -match '\binput-area-switch\b' -and
                 $item.Name -match '模式选择器|mode selector|model selector') { return $node }
@@ -902,10 +1047,11 @@ function Find-ModelSelector($nodes) {
 }
 
 function Read-ModelMenu($nodes) {
+    $countCache = @{}
     for ($i=0; $i -lt $nodes.Count; $i++) {
         try {
-            $node=$nodes[$i]; $item=$node.Current
-            if ($item.ControlType -ne $types::RadioButton -or $item.IsOffscreen -or (Test-MessageElement $nodes $i)) { continue }
+            $node=$nodes[$i]; $item=Get-NodeProps $node
+            if ($item.ControlType -ne $types::RadioButton -or $item.IsOffscreen -or (Test-MessageElement $nodes $i $countCache)) { continue }
             $id=Get-ModelId $item.Name
             if ($id) {
                 $selected=$node.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Current.IsSelected
@@ -915,8 +1061,8 @@ function Read-ModelMenu($nodes) {
     }
 }
 
-function Get-ModelOptions([string]$requestedModel) {
-    $selector=Find-ModelSelector @(Get-Nodes)
+function Get-ModelOptions([string]$requestedModel, $initialNodes = $null) {
+    $selector=Find-ModelSelector $(if ($null -ne $initialNodes) { $initialNodes } else { @(Get-Nodes) })
     if (!$selector -or !$selector.Current.IsEnabled) { throw 'The Gemini model selector is unavailable in this view.' }
     $current=Get-ModelId $selector.Current.Name
     $pattern=$selector.GetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern)
@@ -979,12 +1125,13 @@ function Get-FolderNames([string]$path) {
 
 function Find-AllNamed($nodes, [string[]]$names, $controlType = $null, [switch]$OutsideMessages) {
     $results = @()
+    $countCache = @{}
     for ($i = 0; $i -lt $nodes.Count; $i++) {
         $node = $nodes[$i]
         try {
-            $item = $node.Current
+            $item = Get-NodeProps $node
             if ($item.Name -notin $names -or ($controlType -and $item.ControlType -ne $controlType)) { continue }
-            if ($OutsideMessages -and (Test-MessageElement $nodes $i)) { continue }
+            if ($OutsideMessages -and (Test-MessageElement $nodes $i $countCache)) { continue }
             $results += $node
         } catch [System.Windows.Automation.ElementNotAvailableException] {}
     }
@@ -1008,14 +1155,15 @@ $script:folderRemoveNames = @('移除附加的文件夹', '移除', 'Remove atta
 
 function Find-FolderRemoveButtons($nodes) {
     $results = @()
+    $countCache = @{}
     for ($i = 0; $i -lt $nodes.Count; $i++) {
         $node = $nodes[$i]
         try {
-            $item = $node.Current
+            $item = Get-NodeProps $node
             if ($item.ControlType -ne $types::Button) { continue }
             $isRemove = ($item.Name -in $script:folderRemoveNames) -or ($item.ClassName -match '\bclear-folder-button\b')
             if (!$isRemove) { continue }
-            if (Test-MessageElement $nodes $i) { continue }
+            if (Test-MessageElement $nodes $i $countCache) { continue }
             $results += $node
         } catch [System.Windows.Automation.ElementNotAvailableException] {}
     }
@@ -1158,7 +1306,7 @@ function Get-QueryCount($nodes) {
     $contents = 0
     foreach ($node in $nodes) {
         try {
-            $cls = $node.Current.ClassName
+            $cls = (Get-NodeProps $node).ClassName
             if ($cls -match '\buser-query-bubble-with-background\b') { $bubbles++ }
             elseif ($cls -match '\bquery-content\b') { $contents++ }
         } catch {}
@@ -1167,8 +1315,8 @@ function Get-QueryCount($nodes) {
     return $contents
 }
 
-function Submit-Prompt([string]$prompt, [string]$mode, [string]$requestedModel, [string]$folder, [string]$continueUrl = '') {
-    $nodes = @(Get-Nodes)
+function Submit-Prompt([string]$prompt, [string]$mode, [string]$requestedModel, [string]$folder, [string]$continueUrl = '', [string]$jobId = '', $initialNodes = $null) {
+    $nodes = if ($null -ne $initialNodes) { $initialNodes } else { @(Get-Nodes) }
     if (Get-Login $nodes) { throw 'The isolated Gemini installation requires Google account sign-in.' }
     if (Get-LoginPending $nodes) { throw 'The isolated Gemini installation is waiting for its Google authorization callback.' }
     if (Get-Confirmation $nodes) { throw 'Gemini is awaiting a task onboarding confirmation.' }
@@ -1311,8 +1459,9 @@ function Submit-Prompt([string]$prompt, [string]$mode, [string]$requestedModel, 
         # Fresh views may expose the mode control before its toggle is usable.
         # Re-read its state after each attempt. Never toggle an already-selected mode.
         $modeVerified=$false
+        $toggledMode=$false
         for($i=0;$i -lt 8;$i++){
-            $nodes=@(Get-Nodes)
+            if ($i -gt 0) { $nodes=@(Get-Nodes) }
             if (Get-Confirmation $nodes) { throw 'Gemini is awaiting confirmation.' }
             $toggleButton=Find-Named $nodes $buttonNames $types::Button
             if ($toggleButton -and $toggleButton.Current.IsEnabled) {
@@ -1324,6 +1473,7 @@ function Submit-Prompt([string]$prompt, [string]$mode, [string]$requestedModel, 
                     }
                     [GeminiNative]::AssertIsolated()
                     $toggle.Toggle()
+                    $toggledMode=$true
                 } catch [System.Management.Automation.MethodInvocationException] {
                     # A Chromium/UIA control can temporarily reject Toggle().
                     # The next iteration inspects the actual state before retrying.
@@ -1338,13 +1488,15 @@ function Submit-Prompt([string]$prompt, [string]$mode, [string]$requestedModel, 
                 throw "Could not switch Gemini to the requested $mode mode. No prompt was sent."
             }
         }
-        Start-Sleep -Milliseconds 200
-        $nodes = @(Get-Nodes)
-        if (Get-Confirmation $nodes) { throw 'Gemini is awaiting confirmation.' }
-        if (Get-LatestQuery $nodes) { throw 'The previous Gemini conversation is still selected. No prompt was sent.' }
-        $toggleButton = Find-Named $nodes $buttonNames $types::Button
-        if (!$toggleButton -or $toggleButton.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern).Current.ToggleState -ne [System.Windows.Automation.ToggleState]::On) {
-            throw 'Could not verify the selected Gemini mode.'
+        if ($toggledMode) {
+            Start-Sleep -Milliseconds 200
+            $nodes = @(Get-Nodes)
+            if (Get-Confirmation $nodes) { throw 'Gemini is awaiting confirmation.' }
+            if (Get-LatestQuery $nodes) { throw 'The previous Gemini conversation is still selected. No prompt was sent.' }
+            $toggleButton = Find-Named $nodes $buttonNames $types::Button
+            if (!$toggleButton -or $toggleButton.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern).Current.ToggleState -ne [System.Windows.Automation.ToggleState]::On) {
+                throw 'Could not verify the selected Gemini mode.'
+            }
         }
         if ($requestedModel) {
             $chosen=Get-ModelOptions $requestedModel
@@ -1426,7 +1578,7 @@ function Submit-Prompt([string]$prompt, [string]$mode, [string]$requestedModel, 
     if (!$reusing -and $priorUrl -and $priorUrl -ceq $previousUrl) {
         throw 'The previous conversation is still active. No send was attempted.'
     }
-    Save-SendCheckpoint $request.job_id $(if ($reusing) { '' } else { $previousUrl })
+    Save-SendCheckpoint $(if ($jobId) { $jobId } else { $request.job_id }) $(if ($reusing) { '' } else { $previousUrl })
     $script:sendAttempted = $true
     Invoke-Control $send
     $acknowledged = $false
@@ -1453,8 +1605,9 @@ function Submit-Prompt([string]$prompt, [string]$mode, [string]$requestedModel, 
     }
     if ($verifiedIdentity) {
         # Same-process fast-completion wait: avoids several cold pwsh/Roslyn boots for quick replies.
+        $fastWaitSeconds = if ($script:persistentMode) { 3 } else { 15 }
         $fastTimer = [Diagnostics.Stopwatch]::StartNew()
-        while ($fastTimer.Elapsed.TotalSeconds -lt 15) {
+        while ($fastTimer.Elapsed.TotalSeconds -lt $fastWaitSeconds) {
             if (Get-Confirmation $nodes) { return (@{status='needs_confirmation'; message='Complete the Gemini task onboarding dialog to proceed.'} + $verifiedIdentity + $selection) }
             $hasNewBody = (!$reusing) -or ((Get-LatestBodyIndex $nodes) -gt $priorBodyIndex)
             if ($hasNewBody -and !(Get-Busy $nodes)) {
@@ -1519,8 +1672,8 @@ function Confirm-TaskOnboarding {
     return @{status='running';message='Gemini Task first-use onboarding accepted; polling can continue.'}
 }
 
-function Get-QuotaInfo {
-    $nodes = @(Get-Nodes)
+function Get-QuotaInfo($initialNodes = $null) {
+    $nodes = if ($null -ne $initialNodes) { $initialNodes } else { @(Get-Nodes) }
     if (Get-Login $nodes) { return @{status='needs_login'; message='Gemini requires Google sign-in.'} }
     if (Get-LoginPending $nodes) { return @{status='authorization_pending'; message='Gemini authorization is pending.'} }
     if (Get-Busy $nodes) { return @{status='busy'; reason='active_job'; message='Gemini is busy; cannot open Usage limits right now.'} }
@@ -1578,7 +1731,7 @@ function Get-QuotaInfo {
             $pageNodes = @(Get-Nodes)
             foreach ($n in $pageNodes) {
                 try {
-                    $c = $n.Current
+                    $c = Get-NodeProps $n
                     $name = ($c.Name -replace '\r|\n', ' ').Trim()
                     if (!$name) { continue }
                     if ($c.ControlType -eq $types::ListItem) {
@@ -1644,8 +1797,8 @@ function Get-QuotaInfo {
     }
 }
 
-function Shutdown-Isolated {
-    $nodes=@(Get-Nodes)
+function Shutdown-Isolated($initialNodes = $null) {
+    $nodes = if ($null -ne $initialNodes) { $initialNodes } else { @(Get-Nodes) }
     $edit=Find-Composer $nodes
     if ((Get-Busy $nodes) -or (Get-Confirmation $nodes) -or ($edit -and !(Is-Blank $edit))) {
         throw 'Gemini is busy, waiting for confirmation, or contains an unsent draft.'
@@ -1654,41 +1807,115 @@ function Shutdown-Isolated {
     return @{status='shutdown_requested'}
 }
 
-try {
-    [GeminiNative]::AssertIsolated()
-    $request = Read-BridgeRequest ([IO.File]::ReadAllText($RequestFile))
-    if ([GeminiNative]::FindGeminiWindow() -eq [IntPtr]::Zero -and !(Get-Process -Name Gemini -ErrorAction SilentlyContinue)) {
-        [IO.File]::WriteAllText($ResultFile, (@{status='needs_start';isolated=$true} | ConvertTo-Json -Compress))
-        exit 0
-    }
-    $nodes = @(Connect-Desktop)
-    switch ($request.action) {
-        'status' {
-            $availability = if (Get-Login $nodes) { 'needs_login' } elseif (Get-LoginPending $nodes) { 'authorization_pending' } elseif (Get-Confirmation $nodes) { 'needs_confirmation' } elseif (Find-Composer $nodes) { 'ready' } else { 'not_ready' }
-            $result = @{status=$availability; application='Gemini Desktop'; busy=[bool](Get-Busy $nodes); confirmation=[bool](Get-Confirmation $nodes); accessible=$true; isolated=$true; desktop='CodexGeminiIsolated'; inputDesktop=[GeminiNative]::ActiveInputDesktop()}
+function Invoke-DesktopAction($request) {
+    $script:window = [IntPtr]::Zero
+    $script:sendAttempted = $false
+    try {
+        [GeminiNative]::AssertIsolated()
+        if ([GeminiNative]::FindGeminiWindow() -eq [IntPtr]::Zero -and !(Get-Process -Name Gemini -ErrorAction SilentlyContinue)) {
+            return @{status='needs_start';isolated=$true}
         }
-        'authorize' {
-            $login=Get-Login $nodes
-            if (!$login) {
-                if (Get-LoginPending $nodes) { $result=@{status='authorization_pending';message='The official Google browser authorization is still waiting for its callback.';isolated=$true} }
-                else { $result=@{status='not_needed';message='The Gemini sign-in button is not present. Check status.';isolated=$true} }
-            } else {
+        $nodes = @(Connect-Desktop)
+        switch ($request.action) {
+            'status' {
+                $availability = if (Get-Login $nodes) { 'needs_login' } elseif (Get-LoginPending $nodes) { 'authorization_pending' } elseif (Get-Confirmation $nodes) { 'needs_confirmation' } elseif (Find-Composer $nodes) { 'ready' } else { 'not_ready' }
+                return @{status=$availability; application='Gemini Desktop'; busy=[bool](Get-Busy $nodes); confirmation=[bool](Get-Confirmation $nodes); accessible=$true; isolated=$true; desktop='CodexGeminiIsolated'; inputDesktop=[GeminiNative]::ActiveInputDesktop()}
+            }
+            'authorize' {
+                $login=Get-Login $nodes
+                if (!$login) {
+                    if (Get-LoginPending $nodes) { return @{status='authorization_pending';message='The official Google browser authorization is still waiting for its callback.';isolated=$true} }
+                    return @{status='not_needed';message='The Gemini sign-in button is not present. Check status.';isolated=$true}
+                }
                 Invoke-Control $login
-                $result=@{status='authorization_started';message='Gemini has started its official Google sign-in. Complete any account or consent prompt in Chrome, then check status.';isolated=$true}
+                return @{status='authorization_started';message='Gemini has started its official Google sign-in. Complete any account or consent prompt in Chrome, then check status.';isolated=$true}
+            }
+            'list_models' { return Get-ModelOptions '' $nodes }
+            'quota' { return Get-QuotaInfo $nodes }
+            'submit' { return Submit-Prompt $request.prompt $request.mode $request.model $request.folder ([string]$request.continue_conversation) ([string]$request.job_id) $nodes }
+            'poll' { return Get-JobView $request.prompt $request.mode $request.conversation $nodes }
+            'stop' { return Stop-JobView $request.prompt $request.mode $request.conversation }
+            'detach' { return Detach-JobView $request.prompt }
+            'confirm_task_onboarding' { return Confirm-TaskOnboarding }
+            'shutdown' { return Shutdown-Isolated $nodes }
+            default { throw 'Unknown desktop action.' }
+        }
+    } catch {
+        $status = if ($script:sendAttempted) { 'submission_unknown' } else { 'error' }
+        return @{status=$status;message=$_.Exception.Message}
+    }
+}
+
+function Write-ResultAtomic([string]$path, $payload) {
+    $tmp = "$path.tmp"
+    [IO.File]::WriteAllText($tmp, ($payload | ConvertTo-Json -Compress -Depth 8))
+    [IO.File]::Move($tmp, $path, $true)
+}
+
+if ($script:persistentMode) {
+    $readyFile = [IO.Path]::Combine($WorkerDir, "worker-$WorkerId.ready")
+    $reqPath = [IO.Path]::Combine($WorkerDir, "worker-$WorkerId.req.json")
+    $resPath = [IO.Path]::Combine($WorkerDir, "worker-$WorkerId.res.json")
+    try {
+        [GeminiNative]::AssertIsolated()
+        $readyTmp = "$readyFile.tmp"
+        [IO.File]::WriteAllText($readyTmp, 'ready')
+        [IO.File]::Move($readyTmp, $readyFile, $true)
+        $idleSw = [Diagnostics.Stopwatch]::StartNew()
+        $parentSw = [Diagnostics.Stopwatch]::StartNew()
+        while ($true) {
+            if (Test-Path -LiteralPath $reqPath) {
+                $rawReq = ''
+                try {
+                    $rawReq = [IO.File]::ReadAllText($reqPath)
+                } finally {
+                    Remove-Item -LiteralPath $reqPath -Force -ErrorAction SilentlyContinue
+                }
+                if ($rawReq) {
+                    $request = $null
+                    try {
+                        $request = Read-BridgeRequest $rawReq
+                    } catch {
+                        Write-ResultAtomic $resPath @{status='error';message=$_.Exception.Message}
+                        $idleSw.Restart()
+                        continue
+                    }
+                    if ($request.action -eq 'worker_exit') {
+                        Write-ResultAtomic $resPath @{status='exited'}
+                        break
+                    }
+                    $result = Invoke-DesktopAction $request
+                    Write-ResultAtomic $resPath $result
+                    $idleSw.Restart()
+                    if ($request.action -eq 'shutdown') { break }
+                    continue
+                }
+            }
+            if ($idleSw.Elapsed.TotalSeconds -ge $IdleTimeoutSeconds) { break }
+            if ($ParentPid -gt 0 -and $parentSw.Elapsed.TotalMilliseconds -ge 1000) {
+                try { $null = [System.Diagnostics.Process]::GetProcessById($ParentPid) } catch { break }
+                $parentSw.Restart()
+            }
+            Start-Sleep -Milliseconds 20
+        }
+    } finally {
+        foreach ($f in @($readyFile, "$readyFile.tmp", "$resPath.tmp")) {
+            if (Test-Path -LiteralPath $f) {
+                Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue
             }
         }
-        'list_models' { $result = Get-ModelOptions '' }
-        'quota' { $result = Get-QuotaInfo }
-        'submit' { $result = Submit-Prompt $request.prompt $request.mode $request.model $request.folder ([string]$request.continue_conversation) }
-        'poll' { $result = Get-JobView $request.prompt $request.mode $request.conversation }
-        'stop' { $result = Stop-JobView $request.prompt $request.mode $request.conversation }
-        'detach' { $result = Detach-JobView $request.prompt }
-        'confirm_task_onboarding' { $result = Confirm-TaskOnboarding }
-        'shutdown' { $result = Shutdown-Isolated }
-        default { throw 'Unknown desktop action.' }
     }
-    [IO.File]::WriteAllText($ResultFile, ($result | ConvertTo-Json -Compress -Depth 8))
-} catch {
-    $status = if ($script:sendAttempted) { 'submission_unknown' } else { 'error' }
-    [IO.File]::WriteAllText($ResultFile, (@{status=$status;message=$_.Exception.Message} | ConvertTo-Json -Compress -Depth 4))
+} else {
+    if (!$RequestFile -or !$ResultFile) {
+        throw 'RequestFile and ResultFile are required in one-shot mode.'
+    }
+    try {
+        [GeminiNative]::AssertIsolated()
+        $request = Read-BridgeRequest ([IO.File]::ReadAllText($RequestFile))
+        $result = Invoke-DesktopAction $request
+        [IO.File]::WriteAllText($ResultFile, ($result | ConvertTo-Json -Compress -Depth 8))
+    } catch {
+        $status = if ($script:sendAttempted) { 'submission_unknown' } else { 'error' }
+        [IO.File]::WriteAllText($ResultFile, (@{status=$status;message=$_.Exception.Message} | ConvertTo-Json -Compress -Depth 4))
+    }
 }

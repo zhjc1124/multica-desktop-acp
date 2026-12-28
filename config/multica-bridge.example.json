@@ -41,5 +41,23 @@
   ],
   "projectAliases": {
     "my-cli": "my-project"
+  },
+  "geminiQuotaGuard": {
+    "maxFiveHourPercent": null,
+    "maxWeeklyPercent": null,
+    "weeklyDynamicReserve": {
+      "enabled": false,
+      "dailyScanWeeklyPercent": 3,
+      "safetyMultiplier": 1.3,
+      "userBufferPercent": 8,
+      "daysOfWeek": [1, 2, 3, 4, 5, 6, 7],
+      "runTimeUtc8": ""
+    },
+    "reserveWindows": [],
+    "pauseFile": "",
+    "safeCacheTtlMs": 900000,
+    "warnCacheTtlMs": 180000,
+    "warnMarginPercent": 15,
+    "failClosed": false
   }
 }

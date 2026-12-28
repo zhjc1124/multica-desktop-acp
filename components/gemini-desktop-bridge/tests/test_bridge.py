@@ -549,6 +549,106 @@ server.serve()
                 self.bridge.shutdown(force=True)
         api.assert_not_called()
 
+    def test_mcp_start_task_forwards_scope(self):
+        with patch.object(self.bridge, "start", return_value={"job_id": "gd-scope", "status": "running"}) as start:
+            result = self.bridge.call_tool(
+                "start_task",
+                {"prompt": "hello", "folder": "C:\\work", "scope": "agent-a:chat:c1"},
+            )
+        self.assertEqual(result["job_id"], "gd-scope")
+        start.assert_called_once_with("task", "hello", None, None, folder="C:\\work", scope="agent-a:chat:c1")
+
+    def test_persistent_worker_reuses_respawns_and_cleans_up_on_shutdown(self):
+        launched = []
+
+        class FakeWorkerProcess:
+            def __init__(self, worker_dir, worker_id, auto_respond=True):
+                self.worker_dir = Path(worker_dir)
+                self.worker_id = worker_id
+                self.ready_file = self.worker_dir / f"worker-{worker_id}.ready"
+                self.req_file = self.worker_dir / f"worker-{worker_id}.req.json"
+                self.res_file = self.worker_dir / f"worker-{worker_id}.res.json"
+                self.alive = True
+                self.terminated = False
+                self.closed = False
+                self.calls = []
+                self.ready_file.write_text("ready", encoding="utf-8")
+                self._stop = threading.Event()
+                self._thread = None
+                if auto_respond:
+                    self._thread = threading.Thread(target=self._loop, daemon=True)
+                    self._thread.start()
+
+            def _loop(self):
+                while not self._stop.is_set() and self.alive:
+                    if self.req_file.exists():
+                        req = json.loads(self.req_file.read_text(encoding="utf-8"))
+                        self.req_file.unlink(missing_ok=True)
+                        self.calls.append(req["action"])
+                        if req["action"] == "worker_exit":
+                            self.res_file.write_text(json.dumps({"status": "exited"}), encoding="utf-8")
+                            self.alive = False
+                            break
+                        reply = {"status": "shutdown_requested"} if req["action"] == "shutdown" else {"status": "ready", "action": req["action"]}
+                        self.res_file.write_text(json.dumps(reply), encoding="utf-8")
+                        if req["action"] == "shutdown":
+                            self.alive = False
+                            break
+                    time.sleep(0.005)
+
+            def is_alive(self):
+                return self.alive
+
+            def wait(self, timeout):
+                deadline = time.monotonic() + timeout
+                while self.alive and time.monotonic() < deadline:
+                    time.sleep(0.005)
+                if self.alive:
+                    raise TimeoutError("still alive")
+                return 0
+
+            def terminate(self):
+                self.terminated = True
+                self.alive = False
+                self._stop.set()
+
+            def close(self):
+                self.closed = True
+                self._stop.set()
+
+        class FakeDesk:
+            def launch(self, command, cwd):
+                worker_dir = command[command.index("-WorkerDir") + 1]
+                worker_id = command[command.index("-WorkerId") + 1]
+                proc = FakeWorkerProcess(worker_dir, worker_id)
+                launched.append(proc)
+                return proc
+
+        prev_enabled = self.bridge._PERSISTENT_WORKER_ENABLED
+        self.bridge.close_persistent_worker()
+        self.bridge._PERSISTENT_WORKER_ENABLED = True
+        self.addCleanup(self.bridge.close_persistent_worker)
+        self.addCleanup(lambda: setattr(self.bridge, "_PERSISTENT_WORKER_ENABLED", prev_enabled))
+
+        desk = FakeDesk()
+        r1 = self.bridge.worker(desk, "status", {})
+        r2 = self.bridge.worker(desk, "poll", {"prompt": "hi"})
+        self.assertEqual(len(launched), 1)
+        self.assertEqual(r1["action"], "status")
+        self.assertEqual(r2["action"], "poll")
+
+        # Simulate worker crash -> next call respawns automatically
+        launched[0].alive = False
+        r3 = self.bridge.worker(desk, "status", {})
+        self.assertEqual(len(launched), 2)
+        self.assertEqual(r3["action"], "status")
+
+        # Shutdown closes and clears the active worker
+        r4 = self.bridge.worker(desk, "shutdown", {})
+        self.assertEqual(r4["status"], "shutdown_requested")
+        self.assertIsNone(self.bridge._PERSISTENT_WORKER)
+        self.assertTrue(launched[1].closed)
+
 
 if __name__ == "__main__":
     unittest.main()

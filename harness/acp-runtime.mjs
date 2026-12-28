@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url"
 import { createDesktopHarness } from "./desktop-harness.mjs"
 import { createDoubaoDriver } from "./drivers/doubao-driver.mjs"
 import { createGeminiDriver } from "./drivers/gemini-driver.mjs"
+import { createGeminiQuotaGuardLoader } from "./gemini-quota-guard.mjs"
 import { createMulticaAdapter } from "../adapters/multica/index.mjs"
 
 export function parseRuntimeArgs(argv = []) {
@@ -22,6 +23,9 @@ export function parseRuntimeArgs(argv = []) {
   let defaultFolder = ""
   let timeoutMs = 30 * 60 * 1000
   let concurrency = 1
+  let maxFiveHourPercent = null
+  let maxWeeklyPercent = null
+  let quotaPauseFile = ""
   const passthrough = []
 
   for (let i = 0; i < argv.length; i++) {
@@ -35,7 +39,15 @@ export function parseRuntimeArgs(argv = []) {
     else if (token === "--project") project = next() || ""
     else if (token === "--permit") permit = next() || ""
     else if (token === "--default-folder") defaultFolder = next() || ""
-    else if (token === "--timeout-ms") {
+    else if (token === "--max-5h-percent") {
+      const n = Number(next())
+      if (Number.isFinite(n) && n > 0 && n <= 100) maxFiveHourPercent = n
+    } else if (token === "--max-weekly-percent") {
+      const n = Number(next())
+      if (Number.isFinite(n) && n > 0 && n <= 100) maxWeeklyPercent = n
+    } else if (token === "--quota-pause-file") {
+      quotaPauseFile = next() || ""
+    } else if (token === "--timeout-ms") {
       const n = Number(next())
       if (Number.isFinite(n) && n > 0) timeoutMs = n
     } else if (token === "--concurrency") {
@@ -48,7 +60,22 @@ export function parseRuntimeArgs(argv = []) {
       passthrough.push(token)
     }
   }
-  return { driver, adapter, model, effort, mode, project, permit, defaultFolder, timeoutMs, concurrency, passthrough }
+  return {
+    driver,
+    adapter,
+    model,
+    effort,
+    mode,
+    project,
+    permit,
+    defaultFolder,
+    timeoutMs,
+    concurrency,
+    maxFiveHourPercent,
+    maxWeeklyPercent,
+    quotaPauseFile,
+    passthrough,
+  }
 }
 
 export function buildDoubaoArgs(options = {}) {
@@ -81,10 +108,20 @@ function buildDriver(options, log) {
   }
   if (options.driver === "gemini") {
     const defaultFolder = resolveDefaultGeminiFolder(options.defaultFolder)
+    const quotaGuard = createGeminiQuotaGuardLoader({
+      env: process.env,
+      cliOverrides: {
+        maxFiveHourPercent: options.maxFiveHourPercent,
+        maxWeeklyPercent: options.maxWeeklyPercent,
+        pauseFile: options.quotaPauseFile,
+      },
+      log,
+    })
     return createGeminiDriver({
       defaultFolder,
       defaultModel: options.model || "auto",
       defaultEffort: options.effort || "auto",
+      quotaGuard,
       log,
     })
   }

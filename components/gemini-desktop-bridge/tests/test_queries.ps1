@@ -7,7 +7,7 @@ $tokens = $null
 $errors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$tokens, [ref]$errors)
 if ($errors) { throw $errors[0] }
-$functions = @('Get-LatestQuery', 'Normalize-Query', 'Query-Matches', 'Conversation-Url',
+$functions = @('Get-NodeProps', 'Get-DescendantCount', 'Get-LatestQuery', 'Normalize-Query', 'Query-Matches', 'Conversation-Url',
                'Find-Named', 'Find-AllNamed', 'Get-Confirmation', 'Get-Login', 'Get-LoginPending', 'Get-Busy', 'Get-JobView',
                'Get-FinalBody', 'Detach-JobView', 'Stop-JobView', 'Read-BridgeRequest',
                'Test-MessageElement', 'Get-LatestBodyIndex', 'Save-SendCheckpoint')
@@ -275,3 +275,24 @@ function Get-Conversation { return @{conversation='https://gemini.google.com/app
 function Invoke-Control { throw 'Stop invoked on an unrelated conversation.' }
 if ((Stop-JobView $prompt 'chat' '').status -ne 'unavailable') { throw 'Stopped an unbound conversation.' }
 if ((Stop-JobView $prompt 'chat' $url).status -ne 'unavailable') { throw 'Unsafe cancellation.' }
+
+# Verify Get-NodeProps and Test-MessageElement descendant count caching.
+$script:findAllCalls = 0
+$container = [pscustomobject]@{
+    Current = @{ ControlType = $types::Group; ClassName = ''; Name = ''; IsEnabled = $true; AutomationId = 'model-response-message-content-cache' }
+    Children = @((New-TestNode $types::Text '' 'c1'), (New-TestNode $types::Text '' 'c2'))
+}
+$container | Add-Member -MemberType ScriptMethod -Name FindAll -Value {
+    $script:findAllCalls++
+    return $this.Children
+}
+if ((Get-NodeProps $container).AutomationId -cne 'model-response-message-content-cache') {
+    throw 'Get-NodeProps did not return Current for synthetic nodes.'
+}
+$cacheNodes = @($container, $container.Children[0], $container.Children[1])
+$countCache = @{}
+if (!(Test-MessageElement $cacheNodes 1 $countCache)) { throw 'Cached Test-MessageElement missed child 1.' }
+if (!(Test-MessageElement $cacheNodes 2 $countCache)) { throw 'Cached Test-MessageElement missed child 2.' }
+if ($script:findAllCalls -ne 1) {
+    throw "Test-MessageElement recomputed descendant count instead of using cache (calls=$script:findAllCalls)."
+}

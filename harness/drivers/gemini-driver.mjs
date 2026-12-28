@@ -1,10 +1,16 @@
 import { spawn } from "node:child_process"
-import { writeFile, unlink, mkdir } from "node:fs/promises"
+import { writeFile, readFile, unlink, mkdir } from "node:fs/promises"
 import { existsSync } from "node:fs"
+import readline from "node:readline"
 import path from "node:path"
 import { randomUUID } from "node:crypto"
 import { fileURLToPath } from "node:url"
 import { scrubMulticaEnv } from "../desktop-harness.mjs"
+import {
+  createGeminiQuotaGuard,
+  loadGeminiQuotaGuardConfig,
+  normalizeQuotaGuardConfig,
+} from "../gemini-quota-guard.mjs"
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..")
 const DEFAULT_BRIDGE_DIR = path.join(REPO_ROOT, "components", "gemini-desktop-bridge", "plugins", "gemini-desktop-bridge")
@@ -289,6 +295,226 @@ function defaultRunBridge(bridgeDir, bridgeCmd, args, { timeoutMs = 90000 } = {}
   })
 }
 
+function getArgValue(args, flag) {
+  const idx = args.indexOf(flag)
+  return idx >= 0 && idx + 1 < args.length ? args[idx + 1] : undefined
+}
+
+async function translateBridgeArgsToTool(args) {
+  const cmd = String(args?.[0] ?? "")
+  if (cmd === "task") {
+    const promptFile = getArgValue(args, "--prompt-file")
+    const promptInline = getArgValue(args, "--prompt")
+    const prompt = promptInline !== undefined
+      ? String(promptInline)
+      : promptFile
+        ? (await readFile(promptFile, "utf8")).replace(/^\uFEFF/, "")
+        : ""
+    const toolArgs = { prompt }
+    const folder = getArgValue(args, "--folder")
+    const scope = getArgValue(args, "--scope")
+    const model = getArgValue(args, "--model")
+    const effort = getArgValue(args, "--reasoning-effort")
+    if (folder) toolArgs.folder = folder
+    if (scope) toolArgs.scope = scope
+    if (model) toolArgs.model = model
+    if (effort) toolArgs.reasoning_effort = effort
+    return { name: "start_task", arguments: toolArgs }
+  }
+  if (cmd === "get") {
+    return { name: "get_job", arguments: { job_id: String(args[1] ?? "") } }
+  }
+  if (cmd === "stop") {
+    return { name: "stop_job", arguments: { job_id: String(args[1] ?? "") } }
+  }
+  if (cmd === "quota") {
+    return { name: "get_quota", arguments: {} }
+  }
+  if (cmd === "status") {
+    return { name: "status", arguments: {} }
+  }
+  throw new Error(`Unsupported persistent Gemini bridge command: ${cmd}`)
+}
+
+export function createPersistentGeminiBridge({
+  bridgeDir = DEFAULT_BRIDGE_DIR,
+  python = process.env.GEMINI_BRIDGE_PYTHON || "py.exe",
+  env = process.env,
+  spawnImpl = spawn,
+  log = () => {},
+} = {}) {
+  let child = null
+  let rl = null
+  let initPromise = null
+  let nextId = 1
+  const pending = new Map()
+
+  function failAll(reason) {
+    for (const entry of pending.values()) {
+      if (entry.timer) clearTimeout(entry.timer)
+      entry.reject(reason)
+    }
+    pending.clear()
+  }
+
+  function resetIfCurrent(target) {
+    if (child === target) {
+      child = null
+      rl = null
+      initPromise = null
+    }
+  }
+
+  function ensureStarted() {
+    if (child && child.exitCode === null) return child
+    const serverPy = path.join(bridgeDir, "server.py")
+    const isPyLauncher = /^py(?:\.exe)?$/i.test(path.basename(python))
+    const spawnArgs = [...(isPyLauncher ? ["-3"] : []), "-X", "utf8", serverPy]
+    const spawned = spawnImpl(python, spawnArgs, {
+      cwd: bridgeDir,
+      env: {
+        ...scrubMulticaEnv(env),
+        PYTHONUTF8: "1",
+        PYTHONIOENCODING: "utf-8",
+      },
+      stdio: ["pipe", "pipe", "pipe"],
+      windowsHide: true,
+      shell: false,
+    })
+    child = spawned
+    const reader = readline.createInterface({ input: spawned.stdout })
+    rl = reader
+    spawned.stderr?.on("data", (chunk) => {
+      const text = chunk.toString()
+      for (const line of text.split(/\r?\n/)) {
+        if (line.trim()) log(`[gemini-bridge] ${line}`)
+      }
+    })
+    reader.on("line", (line) => {
+      const trimmed = line.trim()
+      if (!trimmed) return
+      let msg
+      try {
+        msg = JSON.parse(trimmed)
+      } catch {
+        return
+      }
+      const entry = pending.get(msg.id)
+      if (!entry) return
+      pending.delete(msg.id)
+      if (entry.timer) clearTimeout(entry.timer)
+      if (msg.error) {
+        entry.reject(new Error(`Gemini bridge failed: ${msg.error.message || entry.method}`))
+      } else {
+        entry.resolve(msg.result)
+      }
+    })
+    spawned.on("error", (err) => {
+      resetIfCurrent(spawned)
+      failAll(err instanceof Error ? err : new Error(String(err)))
+    })
+    spawned.on("exit", (code) => {
+      resetIfCurrent(spawned)
+      failAll(new Error(`Gemini bridge failed: exited with code ${code}`))
+    })
+    return spawned
+  }
+
+  function request(method, params = {}, timeoutMs = 60000) {
+    const proc = ensureStarted()
+    const id = nextId++
+    return new Promise((resolve, reject) => {
+      let timer = null
+      if (timeoutMs > 0) {
+        timer = setTimeout(() => {
+          const entry = pending.get(id)
+          if (!entry) return
+          pending.delete(id)
+          try {
+            proc.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: id } })}\n`)
+          } catch {}
+          reject(new Error(`Gemini bridge command timed out after ${timeoutMs}ms.`))
+        }, timeoutMs)
+        timer.unref?.()
+      }
+      pending.set(id, { method, resolve, reject, timer })
+      try {
+        proc.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`)
+      } catch (err) {
+        pending.delete(id)
+        if (timer) clearTimeout(timer)
+        reject(err)
+      }
+    })
+  }
+
+  async function ensureInitialized() {
+    if (!initPromise) {
+      initPromise = request(
+        "initialize",
+        {
+          protocolVersion: "2025-11-25",
+          capabilities: {},
+          clientInfo: { name: "multica-desktop-acp", version: "0.2.0" },
+        },
+        15000,
+      ).catch((err) => {
+        initPromise = null
+        throw err
+      })
+    }
+    return initPromise
+  }
+
+  return {
+    async call(args, { timeoutMs = 90000 } = {}) {
+      const tool = await translateBridgeArgsToTool(args)
+      await ensureInitialized()
+      const res = await request("tools/call", tool, timeoutMs)
+      const text = res?.content?.[0]?.text
+      if (typeof text !== "string" || !text.trim()) {
+        throw new Error("Gemini bridge returned an invalid result.")
+      }
+      let parsed
+      try {
+        parsed = JSON.parse(text)
+      } catch {
+        throw new Error("Gemini bridge returned invalid JSON.")
+      }
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        throw new Error("Gemini bridge returned an invalid result.")
+      }
+      if (parsed.status === "error" || (!parsed.job_id && parsed.status === "failed")) {
+        throw new Error(`Gemini bridge failed: ${parsed.message || parsed.reason || parsed.status}`)
+      }
+      return parsed
+    },
+    async close() {
+      const proc = child
+      const reader = rl
+      child = null
+      rl = null
+      initPromise = null
+      failAll(new Error("Gemini bridge closed."))
+      try { reader?.close() } catch {}
+      if (!proc) return
+      try { proc.stdin.end() } catch {}
+      await new Promise((resolve) => {
+        if (proc.exitCode !== null) return resolve()
+        const timer = setTimeout(() => {
+          try { proc.kill() } catch {}
+          resolve()
+        }, 5000)
+        timer.unref?.()
+        proc.once("exit", () => {
+          clearTimeout(timer)
+          resolve()
+        })
+      })
+    },
+  }
+}
+
 export function createGeminiDriver({
   bridgeDir = process.env.GEMINI_DESKTOP_BRIDGE_DIR || DEFAULT_BRIDGE_DIR,
   defaultFolder = "",
@@ -297,12 +523,50 @@ export function createGeminiDriver({
   pollIntervalMs = 1200,
   maxTransientErrors = 5,
   workDir = path.join(REPO_ROOT, "work"),
+  persistentBridge = true,
+  quotaGuard = null,
+  quotaCacheFile = undefined,
+  nowImpl = () => new Date(),
+  spawnImpl = spawn,
   runBridge,
   log = () => {},
 } = {}) {
   const bridgeCmd = path.join(bridgeDir, "gemini-desktop.cmd")
-  const callBridge = runBridge ?? ((args, opts) => defaultRunBridge(bridgeDir, bridgeCmd, args, opts))
+  const usePersistent = !runBridge && persistentBridge && (spawnImpl !== spawn || existsSync(path.join(bridgeDir, "server.py")))
+  const persistentClient = usePersistent
+    ? createPersistentGeminiBridge({ bridgeDir, spawnImpl, log })
+    : null
+  const callBridge = runBridge
+    ?? (persistentClient
+      ? (args, opts) => persistentClient.call(args, opts)
+      : (args, opts) => defaultRunBridge(bridgeDir, bridgeCmd, args, opts))
   const activeJobs = new Map()
+
+  const fetchQuotaRaw = async () => {
+    const res = await callBridge(["quota"], { timeoutMs: 30000 })
+    return buildQuotaSummary(res, nowImpl())
+  }
+  const guardConfigLoader = typeof quotaGuard === "function" ? quotaGuard : null
+  const guardConfig = guardConfigLoader
+    ? null
+    : quotaGuard && typeof quotaGuard === "object"
+      ? normalizeQuotaGuardConfig(quotaGuard)
+      : loadGeminiQuotaGuardConfig({ explicitConfig: {}, env: process.env, log })
+  const resolvedCacheFile = quotaCacheFile !== undefined
+    ? quotaCacheFile
+    : quotaGuard && typeof quotaGuard === "object" && Object.hasOwn(quotaGuard, "cacheFile")
+      ? quotaGuard.cacheFile
+      : runBridge
+        ? null
+        : undefined
+  const guard = createGeminiQuotaGuard({
+    config: guardConfig,
+    configLoader: guardConfigLoader,
+    fetchQuota: fetchQuotaRaw,
+    cacheFile: resolvedCacheFile,
+    nowImpl,
+    log,
+  })
 
   return {
     name: "gemini",
@@ -341,6 +605,7 @@ export function createGeminiDriver({
       return {}
     },
     async runTurn({ sessionId, session, prompt, cwd, scopeKey, signal, onChunk }) {
+      await guard.checkBeforeTurn()
       await mkdir(workDir, { recursive: true })
       const promptFile = path.join(workDir, `gemini-${randomUUID().replace(/-/g, "")}.txt`)
       const { attachFolder, taskCwd } = resolveGeminiFolder(cwd, defaultFolder)
@@ -374,6 +639,7 @@ export function createGeminiDriver({
       }
       activeJobs.set(sessionId, jobId)
       let transientErrors = 0
+      let pollCount = 0
 
       try {
         if (signal?.aborted) {
@@ -390,7 +656,11 @@ export function createGeminiDriver({
             state = await callBridge(["stop", jobId], { timeoutMs: 60000 }).catch(() => ({ status: "cancelled" }))
             if (TERMINAL_STATES.has(state?.status)) break
           }
-          await sleep(pollIntervalMs, signal)
+          pollCount += 1
+          const delay = pollIntervalMs >= 500
+            ? (pollCount <= 5 ? Math.min(pollIntervalMs, 1000) : pollCount <= 20 ? Math.max(pollIntervalMs, 1500) : Math.max(pollIntervalMs, 2500))
+            : pollIntervalMs
+          await sleep(delay, signal)
           try {
             state = await callBridge(["get", jobId], { timeoutMs: 60000 })
             transientErrors = 0
@@ -410,7 +680,8 @@ export function createGeminiDriver({
           if (parsed && (parsed.resetUtc8 === "unknown" || parsed.window === "unknown")) {
             const quotaRes = await callBridge(["quota"], { timeoutMs: 25000 }).catch(() => null)
             if (quotaRes?.status === "ready") {
-              const summary = buildQuotaSummary(quotaRes)
+              const summary = buildQuotaSummary(quotaRes, nowImpl())
+              guard.recordSummary(summary)
               const candidate =
                 summary.weekly?.exhausted ? { window: "weekly", cycle: summary.weekly }
                   : summary.five_hour?.exhausted ? { window: "5h", cycle: summary.five_hour }
@@ -442,13 +713,20 @@ export function createGeminiDriver({
       }
     },
     async getQuota() {
-      const res = await callBridge(["quota"], { timeoutMs: 30000 })
-      return buildQuotaSummary(res)
+      const summary = await fetchQuotaRaw()
+      if (summary?.status === "ready") guard.recordSummary(summary)
+      return summary
+    },
+    inspectQuotaGuard(summary = null) {
+      return guard.inspect(summary)
     },
     async cancel({ sessionId }) {
       const jobId = activeJobs.get(sessionId)
       if (!jobId) return
       await callBridge(["stop", jobId], { timeoutMs: 60000 }).catch(() => {})
+    },
+    async close() {
+      await persistentClient?.close()
     },
   }
 }

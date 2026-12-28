@@ -1,6 +1,7 @@
 """CLI and MCP tools for the signed-in Windows Gemini desktop application."""
 
 import argparse
+import atexit
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import hashlib
@@ -31,6 +32,9 @@ TERMINAL = {"completed", "failed", "cancelled", "detached"}
 JOB_STATES = TERMINAL | {"queued", "submitting", "running", "submission_unknown", "needs_confirmation",
                          "unavailable", "session_changed", "cancellation_pending", "needs_start"}
 CHAT_WAITER = threading.Lock()
+_PERSISTENT_WORKER_ENABLED = False
+_PERSISTENT_WORKER = None
+_PERSISTENT_WORKER_LOCK = threading.Lock()
 QUEUE_TTL = 600
 EMPTY_CHAT_TIMEOUT = 120
 IDENTITY_GRACE = 15
@@ -64,7 +68,141 @@ def gemini_executable():
     return max(installations)[1]
 
 
-def worker(desk, action, arguments):
+def _write_json_atomic(path, payload):
+    temp = path.with_suffix(path.suffix + ".tmp")
+    temp.write_text(json.dumps(payload, ensure_ascii=True), encoding="utf-8")
+    os.replace(temp, path)
+
+
+class _PersistentWorker:
+    def __init__(self, worker_id, state_dir, process):
+        self.worker_id = worker_id
+        self.state_dir = state_dir
+        self.process = process
+        self.ready_file = state_dir / f"worker-{worker_id}.ready"
+        self.req_file = state_dir / f"worker-{worker_id}.req.json"
+        self.res_file = state_dir / f"worker-{worker_id}.res.json"
+
+    def is_alive(self):
+        return bool(self.process and self.process.is_alive())
+
+    def call(self, action, arguments, wait_seconds):
+        if not self.is_alive():
+            self.close(terminate=False)
+            raise DesktopError("The isolated Gemini worker exited before handling the request.")
+        self.res_file.unlink(missing_ok=True)
+        _write_json_atomic(self.req_file, {"action": action, **arguments})
+        deadline = time.monotonic() + wait_seconds
+        while True:
+            if self.res_file.exists():
+                try:
+                    reply = json.loads(self.res_file.read_text(encoding="utf-8"))
+                except ValueError:
+                    self.res_file.unlink(missing_ok=True)
+                    raise DesktopError("The isolated Gemini worker returned incomplete data.") from None
+                self.res_file.unlink(missing_ok=True)
+                if not isinstance(reply, dict) or not isinstance(reply.get("status"), str):
+                    raise DesktopError("The isolated Gemini worker returned an invalid result.")
+                if action == "shutdown":
+                    self.close(terminate=False, send_exit=False)
+                return reply
+            if not self.is_alive():
+                self.close(terminate=False, send_exit=False)
+                raise DesktopError("The isolated Gemini worker exited before returning a result.")
+            if time.monotonic() >= deadline:
+                self.close(terminate=True)
+                raise DesktopError("The isolated Gemini worker timed out; the main desktop was never accessed.")
+            time.sleep(0.015)
+
+    def close(self, terminate=False, send_exit=True):
+        if self.process:
+            if not terminate and send_exit and self.is_alive():
+                try:
+                    _write_json_atomic(self.req_file, {"action": "worker_exit"})
+                except OSError:
+                    pass
+                try:
+                    self.process.wait(2.0)
+                except (TimeoutError, OSError):
+                    pass
+            if self.is_alive():
+                try:
+                    self.process.terminate()
+                except OSError:
+                    pass
+                try:
+                    self.process.wait(5)
+                except (TimeoutError, OSError):
+                    pass
+            try:
+                self.process.close()
+            except OSError:
+                pass
+            self.process = None
+        for path in (
+            self.ready_file,
+            self.req_file,
+            self.res_file,
+            self.ready_file.with_suffix(self.ready_file.suffix + ".tmp"),
+            self.req_file.with_suffix(self.req_file.suffix + ".tmp"),
+            self.res_file.with_suffix(self.res_file.suffix + ".tmp"),
+        ):
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _start_persistent_worker(desk):
+    shell = shutil.which("pwsh.exe")
+    if not shell:
+        raise DesktopError("The installed PowerShell 7 runtime is unavailable.")
+    STATE.mkdir(parents=True, exist_ok=True)
+    worker_id = uuid.uuid4().hex
+    process = desk.launch(
+        [
+            shell,
+            "-NoProfile",
+            "-NonInteractive",
+            "-File",
+            PLUGIN / "desktop.ps1",
+            "-WorkerDir",
+            STATE,
+            "-WorkerId",
+            worker_id,
+            "-ParentPid",
+            str(os.getpid()),
+            "-IdleTimeoutSeconds",
+            "120",
+        ],
+        PLUGIN,
+    )
+    persistent = _PersistentWorker(worker_id, STATE, process)
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        if persistent.ready_file.exists():
+            return persistent
+        if not persistent.is_alive():
+            persistent.close(terminate=False, send_exit=False)
+            raise DesktopError("The isolated Gemini worker exited during startup.")
+        time.sleep(0.02)
+    persistent.close(terminate=True)
+    raise DesktopError("The isolated Gemini worker did not become ready in time.")
+
+
+def close_persistent_worker():
+    global _PERSISTENT_WORKER
+    with _PERSISTENT_WORKER_LOCK:
+        current = _PERSISTENT_WORKER
+        _PERSISTENT_WORKER = None
+    if current is not None:
+        current.close(terminate=False)
+
+
+atexit.register(close_persistent_worker)
+
+
+def _worker_oneshot(desk, action, arguments):
     shell = shutil.which("pwsh.exe")
     if not shell:
         raise DesktopError("The installed PowerShell 7 runtime is unavailable.")
@@ -96,6 +234,34 @@ def worker(desk, action, arguments):
             process.close()
         request_file.unlink(missing_ok=True)
         result_file.unlink(missing_ok=True)
+
+
+def worker(desk, action, arguments):
+    global _PERSISTENT_WORKER
+    use_persistent = _PERSISTENT_WORKER_ENABLED or os.environ.get("GEMINI_BRIDGE_PERSISTENT_WORKER") == "1"
+    if not use_persistent:
+        return _worker_oneshot(desk, action, arguments)
+    wait_seconds = 90 if action == "submit" else 50
+    with _PERSISTENT_WORKER_LOCK:
+        if (_PERSISTENT_WORKER is None
+                or not _PERSISTENT_WORKER.is_alive()
+                or _PERSISTENT_WORKER.state_dir != STATE):
+            stale = _PERSISTENT_WORKER
+            _PERSISTENT_WORKER = None
+            if stale is not None:
+                stale.close(terminate=False)
+            _PERSISTENT_WORKER = _start_persistent_worker(desk)
+        current = _PERSISTENT_WORKER
+        try:
+            reply = current.call(action, arguments, wait_seconds)
+        except Exception:
+            if _PERSISTENT_WORKER is current:
+                _PERSISTENT_WORKER = None
+            current.close(terminate=True)
+            raise
+        if action == "shutdown" and _PERSISTENT_WORKER is current:
+            _PERSISTENT_WORKER = None
+        return reply
 
 
 def desktop(action, **arguments):
@@ -852,7 +1018,8 @@ TOOLS = [
          "required": ["prompt"], "additionalProperties": False}},
     {"name": "start_task", "description": "Submit a Gemini Desktop Task. Keep polling the returned job ID even when queued. Do not resubmit.",
      "inputSchema": {"type": "object", "properties": {"prompt": PROMPT, "model": MODEL, "reasoning_effort": EFFORT,
-         "folder": {"type": "string", "description": "Absolute path of the local folder to select for this Task."}},
+         "folder": {"type": "string", "description": "Absolute path of the local folder to select for this Task."},
+         "scope": {"type": "string", "description": "Optional conversation scope key for best-effort dialog reuse."}},
          "required": ["prompt"], "additionalProperties": False}},
     {"name": "get_job", "description": "Poll the returned job ID every few seconds. Polling queued jobs advances the queue in order. An unrecoverable conversation is detached locally without approval.",
      "inputSchema": {"type": "object", "properties": {"job_id": {"type": "string"}}, "required": ["job_id"], "additionalProperties": False}},
@@ -879,7 +1046,7 @@ def call_tool(name, arguments, interrupt=None):
                     model=arguments.get("model"), reasoning_effort=arguments.get("reasoning_effort"))
     if name == "start_task":
         return start("task", arguments["prompt"], arguments.get("model"), arguments.get("reasoning_effort"),
-                     folder=arguments.get("folder"))
+                     folder=arguments.get("folder"), scope=arguments.get("scope"))
     if name == "get_job":
         return get_job(arguments["job_id"])
     if name == "stop_job":
@@ -918,6 +1085,9 @@ def respond(request, interrupt=None):
 
 
 def serve():
+    global _PERSISTENT_WORKER_ENABLED
+    prev_persistent = _PERSISTENT_WORKER_ENABLED
+    _PERSISTENT_WORKER_ENABLED = True
     sys.stdin.reconfigure(encoding="utf-8", errors="strict")
     sys.stdout.reconfigure(encoding="utf-8", errors="strict")
     output = threading.Lock()
@@ -980,6 +1150,8 @@ def serve():
             with pending_lock:
                 for event in pending.values():
                     event.set()
+            _PERSISTENT_WORKER_ENABLED = prev_persistent
+            close_persistent_worker()
 
 
 def main():

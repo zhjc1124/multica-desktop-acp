@@ -222,6 +222,9 @@ class IsolatedProcess:
         self.handle = handle
         self.pid = pid
 
+    def is_alive(self):
+        return bool(self.handle) and kernel32.WaitForSingleObject(self.handle, 0) == WAIT_TIMEOUT
+
     def wait(self, timeout):
         result = kernel32.WaitForSingleObject(self.handle, int(timeout * 1000))
         if result == WAIT_TIMEOUT:
