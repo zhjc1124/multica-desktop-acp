@@ -507,6 +507,35 @@ def save_scope_conversation(scope, conversation, folder=None, model=None):
             pass
 
 
+def clear_scope_conversation(scope, expected_conversation=None):
+    if not scope or not isinstance(scope, str):
+        return
+    path = scope_map_file()
+    if not path.exists():
+        return
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return
+    if not isinstance(data, dict) or scope not in data:
+        return
+    entry = data.get(scope)
+    if expected_conversation:
+        stored = entry.get("conversation") if isinstance(entry, dict) else None
+        if stored != expected_conversation:
+            return
+    data.pop(scope, None)
+    temp = path.with_suffix(".tmp")
+    try:
+        temp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(temp, path)
+    except OSError:
+        try:
+            temp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def address_was_used(address):
     with queue_lock():
         _, history = scan_jobs()
@@ -713,6 +742,8 @@ def refresh(job):
             job.pop(key, None)
     if job["status"] in TERMINAL:
         job.pop("prompt", None)
+    if job["status"] == "detached" and job.get("scope"):
+        clear_scope_conversation(job["scope"], job.get("continue_conversation") or job.get("conversation") or None)
     with queue_lock():
         save_job(job)
     return job
@@ -835,6 +866,8 @@ def advance(job_id):
     job.update(result)
     if job["status"] in TERMINAL:
         job.pop("prompt", None)
+    if job["status"] == "failed" and job.get("scope") and job.get("continue_conversation"):
+        clear_scope_conversation(job["scope"], job["continue_conversation"])
     with queue_lock():
         save_job(job)
 
@@ -894,6 +927,8 @@ def stop_job(job_id):
         job.update(release_changed_session(result))
         if job["status"] in TERMINAL:
             job.pop("prompt", None)
+        if job["status"] == "detached" and job.get("scope"):
+            clear_scope_conversation(job["scope"], job.get("continue_conversation") or job.get("conversation") or None)
         with queue_lock():
             save_job(job)
         return public_job(job)
@@ -908,6 +943,8 @@ def detach_job(job_id):
             return public_job(job)
         job.update(status="detached", message="Local tracking released. The original Gemini request may still execute.")
         job.pop("prompt", None)
+        if job.get("scope"):
+            clear_scope_conversation(job["scope"], job.get("continue_conversation") or job.get("conversation") or None)
         save_job(job)
         return public_job(job)
 

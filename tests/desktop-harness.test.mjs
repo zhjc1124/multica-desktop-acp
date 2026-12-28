@@ -1840,3 +1840,25 @@ test("issue bridge shows author names, filters transient failure noise, expands 
   const siblingFetches = cliCalls.filter((c) => c.includes(siblingThreadId))
   assert.equal(siblingFetches.length, 1)
 })
+
+test("gemini driver uses 150000ms default submitTimeoutMs and respects custom override", async (t) => {
+  const dir = makeTempDir(t)
+  const seenTimeouts = []
+  const runBridge = async (args, opts) => {
+    if (args[0] === "task") {
+      seenTimeouts.push(opts?.timeoutMs)
+      return { job_id: "gd-timeout-check", status: "completed", answer: "ok" }
+    }
+    throw new Error(`unexpected call: ${args.join(" ")}`)
+  }
+
+  const defaultDriver = createGeminiDriver({ pollIntervalMs: 5, workDir: dir, runBridge })
+  const s1 = await defaultDriver.createSession()
+  await defaultDriver.runTurn({ sessionId: "s1", session: s1, prompt: "hi", cwd: dir, signal: new AbortController().signal })
+
+  const customDriver = createGeminiDriver({ pollIntervalMs: 5, submitTimeoutMs: 185000, workDir: dir, runBridge })
+  const s2 = await customDriver.createSession()
+  await customDriver.runTurn({ sessionId: "s2", session: s2, prompt: "hi", cwd: dir, signal: new AbortController().signal })
+
+  assert.deepEqual(seenTimeouts, [150000, 185000])
+})

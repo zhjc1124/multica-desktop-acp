@@ -649,6 +649,46 @@ server.serve()
         self.assertIsNone(self.bridge._PERSISTENT_WORKER)
         self.assertTrue(launched[1].closed)
 
+    def test_clear_scope_conversation_on_detach_session_changed_and_failed_resume(self):
+        self.state.mkdir()
+        stale_scope = "agent-a:issue:stale"
+        other_scope = "agent-a:issue:other"
+        stale_url = "https://gemini.google.com/app/stale123"
+        other_url = "https://gemini.google.com/app/other456"
+        newer_url = "https://gemini.google.com/app/newer789"
+        self.bridge.save_scope_conversation(stale_scope, stale_url, folder=None, model="neon")
+        self.bridge.save_scope_conversation(other_scope, other_url, folder=None, model="neon")
+
+        # 1. refresh() clears stale scope entry when job detaches with session_changed
+        with patch.object(self.bridge, "desktop", return_value={"status": "running", "conversation": stale_url}):
+            job1 = self.bridge.start("task", "resume 1", scope=stale_scope)
+        self.assertEqual(self.bridge.read_job(job1["job_id"]).get("continue_conversation"), stale_url)
+        with patch.object(self.bridge, "desktop", return_value={"status": "session_changed"}):
+            refreshed = self.bridge.get_job(job1["job_id"])
+        self.assertEqual(refreshed["status"], "detached")
+        self.assertEqual(self.bridge.load_scope_conversation(stale_scope), "")
+        self.assertEqual(self.bridge.load_scope_conversation(other_scope), other_url)
+
+        # 2. detach_job() clears scope entry for that job and keeps unrelated scope intact
+        self.bridge.save_scope_conversation(stale_scope, stale_url, folder=None, model="neon")
+        with patch.object(self.bridge, "desktop", return_value={"status": "running", "conversation": stale_url}):
+            job2 = self.bridge.start("task", "resume 2", scope=stale_scope)
+        detached = self.bridge.detach_job(job2["job_id"])
+        self.assertEqual(detached["status"], "detached")
+        self.assertEqual(self.bridge.load_scope_conversation(stale_scope), "")
+        self.assertEqual(self.bridge.load_scope_conversation(other_scope), other_url)
+
+        # 3. advance() clears scope entry on failed resume, and preserves newer URL if stored entry changed
+        self.bridge.save_scope_conversation(stale_scope, stale_url, folder=None, model="neon")
+        with patch.object(self.bridge, "desktop", return_value={"status": "error", "message": "resume failed"}):
+            job3 = self.bridge.start("task", "resume 3", scope=stale_scope)
+        self.assertEqual(job3["status"], "failed")
+        self.assertEqual(self.bridge.load_scope_conversation(stale_scope), "")
+
+        self.bridge.save_scope_conversation(stale_scope, stale_url, folder=None, model="neon")
+        self.bridge.clear_scope_conversation(stale_scope, expected_conversation=newer_url)
+        self.assertEqual(self.bridge.load_scope_conversation(stale_scope), stale_url)
+
 
 if __name__ == "__main__":
     unittest.main()

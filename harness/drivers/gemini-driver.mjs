@@ -521,6 +521,7 @@ export function createGeminiDriver({
   defaultModel = "auto",
   defaultEffort = "auto",
   pollIntervalMs = 1200,
+  submitTimeoutMs = 150000,
   maxTransientErrors = 5,
   workDir = path.join(REPO_ROOT, "work"),
   persistentBridge = true,
@@ -628,7 +629,7 @@ export function createGeminiDriver({
         if (session.model && session.model !== "auto") args.push("--model", session.model)
         if (session.effort && session.effort !== "auto") args.push("--reasoning-effort", session.effort)
         log(`gemini submit folder=${attachFolder || "(none)"} scope=${scopeKey || "(none)"} taskCwd=${taskCwd || "(none)"} model=${session.model} effort=${session.effort}`)
-        state = await callBridge(args, { timeoutMs: 90000 })
+        state = await callBridge(args, { timeoutMs: submitTimeoutMs })
       } finally {
         await unlink(promptFile).catch(() => {})
       }
