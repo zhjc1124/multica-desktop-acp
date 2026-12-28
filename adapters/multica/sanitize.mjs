@@ -20,8 +20,8 @@ export function sanitizeDesktopPrompt(prompt) {
   // 2. Strip Multica platform boilerplate paragraphs / sections
   text = text.replace(/(?:^|\n)To include a file or image you produced in your reply, run `?multica attachment upload[\s\S]*?(?=\n\s*\n|$)/gi, "\n")
   text = text.replace(/(?:^|\n)For repository work, use the listed checkout command directly with --ref[\s\S]*?(?=\n\s*\n|$)/gi, "\n")
-  text = text.replace(/(?:^|\n)##\s+On Behalf Of\b[ \t]*\n+[\s\S]*?(?=\n##\s+|\nThis runtime could not load|\n\s*\n\s*\n|$)/gi, "\n")
-  text = text.replace(/(?:^|\n)##\s+Session Continuity Notice\b[ \t]*\n+[\s\S]*?(?=\n##\s+|\n\s*\n\s*\n|$)/gi, "\n")
+  text = text.replace(/(?:^|\n)##\s+On Behalf Of\b[ \t]*\n+[\s\S]*?(?=\n##\s+|\nThis runtime could not load|\n\[NEW COMMENT\]|\nPost your reply as a comment\b|\n\s*\n\s*\n|$)/gi, "\n")
+  text = text.replace(/(?:^|\n)##\s+Session Continuity Notice\b[ \t]*\n+[\s\S]*?(?=\n##\s+|\n\[NEW COMMENT\]|\nPost your reply as a comment\b|\n\s*\n\s*\n|$)/gi, "\n")
   text = text.replace(/(?:^|\n)This runtime could not load these MCP servers in this run:[\s\S]*?(?=\n\s*\n|$)/gi, "\n")
   text = text.replace(
     /(?:^|\n)Post your reply as a comment[^\n]*(?:\n+(?:(?:PowerShell|Git Bash):[ \t]*|```[\s\S]*?```|[ \t]+[^\n]+|[^\n]*(?:multica(?:\.exe)?|--content-(?:file|stdin)|--idempotency-key|\$LASTEXITCODE|reply\.md)[^\n]*|Do NOT drop the exit-code check[^\n]*|Do NOT write literal [^\n]*))*/gi,

@@ -38,7 +38,7 @@ const DEFAULT_RESTRICTED_DOC_CONTENT_RE =
   /(?:严禁转发到工作区外|严禁.*外部模型\s*Prompt|do not (?:forward|send) to external models)/i
 
 const TRANSIENT_ERROR_COMMENT_RE =
-  /(?:AGY_ERROR:|delegated run failed;\s*Router was notified|These mentions did not start when the parent comment was submitted|(?:opencode|hermes)\s+session\/prompt\s+failed:|API Error:\s*Request rejected\s*\(\d+\)|claude stderr:)/i
+  /(?:AGY_ERROR:|delegated run failed;\s*[^\n.;]+?\s+was notified|These mentions did not start when the parent comment was submitted|(?:opencode|hermes)\s+session\/prompt\s+failed:|API Error:\s*Request rejected\s*\(\d+\)|claude stderr:)/i
 
 const NUDGE_ONLY_COMMENT_RE =
   /^(?:@[A-Za-z0-9_.-]+\s*)*(?:继续推进|推进|继续|ping|重试|催一下)?[\s。！!？?]*$/i
@@ -52,7 +52,7 @@ const FEISHU_DESKTOP_CLICK_RE =
   /(?:^|[，,；;。])\s*(?:请\s*)?(?:(?:(?:先|再)?(?:打开|启动|切换到)[^，,；;。]*?(?:飞书|Lark|Feishu)(?:桌面)?(?:客户端|应用)|(?:通过|使用|用)(?:桌面操控|模拟点击)[^，,；;。]*|(?:open|launch)\s+(?:the\s+)?(?:signed[- ]in\s+)?(?:Lark|Feishu)(?:\s+desktop)?\s+(?:client|app))\s*)(?:[，,；;。]\s*(?:再|然后)?(?:进入|打开|点击)(?:飞书)?(?:日历|聊天|文档)[^，,；;。]*)*(?:[，,；;。]\s*(?:然后|再)?\s*)?/gi
 
 const UUID_RE = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
-const PARENT_CONFLICT_RE = new RegExp(`set\\s+parent_id\\s*\\(--parent\\)\\s+to\\s+(${UUID_RE})`, "i")
+const PARENT_CONFLICT_RE = new RegExp(`set\\s+parent_id\\s*\\(--parent\\)\\s+to\\s+["']?(${UUID_RE})["']?`, "i")
 
 function dedupe(arr) {
   return [...new Set((arr || []).filter(Boolean))]
@@ -289,15 +289,16 @@ export function parseIssueTriggerFromPrompt(rawPrompt) {
   }
   const replySection = replyHeadingIndex >= 0 ? text.slice(replyHeadingIndex) : ""
 
+  const cliBin = "(?:\\bmultica(?:\\.exe)?|\\$(?:env:)?MULTICA_CLI_PATH)[\"']?"
   const commentAddParentRe = new RegExp(
-    `\\bmultica(?:\\.exe)?["']?\\s+issue\\s+comment\\s+add\\b[^\\n]*?--parent\\s+["']?(${UUID_RE})["']?`,
+    `${cliBin}\\s+issue\\s+comment\\s+add\\b[^\\n]*?--parent\\s+["']?(${UUID_RE})["']?`,
     "gi",
   )
   const parentFlagRe = new RegExp(`--parent\\s+["']?(${UUID_RE})["']?`, "gi")
   const triggerRe = new RegExp(`trigger(?:ing)?\\s+comment[^\\n0-9a-f]*(${UUID_RE})`, "gi")
   const threadRe = new RegExp(`--thread\\s+["']?(${UUID_RE})["']?`, "gi")
   const issueRe = new RegExp(
-    `\\bmultica(?:\\.exe)?["']?\\s+issue\\s+(?:get|comment\\s+add)\\s+["']?(${UUID_RE}|[A-Z]+-\\d+)["']?`,
+    `${cliBin}\\s+issue\\s+(?:get|comment\\s+add)\\s+["']?(${UUID_RE}|[A-Z]+-\\d+)["']?`,
     "gi",
   )
 
@@ -452,8 +453,8 @@ export function stripPlatformNoise(text) {
   // Strip Multica boilerplate blocks.
   s = s.replace(/(?:^|\n)To include a file or image you produced in your reply, run `?multica attachment upload[\s\S]*?(?=\n\s*\n|$)/gi, "\n")
   s = s.replace(/(?:^|\n)For repository work, use the listed checkout command directly with --ref[\s\S]*?(?=\n\s*\n|$)/gi, "\n")
-  s = s.replace(/(?:^|\n)##\s+On Behalf Of\b[ \t]*\n+[\s\S]*?(?=\n##\s+|\nThis runtime could not load|\n\s*\n\s*\n|$)/gi, "\n")
-  s = s.replace(/(?:^|\n)##\s+Session Continuity Notice\b[ \t]*\n+[\s\S]*?(?=\n##\s+|\n\s*\n\s*\n|$)/gi, "\n")
+  s = s.replace(/(?:^|\n)##\s+On Behalf Of\b[ \t]*\n+[\s\S]*?(?=\n##\s+|\nThis runtime could not load|\n\[NEW COMMENT\]|\nPost your reply as a comment\b|\n\s*\n\s*\n|$)/gi, "\n")
+  s = s.replace(/(?:^|\n)##\s+Session Continuity Notice\b[ \t]*\n+[\s\S]*?(?=\n##\s+|\n\[NEW COMMENT\]|\nPost your reply as a comment\b|\n\s*\n\s*\n|$)/gi, "\n")
   s = s.replace(/(?:^|\n)This runtime could not load these MCP servers in this run:[\s\S]*?(?=\n\s*\n|$)/gi, "\n")
   s = s.replace(
     /(?:^|\n)Post your reply as a comment[^\n]*(?:\n+(?:(?:PowerShell|Git Bash):[ \t]*|```[\s\S]*?```|[ \t]+[^\n]+|[^\n]*(?:multica(?:\.exe)?|--content-(?:file|stdin)|--idempotency-key|\$LASTEXITCODE|reply\.md)[^\n]*|Do NOT drop the exit-code check[^\n]*|Do NOT write literal [^\n]*))*/gi,
@@ -1443,6 +1444,7 @@ export function createMulticaIssueBridge({
       const targetDir = cwd && fs.existsSync(cwd) ? cwd : process.cwd()
       const safeTaskId = String(taskId || "reply").replace(/[^A-Za-z0-9_-]/g, "")
       const replyFile = path.join(targetDir, `.multica-reply-${safeTaskId}.md`)
+      const failedReplyFile = path.join(targetDir, `.multica-failed-reply-${safeTaskId}.md`)
       const buildArgs = (targetParentId) => {
         const idempotencyKey = createHash("sha256")
           .update(`${issueId}\0${targetParentId || ""}\0${body}`, "utf8")
@@ -1452,27 +1454,57 @@ export function createMulticaIssueBridge({
         args.push("--content-file", replyFile, "--idempotency-key", idempotencyKey, "--output", "json")
         return args
       }
+      const preserveDraftAndThrow = (cause) => {
+        let savedDraftPath = ""
+        try {
+          fs.renameSync(replyFile, failedReplyFile)
+          savedDraftPath = failedReplyFile
+        } catch {
+          try {
+            if (fs.existsSync(replyFile)) savedDraftPath = replyFile
+          } catch {
+            savedDraftPath = ""
+          }
+        }
+        if (savedDraftPath) {
+          log(`issue-bridge error: comment delivery failed; draft preserved at ${savedDraftPath}`)
+        }
+        const baseMsg = String(cause?.message ?? cause ?? "Comment delivery failed.")
+        const wrapped = new Error(`${baseMsg}${savedDraftPath ? ` [saved_draft=${savedDraftPath}]` : ""}`, { cause })
+        if (cause && typeof cause === "object" && "code" in cause) wrapped.code = cause.code
+        wrapped.savedDraftPath = savedDraftPath
+        throw wrapped
+      }
 
       fs.writeFileSync(replyFile, body, "utf8")
+      let delivered = false
 
       try {
         const out = await runCli(buildArgs(parentCommentId), { cwd: targetDir })
+        delivered = true
         return safeJsonParse(out) ?? { ok: true }
       } catch (err) {
         const match = String(err?.message ?? err).match(PARENT_CONFLICT_RE)
         const expectedParentId = match?.[1] || ""
         if (expectedParentId && expectedParentId.toLowerCase() !== String(parentCommentId || "").toLowerCase()) {
           log(`issue-bridge warn: parent_id conflict (${parentCommentId || "(top-level)"} -> ${expectedParentId}), retrying delivery once`)
-          const retryOut = await runCli(buildArgs(expectedParentId), { cwd: targetDir })
-          return safeJsonParse(retryOut) ?? { ok: true }
+          try {
+            const retryOut = await runCli(buildArgs(expectedParentId), { cwd: targetDir })
+            delivered = true
+            return safeJsonParse(retryOut) ?? { ok: true }
+          } catch (retryErr) {
+            preserveDraftAndThrow(retryErr)
+          }
         }
-        throw err
+        preserveDraftAndThrow(err)
       } finally {
-        try {
-          fs.unlinkSync(replyFile)
-        } catch (err) {
-          if (err?.code !== "ENOENT") {
-            log(`issue-bridge warn: failed to clean temp reply file ${replyFile}: ${err?.message ?? err}`)
+        if (delivered) {
+          try {
+            fs.unlinkSync(replyFile)
+          } catch (err) {
+            if (err?.code !== "ENOENT") {
+              log(`issue-bridge warn: failed to clean temp reply file ${replyFile}: ${err?.message ?? err}`)
+            }
           }
         }
       }

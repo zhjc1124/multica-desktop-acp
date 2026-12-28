@@ -2107,9 +2107,10 @@ test("issue bridge deliver retries once on parent_id Request conflict and avoids
   )
   assert.equal(fileExistsDuringRetry, true)
   assert.equal(fs.existsSync(replyFileDuringRetry), false)
+  assert.equal(fs.existsSync(path.join(dir, ".multica-failed-reply-t-conflict-1.md")), false)
   assert.equal(warnings.some((w) => w.includes(expectedParentId)), true)
 
-  // Case 2: expected parent matches original -> do NOT retry.
+  // Case 2: expected parent matches original -> do NOT retry, preserve draft.
   let sameParentCalls = 0
   const bridgeSame = createMulticaIssueBridge({
     cliRunner: async () => {
@@ -2119,13 +2120,21 @@ test("issue bridge deliver retries once on parent_id Request conflict and avoids
       )
     },
   })
+  let sameErr = null
   await assert.rejects(
     () => bridgeSame.deliver({ issueId, parentCommentId: expectedParentId, answer: body, cwd: dir, taskId: "t-conflict-2" }),
-    /Request conflict/,
+    (err) => {
+      sameErr = err
+      return /Request conflict/.test(err.message) && /\[saved_draft=/.test(err.message)
+    },
   )
   assert.equal(sameParentCalls, 1)
+  const expectedDraft2 = path.join(dir, ".multica-failed-reply-t-conflict-2.md")
+  assert.equal(sameErr.savedDraftPath, expectedDraft2)
+  assert.equal(fs.readFileSync(expectedDraft2, "utf8"), body)
+  assert.equal(fs.existsSync(path.join(dir, ".multica-reply-t-conflict-2.md")), false)
 
-  // Case 3: retry also fails with conflict -> only retry once (2 calls total).
+  // Case 3: retry also fails with conflict -> only retry once (2 calls total), preserve draft.
   let failingRetryCalls = 0
   const bridgeFailTwice = createMulticaIssueBridge({
     cliRunner: async () => {
@@ -2135,9 +2144,107 @@ test("issue bridge deliver retries once on parent_id Request conflict and avoids
       )
     },
   })
+  let failTwiceErr = null
   await assert.rejects(
     () => bridgeFailTwice.deliver({ issueId, parentCommentId: oldParentId, answer: body, cwd: dir, taskId: "t-conflict-3" }),
-    /Request conflict/,
+    (err) => {
+      failTwiceErr = err
+      return /Request conflict/.test(err.message) && /\[saved_draft=/.test(err.message)
+    },
   )
   assert.equal(failingRetryCalls, 2)
+  const expectedDraft3 = path.join(dir, ".multica-failed-reply-t-conflict-3.md")
+  assert.equal(failTwiceErr.savedDraftPath, expectedDraft3)
+  assert.equal(fs.readFileSync(expectedDraft3, "utf8"), body)
+  assert.equal(fs.existsSync(path.join(dir, ".multica-reply-t-conflict-3.md")), false)
+})
+
+test("issue bridge handles delegated-run-failed resume, $env:MULTICA_CLI_PATH templates, coalesced comments, and trigger_comment_id precedence", async (t) => {
+  const dir = makeTempDir(t)
+  const issueId = "01a2bb80-7c16-71dd-90a2-4be1f42dd9c8"
+  const oldParentId = "01a2bb9b-8aff-717f-98a2-7da9b4da2600"
+  const promptParentId = "01a2bba3-93ff-7760-89af-be8c59932cd6"
+  const envTriggerId = "01a2bbb1-1111-7000-8000-000000000001"
+  const ctxTriggerId = "01a2bbb2-2222-7000-8000-000000000002"
+
+  // 1. Golden prompt: delegated run failed + Session Continuity Notice + quoted old --parent + $env:MULTICA_CLI_PATH reply block.
+  const goldenPrompt = [
+    "You are running as a local coding agent for a Multica workspace.",
+    "## Session Continuity Notice",
+    `Earlier attempt ran: multica issue comment add ${issueId} --parent ${oldParentId} --content-file old.md`,
+    "",
+    "Router's delegated run failed; Doubao-Qwen4Max was notified to resume.",
+    "",
+    "[NEW COMMENT] Another agent (Coordinator) just left a new comment:",
+    "> COALESCED_COMMENT_ONE: verify fallback guard",
+    "",
+    "[NEW COMMENT] Another agent (Coordinator) just left a new comment:",
+    "> COALESCED_COMMENT_TWO: keep evidence attached",
+    "",
+    "Post your reply as a comment — always use the trigger comment ID below.",
+    "PowerShell:",
+    `  & "$env:MULTICA_CLI_PATH" issue comment add ${issueId} --parent ${promptParentId} --content-file reply.md`,
+  ].join("\n")
+
+  const parsed = parseIssueTriggerFromPrompt(goldenPrompt)
+  assert.equal(parsed.parentCommentId, promptParentId)
+  assert.equal(parsed.threadId, promptParentId)
+  assert.equal(parsed.issueIdFromPrompt, issueId)
+
+  // 2. Precedence: ctx.triggerCommentId > env.MULTICA_TRIGGER_COMMENT_ID > prompt --parent
+  const makeCli = (threadId) => async (args) => {
+    if (args[0] === "issue" && args[1] === "get") {
+      return JSON.stringify({ identifier: "DEMO-82", title: "Resume hardening", status: "started", description: "desc" })
+    }
+    if (args[0] === "issue" && args[1] === "comment" && args.includes("--roots-only")) {
+      return JSON.stringify([
+        { id: threadId, author_type: "agent", content: "root", created_at: "2026-12-28T07:00:00Z" },
+      ])
+    }
+    if (args[0] === "issue" && args[1] === "comment" && args.includes("--thread")) {
+      return JSON.stringify([
+        { id: "c1", author_type: "system", content: "Router's delegated run failed; Doubao-Qwen4Max was notified to resume.", created_at: "2026-12-28T07:53:09Z" },
+        { id: "c2", author_type: "agent", author_name: "Coordinator", content: "SUBSTANTIVE_THREAD_NOTE", created_at: "2026-12-28T07:54:00Z" },
+      ])
+    }
+    throw new Error(`unexpected cli call: ${args.join(" ")}`)
+  }
+
+  fs.mkdirSync(path.join(dir, ".multica"), { recursive: true })
+  fs.writeFileSync(
+    path.join(dir, ".multica", "daemon_task_context.json"),
+    JSON.stringify({ issue_id: issueId, agent_id: "a1", trigger_comment_id: ctxTriggerId }),
+  )
+  const bridgeCtxWins = createMulticaIssueBridge({
+    env: { MULTICA_TRIGGER_COMMENT_ID: envTriggerId },
+    bridgeConfig: { defaultIssueSkills: [] },
+    cliRunner: makeCli(ctxTriggerId),
+  })
+  const prepCtx = await bridgeCtxWins.prepare({ cwd: dir, rawPrompt: goldenPrompt, driverName: "doubao" })
+  assert.equal(prepCtx.parentCommentId, ctxTriggerId)
+  // Noise comment filtered; substantive thread note & both coalesced comments kept.
+  assert.doesNotMatch(prepCtx.prompt, /delegated run failed; Doubao-Qwen4Max was notified/)
+  assert.match(prepCtx.prompt, /SUBSTANTIVE_THREAD_NOTE/)
+  assert.match(prepCtx.prompt, /COALESCED_COMMENT_ONE/)
+  assert.match(prepCtx.prompt, /COALESCED_COMMENT_TWO/)
+
+  fs.writeFileSync(
+    path.join(dir, ".multica", "daemon_task_context.json"),
+    JSON.stringify({ issue_id: issueId, agent_id: "a1" }),
+  )
+  const bridgeEnvWins = createMulticaIssueBridge({
+    env: { MULTICA_TRIGGER_COMMENT_ID: envTriggerId },
+    bridgeConfig: { defaultIssueSkills: [] },
+    cliRunner: makeCli(envTriggerId),
+  })
+  const prepEnv = await bridgeEnvWins.prepare({ cwd: dir, rawPrompt: goldenPrompt, driverName: "doubao" })
+  assert.equal(prepEnv.parentCommentId, envTriggerId)
+
+  const bridgePromptFallback = createMulticaIssueBridge({
+    env: {},
+    bridgeConfig: { defaultIssueSkills: [] },
+    cliRunner: makeCli(promptParentId),
+  })
+  const prepPrompt = await bridgePromptFallback.prepare({ cwd: dir, rawPrompt: goldenPrompt, driverName: "doubao" })
+  assert.equal(prepPrompt.parentCommentId, promptParentId)
 })
