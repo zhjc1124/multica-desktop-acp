@@ -28,6 +28,23 @@ const TRANSIENT_ERROR_RE = /TLS handshake timed out|connection lost|context dead
 const MULTICA_CLI_LINE_RE =
   /\bmultica(?:\.exe)?["']?\s+(?:issue|doc|squad|agent|workflow|skill|runtime|attachment|repo|chat|daemon|workspace|app|project)\s+[a-z-]+|--content-(?:file|stdin)|--idempotency-key|\bMULTICA_CLI_PATH\b|\bMULTICA_GH_PATH\b|Remove-Item\s+[^\s]*reply\.md|\brm\s+[^\s]*reply\.md/i
 
+const MULTICA_REPLY_LEFTOVER_LINE_RE =
+  /^\s*(?:if\s*\(\s*\$LASTEXITCODE\s*-ne\s*0\s*\)\s*\{\s*exit\s+\$LASTEXITCODE\s*\}|Do NOT drop the exit-code check or the `?&&`?:|Do NOT write literal `?\\n`? escapes to simulate line breaks)/i
+
+const RESTRICTED_DESKTOP_DRIVERS = new Set(["gemini"])
+const DEFAULT_RESTRICTED_DOC_TITLE_RE =
+  /(?:保密|confidential|restricted|secret|ssh\s*(?:使用手册|manual|runbook|guide)|服务器.*(?:手册|规范|存储))/i
+const DEFAULT_RESTRICTED_DOC_CONTENT_RE =
+  /(?:严禁转发到工作区外|严禁.*外部模型\s*Prompt|do not (?:forward|send) to external models)/i
+
+const TRANSIENT_ERROR_COMMENT_RE =
+  /(?:AGY_ERROR:|delegated run failed;\s*Router was notified|These mentions did not start when the parent comment was submitted)/i
+
+const ISSUE_DIRECT_REPLY_GUIDANCE = [
+  "直接输出最终回复正文即可，无需执行任何发评论命令（系统会自动回贴到当前工单讨论串）。",
+  "若工单初始描述与最新触发讨论冲突，以最新触发指令和人类最新拍板结论为准。",
+].join("\n")
+
 const FEISHU_DESKTOP_CLICK_RE =
   /(?:^|[，,；;。])\s*(?:请\s*)?(?:(?:(?:先|再)?(?:打开|启动|切换到)[^，,；;。]*?(?:飞书|Lark|Feishu)(?:桌面)?(?:客户端|应用)|(?:通过|使用|用)(?:桌面操控|模拟点击)[^，,；;。]*|(?:open|launch)\s+(?:the\s+)?(?:signed[- ]in\s+)?(?:Lark|Feishu)(?:\s+desktop)?\s+(?:client|app))\s*)(?:[，,；;。]\s*(?:再|然后)?(?:进入|打开|点击)(?:飞书)?(?:日历|聊天|文档)[^，,；;。]*)*(?:[，,；;。]\s*(?:然后|再)?\s*)?/gi
 
@@ -58,6 +75,30 @@ function normalizeBridgeConfig(raw = {}, log = () => {}) {
   const blockedDocTitlePatterns = (Array.isArray(src.blockedDocTitlePatterns) ? src.blockedDocTitlePatterns : [])
     .map((p, i) => compileRegex(p, "i", log, `blockedDocTitlePatterns[${i}]`))
     .filter(Boolean)
+  const driverBlockedDocIds = {}
+  if (src.driverBlockedDocIds && typeof src.driverBlockedDocIds === "object" && !Array.isArray(src.driverBlockedDocIds)) {
+    for (const [drv, ids] of Object.entries(src.driverBlockedDocIds)) {
+      const key = String(drv ?? "").trim().toLowerCase()
+      if (!key || !Array.isArray(ids)) continue
+      driverBlockedDocIds[key] = new Set(
+        ids.map((id) => String(id ?? "").trim().toLowerCase()).filter(Boolean),
+      )
+    }
+  }
+  const driverBlockedDocTitlePatterns = {}
+  if (
+    src.driverBlockedDocTitlePatterns &&
+    typeof src.driverBlockedDocTitlePatterns === "object" &&
+    !Array.isArray(src.driverBlockedDocTitlePatterns)
+  ) {
+    for (const [drv, patterns] of Object.entries(src.driverBlockedDocTitlePatterns)) {
+      const key = String(drv ?? "").trim().toLowerCase()
+      if (!key || !Array.isArray(patterns)) continue
+      driverBlockedDocTitlePatterns[key] = patterns
+        .map((p, i) => compileRegex(p, "i", log, `driverBlockedDocTitlePatterns.${key}[${i}]`))
+        .filter(Boolean)
+    }
+  }
   const excludedSkills = new Set(
     (Array.isArray(src.excludedSkills) ? src.excludedSkills : [...DEFAULT_EXCLUDED_SKILLS])
       .map((s) => String(s ?? "").trim().toLowerCase())
@@ -94,6 +135,8 @@ function normalizeBridgeConfig(raw = {}, log = () => {}) {
   return {
     blockedDocIds,
     blockedDocTitlePatterns,
+    driverBlockedDocIds,
+    driverBlockedDocTitlePatterns,
     excludedSkills,
     defaultIssueSkills,
     kbCuePattern,
@@ -138,10 +181,26 @@ export function loadBridgeConfig({ env = process.env, configPath = "", explicitC
   return EMPTY_BRIDGE_CONFIG
 }
 
-function isBlockedDoc(id, title = "", cfg = EMPTY_BRIDGE_CONFIG) {
-  if (id && cfg.blockedDocIds.has(String(id).toLowerCase())) return true
-  if (title && cfg.blockedDocTitlePatterns.some((re) => re.test(String(title)))) return true
+function isBlockedDoc(id, title = "", cfg = EMPTY_BRIDGE_CONFIG, driverName = "") {
+  const normId = id ? String(id).trim().toLowerCase() : ""
+  const normTitle = title ? String(title) : ""
+  const normDriver = driverName ? String(driverName).trim().toLowerCase() : ""
+  if (normId && cfg.blockedDocIds.has(normId)) return true
+  if (normTitle && cfg.blockedDocTitlePatterns.some((re) => re.test(normTitle))) return true
+  if (normDriver) {
+    if (normId && cfg.driverBlockedDocIds?.[normDriver]?.has(normId)) return true
+    if (normTitle && cfg.driverBlockedDocTitlePatterns?.[normDriver]?.some((re) => re.test(normTitle))) return true
+    if (RESTRICTED_DESKTOP_DRIVERS.has(normDriver) && normTitle && DEFAULT_RESTRICTED_DOC_TITLE_RE.test(normTitle)) {
+      return true
+    }
+  }
   return false
+}
+
+function isRestrictedDocContent(body, driverName = "") {
+  const normDriver = driverName ? String(driverName).trim().toLowerCase() : ""
+  if (!RESTRICTED_DESKTOP_DRIVERS.has(normDriver)) return false
+  return DEFAULT_RESTRICTED_DOC_CONTENT_RE.test(String(body ?? "").slice(0, 600))
 }
 
 /**
@@ -176,7 +235,7 @@ export function detectMulticaTaskContext(cwd) {
  * Extracts Multica document / issue / project UUID references from raw text
  * BEFORE stripPlatformNoise removes CLI commands and mention URLs.
  */
-export function extractMulticaReferences(text, cfg = EMPTY_BRIDGE_CONFIG) {
+export function extractMulticaReferences(text, cfg = EMPTY_BRIDGE_CONFIG, driverName = "") {
   const src = String(text ?? "")
   const docIds = []
   const issueIds = []
@@ -191,7 +250,7 @@ export function extractMulticaReferences(text, cfg = EMPTY_BRIDGE_CONFIG) {
   for (const re of [docCliRe, docMentionRe, docUrlRe]) {
     for (const m of src.matchAll(re)) {
       const id = m[1].toLowerCase()
-      if (!isBlockedDoc(id, "", cfg)) docIds.push(id)
+      if (!isBlockedDoc(id, "", cfg, driverName)) docIds.push(id)
     }
   }
   for (const m of src.matchAll(issueMentionRe)) issueIds.push(m[1].toLowerCase())
@@ -351,7 +410,8 @@ export function stripPlatformNoise(text) {
   s = s.replace(/\[([^\]]+)\]\(mention:\/\/[^)]+\)/g, "$1")
 
   // Strip wrapper headers.
-  s = s.replace(/^\s*You are running as a chat assistant for a Multica workspace\.\s*\n+/i, "")
+  s = s.replace(/^\s*You are running as a (?:chat assistant|local coding agent) for a Multica workspace\.\s*\n+/gim, "")
+  s = s.replace(/^\s*Your assigned issue ID is:\s*[^\n]+\n*/gim, "")
   s = s.replace(/^\s*Audience:\s*[^\n]+\n+/i, "")
   s = s.replace(/^\s*User message:\s*\n+/i, "")
 
@@ -361,17 +421,29 @@ export function stripPlatformNoise(text) {
   s = s.replace(/(?:^|\n)##\s+On Behalf Of\b[ \t]*\n+[\s\S]*?(?=\n##\s+|\nThis runtime could not load|\n\s*\n\s*\n|$)/gi, "\n")
   s = s.replace(/(?:^|\n)##\s+Session Continuity Notice\b[ \t]*\n+[\s\S]*?(?=\n##\s+|\n\s*\n\s*\n|$)/gi, "\n")
   s = s.replace(/(?:^|\n)This runtime could not load these MCP servers in this run:[\s\S]*?(?=\n\s*\n|$)/gi, "\n")
+  s = s.replace(
+    /(?:^|\n)Post your reply as a comment[^\n]*(?:\n+(?:(?:PowerShell|Git Bash):[ \t]*|```[\s\S]*?```|[ \t]+[^\n]+|[^\n]*(?:multica(?:\.exe)?|--content-(?:file|stdin)|--idempotency-key|\$LASTEXITCODE|reply\.md)[^\n]*|Do NOT drop the exit-code check[^\n]*|Do NOT write literal [^\n]*))*/gi,
+    "\n",
+  )
   s = s.replace(/^\s*\*\*You are:.*?\*\*\s*(?:\(ID:[^)]+\))?\s*$/gim, "")
 
-  return s
+  let cleaned = s
     .split("\n")
     .filter((line) => !MULTICA_CLI_LINE_RE.test(line))
+    .filter((line) => !MULTICA_REPLY_LEFTOVER_LINE_RE.test(line))
     .filter((line) => !/^\s*`?&?\s*"?\$env:MULTICA_CLI_PATH"?/i.test(line))
     .filter((line) => !/^\s*`?"?\$MULTICA_CLI_PATH"?/i.test(line))
     .map((line) => (/飞书|\b(?:Feishu|Lark)\b/i.test(line) ? line.replace(FEISHU_DESKTOP_CLICK_RE, "") : line))
     .join("\n")
+
+  // Remove orphaned empty PowerShell: / Git Bash: headings left after CLI lines are stripped
+  cleaned = cleaned
+    .replace(/(?:^|\n)[ \t]*(?:PowerShell|Git Bash):[ \t]*(?=\n[ \t]*(?:\n|$|(?:PowerShell|Git Bash):)|$)/gi, "\n")
+    .replace(/(?:^|\n)[ \t]*(?:PowerShell|Git Bash):[ \t]*(?=\n[ \t]*(?:\n|$|(?:PowerShell|Git Bash):)|$)/gi, "\n")
     .replace(/\n{3,}/g, "\n\n")
     .trim()
+
+  return cleaned
 }
 
 function extractMarkdownSection(content, headingTitle) {
@@ -381,10 +453,23 @@ function extractMarkdownSection(content, headingTitle) {
   return match ? match[1] : ""
 }
 
+function scrubBlockedDocIds(text, cfg = EMPTY_BRIDGE_CONFIG) {
+  let out = String(text ?? "")
+  if (!out || !cfg?.blockedDocIds || cfg.blockedDocIds.size === 0) return out
+  for (const id of cfg.blockedDocIds) {
+    if (!id) continue
+    const escaped = String(id).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+    out = out.replace(new RegExp(`\\s*[（(]\\s*${escaped}\\s*[）)]`, "gi"), "")
+    out = out.replace(new RegExp(escaped, "gi"), "")
+  }
+  return out
+}
+
 /**
- * Extracts ONLY the `## Agent Identity` section from `<cwd>/AGENTS.md` and strips platform noise.
+ * Extracts ONLY the `## Agent Identity` section from `<cwd>/AGENTS.md`, strips platform noise,
+ * and scrubs blocked document UUIDs so restricted ledger identifiers never leak into prompts.
  */
-export function extractCleanAgentIdentity(cwd) {
+export function extractCleanAgentIdentity(cwd, cfg = EMPTY_BRIDGE_CONFIG) {
   if (!cwd) return ""
   const agentsPath = path.join(cwd, "AGENTS.md")
   let content
@@ -394,14 +479,14 @@ export function extractCleanAgentIdentity(cwd) {
     return ""
   }
   const raw = extractMarkdownSection(content, "Agent Identity")
-  return raw ? stripPlatformNoise(raw) : ""
+  return raw ? scrubBlockedDocIds(stripPlatformNoise(raw), cfg).trim() : ""
 }
 
 /**
  * Extracts project context (`resources.json` + `AGENTS.md ## Project Context`),
  * workspace Git repositories (`## Repositories`), and embedded KB doc IDs.
  */
-export function extractProjectAndRepoContext(cwd, cfg = EMPTY_BRIDGE_CONFIG) {
+export function extractProjectAndRepoContext(cwd, cfg = EMPTY_BRIDGE_CONFIG, driverName = "") {
   const empty = { projectText: "", repoUrls: [], docIds: [], projectTitle: "" }
   if (!cwd) return empty
 
@@ -422,7 +507,7 @@ export function extractProjectAndRepoContext(cwd, cfg = EMPTY_BRIDGE_CONFIG) {
         for (const r of parsed.resources) {
           if (!r || typeof r !== "object") continue
           const serialized = JSON.stringify(r)
-          docIds.push(...extractMulticaReferences(serialized, cfg).docIds)
+          docIds.push(...extractMulticaReferences(serialized, cfg, driverName).docIds)
           const rLabel = [r.title || r.name, r.url || r.path || r.uri].filter(Boolean).join(" — ")
           if (rLabel) resourceLines.push(`- ${stripPlatformNoise(rLabel)}`)
         }
@@ -442,8 +527,8 @@ export function extractProjectAndRepoContext(cwd, cfg = EMPTY_BRIDGE_CONFIG) {
   const rawAgentsProject = agentsContent ? extractMarkdownSection(agentsContent, "Project Context") : ""
   const rawAgentsRepos = agentsContent ? extractMarkdownSection(agentsContent, "Repositories") : ""
 
-  docIds.push(...extractMulticaReferences(rawProjectDesc, cfg).docIds)
-  docIds.push(...extractMulticaReferences(rawAgentsProject, cfg).docIds)
+  docIds.push(...extractMulticaReferences(rawProjectDesc, cfg, driverName).docIds)
+  docIds.push(...extractMulticaReferences(rawAgentsProject, cfg, driverName).docIds)
 
   if (rawAgentsRepos) {
     const urlMatches = rawAgentsRepos.match(/(?:https?:\/\/[^\s)>"']+|git@[^\s)>"']+)/gi) || []
@@ -475,7 +560,7 @@ export function extractProjectAndRepoContext(cwd, cfg = EMPTY_BRIDGE_CONFIG) {
   return {
     projectText: parts.join("\n\n").trim(),
     repoUrls: uniqueRepos,
-    docIds: dedupe(docIds).filter((id) => !isBlockedDoc(id, "", cfg)),
+    docIds: dedupe(docIds).filter((id) => !isBlockedDoc(id, "", cfg, driverName)),
     projectTitle,
   }
 }
@@ -525,14 +610,14 @@ export function loadCleanSkillDocs(
  * Extracts KB doc IDs referenced inside loaded skills when the task/chat context
  * satisfies configured `skillDomainRules`.
  */
-export function extractSkillDocIds(skillDocs, contextCorpus = "", cfg = EMPTY_BRIDGE_CONFIG) {
+export function extractSkillDocIds(skillDocs, contextCorpus = "", cfg = EMPTY_BRIDGE_CONFIG, driverName = "") {
   const corpus = String(contextCorpus ?? "")
   const docIds = []
   for (const skill of skillDocs || []) {
     const raw = String(skill?.raw ?? "")
     if (!raw) continue
     for (const line of raw.split(/\r?\n/)) {
-      const refs = extractMulticaReferences(line, cfg).docIds
+      const refs = extractMulticaReferences(line, cfg, driverName).docIds
       if (refs.length === 0) continue
       const blockedByDomain = cfg.skillDomainRules.some(
         (rule) => rule.lineMatch.test(line) && !rule.corpusMatch.test(corpus),
@@ -541,7 +626,7 @@ export function extractSkillDocIds(skillDocs, contextCorpus = "", cfg = EMPTY_BR
       docIds.push(...refs)
     }
   }
-  return dedupe(docIds).filter((id) => !isBlockedDoc(id, "", cfg))
+  return dedupe(docIds).filter((id) => !isBlockedDoc(id, "", cfg, driverName))
 }
 
 function ensureTlsMlKemDisabled(godebug = "") {
@@ -639,17 +724,183 @@ function safeJsonParse(raw) {
   }
 }
 
+function extractCommentAuthorName(c) {
+  const raw = c?.author_name || c?.author?.name || c?.author?.display_name || c?.sender_name || ""
+  return String(raw ?? "").trim()
+}
+
 function formatCommentEntry(c) {
   if (!c || typeof c !== "object") return ""
-  const who = c.author_type === "member" ? "负责人" : c.author_type === "agent" ? "成员" : "系统"
+  const name = extractCommentAuthorName(c)
+  const who =
+    c.author_type === "member"
+      ? name ? `负责人(${name})` : "负责人"
+      : c.author_type === "agent"
+        ? name || "成员"
+        : "系统"
   const body = stripPlatformNoise(c.content ?? "")
   if (!body) return ""
   return `- [${who}] (${c.created_at || ""}): ${body}`
 }
 
+function isTransientFailureComment(c) {
+  const raw = String(c?.content ?? "")
+  if (!raw.trim()) return false
+  return TRANSIENT_ERROR_COMMENT_RE.test(raw)
+}
+
+function extractTriggerCommentBody(cleanedTrigger) {
+  let text = String(cleanedTrigger ?? "").replace(/\r\n/g, "\n").trim()
+  if (!text) return ""
+  const newCommentMatch = text.match(/(?:^|\n)\[NEW COMMENT\][^\n]*:\s*\n+([\s\S]+)$/i)
+  if (newCommentMatch) {
+    text = newCommentMatch[1]
+      .split("\n")
+      .map((line) => line.replace(/^\s*>\s?/, ""))
+      .join("\n")
+      .trim()
+  }
+  return text
+}
+
+function normalizeForComparison(text) {
+  return String(text ?? "").replace(/\s+/g, " ").trim()
+}
+
+function extractRepoNamesFromUrls(repoUrls = []) {
+  const names = []
+  for (const rawUrl of repoUrls) {
+    const cleaned = String(rawUrl ?? "").trim().replace(/[/?#].*$/, (m) => (m.startsWith("/") ? m : "")).replace(/\.git$/i, "").replace(/\/+$/, "")
+    const m = cleaned.match(/([^/:\\]+)$/)
+    if (m && m[1]) names.push(m[1].toLowerCase())
+  }
+  return dedupe(names)
+}
+
+function isPathInside(childPath, parentPath) {
+  const isWin = process.platform === "win32" || /^[a-zA-Z]:\\/.test(parentPath)
+  const rel = isWin
+    ? path.win32.relative(parentPath.toLowerCase(), childPath.toLowerCase())
+    : path.relative(parentPath, childPath)
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel) && !path.win32.isAbsolute(rel))
+}
+
+function inferWorkspaceRoot(cwd, env = process.env) {
+  if (!cwd) return ""
+  const resolved = path.resolve(cwd)
+  const taskMatch = resolved.match(/^(.*?)[\\/]+workspace-[^\\/]+[\\/]+task-[^\\/]+(?:[\\/]+workdir)?$/i)
+  if (taskMatch && taskMatch[1]) {
+    const root = path.resolve(taskMatch[1])
+    if (fs.existsSync(root)) return root
+  }
+  if (env?.GEMINI_DEFAULT_FOLDER) {
+    const defaultRoot = path.resolve(env.GEMINI_DEFAULT_FOLDER)
+    if (isPathInside(resolved, defaultRoot) && fs.existsSync(defaultRoot)) {
+      return defaultRoot
+    }
+  }
+  return ""
+}
+
+function discoverLocalRepoPaths({ cwd, env = process.env, issueIdentifier = "", repoUrls = [] } = {}) {
+  if (!cwd) return { worktrees: [], repos: [] }
+  const resolvedCwd = path.resolve(cwd)
+  const worktrees = []
+  const repos = []
+  const seenWorktrees = new Set()
+  const seenRepos = new Set()
+  const repoNames = extractRepoNamesFromUrls(repoUrls)
+  const idLower = String(issueIdentifier ?? "").trim().toLowerCase()
+
+  const addWorktree = (p) => {
+    const norm = path.resolve(p)
+    const key = norm.toLowerCase()
+    if (!seenWorktrees.has(key) && worktrees.length < 6) {
+      seenWorktrees.add(key)
+      worktrees.push(norm)
+    }
+  }
+  const addRepo = (p) => {
+    const norm = path.resolve(p)
+    const key = norm.toLowerCase()
+    if (!seenRepos.has(key) && repos.length < 10) {
+      seenRepos.add(key)
+      repos.push(norm)
+    }
+  }
+
+  try {
+    if (fs.existsSync(path.join(resolvedCwd, ".git"))) {
+      addWorktree(resolvedCwd)
+    }
+  } catch {
+    // ignore inaccessible cwd
+  }
+
+  const workspaceRoot = inferWorkspaceRoot(resolvedCwd, env)
+  if (!workspaceRoot) return { worktrees, repos }
+
+  const wtRoot = path.join(workspaceRoot, "worktrees")
+  try {
+    if (fs.existsSync(wtRoot) && fs.statSync(wtRoot).isDirectory()) {
+      const idMatches = []
+      const repoMatches = []
+      const otherEntries = []
+      const topDirs = fs.readdirSync(wtRoot, { withFileTypes: true }).filter((d) => d.isDirectory())
+      for (const top of topDirs) {
+        const topPath = path.join(wtRoot, top.name)
+        const topLower = top.name.toLowerCase()
+        if (idLower && topLower === idLower) {
+          idMatches.push(topPath)
+          continue
+        }
+        let subDirs = []
+        try {
+          subDirs = fs.readdirSync(topPath, { withFileTypes: true }).filter((d) => d.isDirectory())
+        } catch {
+          subDirs = []
+        }
+        let matchedChild = false
+        for (const sub of subDirs) {
+          const subPath = path.join(topPath, sub.name)
+          if (idLower && sub.name.toLowerCase() === idLower) {
+            idMatches.push(subPath)
+            matchedChild = true
+          } else if (repoNames.includes(topLower)) {
+            repoMatches.push(subPath)
+            matchedChild = true
+          }
+        }
+        if (!matchedChild && repoNames.includes(topLower)) {
+          repoMatches.push(topPath)
+        } else if (!matchedChild && subDirs.length === 0) {
+          otherEntries.push(topPath)
+        }
+      }
+      for (const p of [...idMatches, ...repoMatches, ...otherEntries]) addWorktree(p)
+    }
+  } catch {
+    // ignore unreadable worktrees root
+  }
+
+  const reposRoot = path.join(workspaceRoot, "repos")
+  try {
+    if (fs.existsSync(reposRoot) && fs.statSync(reposRoot).isDirectory()) {
+      const entries = fs.readdirSync(reposRoot, { withFileTypes: true }).filter((d) => d.isDirectory())
+      const preferred = entries.filter((d) => repoNames.includes(d.name.toLowerCase()))
+      const rest = entries.filter((d) => !repoNames.includes(d.name.toLowerCase()))
+      for (const d of [...preferred, ...rest]) addRepo(path.join(reposRoot, d.name))
+    }
+  } catch {
+    // ignore unreadable repos root
+  }
+
+  return { worktrees, repos }
+}
+
 function assembleBoundedPrompt(sections, maxPromptChars) {
   const ordered = sections.filter((s) => s && s.content && s.content.trim())
-  const priorityOrder = ["task", "discussion", "project", "trigger", "docs", "role", "skills"]
+  const priorityOrder = ["role", "trigger", "skills", "discussion", "task", "project", "docs"]
   const included = new Map()
   let used = 0
 
@@ -673,8 +924,10 @@ function assembleBoundedPrompt(sections, maxPromptChars) {
 
 /**
  * Harness-managed Multica Issue & Knowledge Bridge:
- *   - Issue Mode: pre-fetches project context, repo URLs, issue, comments, parent summary,
- *                 clean Agent Identity, referenced KB docs, and dynamic pure-technical SKILL.md docs.
+ *   - Issue Mode: pre-fetches project context, repo URLs, local worktree/repo paths, issue,
+ *                 comments (filtering transient failure noise and optionally expanding 1 referenced
+ *                 sibling thread), parent summary, clean Agent Identity, referenced KB docs
+ *                 (driver-scoped), and dynamic pure-technical SKILL.md docs scoped to the trigger.
  *                 Delivers reply via idempotent `multica issue comment add`.
  *   - Chat Mode: zero-CLI fast path for ordinary chat; on-demand expands @mentioned docs/issues/projects,
  *                explicitly named skills, and configured KB keyword matches (never calls comment add).
@@ -686,9 +939,11 @@ export function createMulticaIssueBridge({
   maxPromptChars = 40000,
   bridgeConfig = null,
   configPath = "",
+  driverName = "",
 } = {}) {
   const runCli = cliRunner ?? createMulticaCliRunner({ env, log })
   const cfg = loadBridgeConfig({ env, configPath, explicitConfig: bridgeConfig, log })
+  const defaultDriverName = String(driverName ?? "").trim()
 
   async function tryReadJson(args, cwd, label) {
     try {
@@ -700,8 +955,8 @@ export function createMulticaIssueBridge({
     }
   }
 
-  async function fetchCleanDocs(docIds, cwd, maxPerDoc = 8000) {
-    const ids = dedupe(docIds).filter((id) => !isBlockedDoc(id, "", cfg)).slice(0, 6)
+  async function fetchCleanDocs(docIds, cwd, activeDriverName = defaultDriverName, maxPerDoc = 8000) {
+    const ids = dedupe(docIds).filter((id) => !isBlockedDoc(id, "", cfg, activeDriverName)).slice(0, 6)
     if (ids.length === 0) return ""
     const results = await Promise.all(
       ids.map((id) => tryReadJson(["doc", "get", id, "--output", "json"], cwd, `doc get ${id}`)),
@@ -710,9 +965,10 @@ export function createMulticaIssueBridge({
     for (const doc of results) {
       if (!doc || typeof doc !== "object") continue
       const title = String(doc.title || "").trim()
-      if (isBlockedDoc(doc.id, title, cfg)) continue
+      if (isBlockedDoc(doc.id, title, cfg, activeDriverName)) continue
       let body = stripPlatformNoise(doc.content ?? "")
       if (!body) continue
+      if (isRestrictedDocContent(body, activeDriverName)) continue
       if (body.length > maxPerDoc) {
         body = `${body.slice(0, maxPerDoc)}\n...(truncated)`
       }
@@ -721,8 +977,8 @@ export function createMulticaIssueBridge({
     return blocks.join("\n\n")
   }
 
-  async function prepareChatMode({ ctx, cwd, rawPrompt }) {
-    const refs = extractMulticaReferences(rawPrompt, cfg)
+  async function prepareChatMode({ ctx, cwd, rawPrompt, activeDriverName }) {
+    const refs = extractMulticaReferences(rawPrompt, cfg, activeDriverName)
     const availableSkills = listAvailableSkillNames(cwd, env, ctx, cfg)
     const referencedSkills = extractReferencedSkills(rawPrompt, availableSkills, cfg)
     const hasKbCue = cfg.kbCuePattern ? cfg.kbCuePattern.test(String(rawPrompt ?? "")) : false
@@ -757,7 +1013,7 @@ export function createMulticaIssueBridge({
       for (const rule of cfg.chatDocKeywordRules) {
         if (!rule.test.test(String(rawPrompt ?? ""))) continue
         for (const d of allDocs) {
-          if (!d?.id || isBlockedDoc(d.id, d.title, cfg)) continue
+          if (!d?.id || isBlockedDoc(d.id, d.title, cfg, activeDriverName)) continue
           if (rule.titleMatch.test(String(d.title || ""))) docIds.push(String(d.id).toLowerCase())
         }
       }
@@ -782,7 +1038,7 @@ export function createMulticaIssueBridge({
 
     for (const p of matchedProjects.slice(0, 3)) {
       const rawDesc = String(p.description || "")
-      docIds.push(...extractMulticaReferences(rawDesc, cfg).docIds)
+      docIds.push(...extractMulticaReferences(rawDesc, cfg, activeDriverName).docIds)
       const cleanedDesc = stripPlatformNoise(rawDesc)
       projectBlocks.push(`- 项目：${p.title}${cleanedDesc ? `\n${cleanedDesc}` : ""}`)
     }
@@ -801,9 +1057,9 @@ export function createMulticaIssueBridge({
     }
 
     const skillDocs = loadCleanSkillDocs(cwd, env, referencedSkills, 4500, ctx, cfg)
-    docIds.push(...extractSkillDocIds(skillDocs, `${rawPrompt}\n${projectBlocks.join("\n")}`, cfg))
+    docIds.push(...extractSkillDocIds(skillDocs, `${rawPrompt}\n${projectBlocks.join("\n")}`, cfg, activeDriverName))
 
-    const docsContent = await fetchCleanDocs(docIds, cwd)
+    const docsContent = await fetchCleanDocs(docIds, cwd, activeDriverName)
     const projectContent = projectBlocks.join("\n\n")
     const issueContent = issueBlocks.join("\n\n")
     const skillsContent = skillDocs.map((s) => `## 规范：${s.name}\n${s.content}`).join("\n\n")
@@ -828,19 +1084,20 @@ export function createMulticaIssueBridge({
   }
 
   return {
-    async prepare({ cwd, rawPrompt }) {
+    async prepare({ cwd, rawPrompt, driverName: callDriverName = "" }) {
+      const activeDriverName = String(callDriverName || defaultDriverName || "").trim()
       const ctx = detectMulticaTaskContext(cwd)
       if (!ctx || ctx.mode !== "issue") {
-        return prepareChatMode({ ctx, cwd, rawPrompt })
+        return prepareChatMode({ ctx, cwd, rawPrompt, activeDriverName })
       }
       const trigger = parseIssueTriggerFromPrompt(rawPrompt)
       const issueId = ctx.issueId || trigger.issueIdFromPrompt
       if (!issueId) {
-        return prepareChatMode({ ctx, cwd, rawPrompt })
+        return prepareChatMode({ ctx, cwd, rawPrompt, activeDriverName })
       }
 
-      log(`issue-bridge prepare issue=${issueId} parent=${trigger.parentCommentId || "(top-level)"}`)
-      const projectCtx = extractProjectAndRepoContext(cwd, cfg)
+      log(`issue-bridge prepare issue=${issueId} parent=${trigger.parentCommentId || "(top-level)"} driver=${activeDriverName || "(default)"}`)
+      const projectCtx = extractProjectAndRepoContext(cwd, cfg, activeDriverName)
       const [issue, rootsRaw, prefetchedThreadRaw] = await Promise.all([
         tryReadJson(["issue", "get", issueId, "--compact", "--output", "json"], cwd, "issue get"),
         tryReadJson(
@@ -871,7 +1128,10 @@ export function createMulticaIssueBridge({
           )
         }
       }
-      const threadComments = Array.isArray(threadRaw) ? threadRaw : []
+      const rawThreadComments = Array.isArray(threadRaw) ? threadRaw : []
+      const threadComments = rawThreadComments.filter(
+        (c, idx) => idx === rawThreadComments.length - 1 || !isTransientFailureComment(c),
+      )
 
       const parentIssue = issue?.parent_issue_id
         ? await tryReadJson(
@@ -881,7 +1141,23 @@ export function createMulticaIssueBridge({
         )
         : null
 
-      const roleContent = extractCleanAgentIdentity(cwd)
+      const roleContent = extractCleanAgentIdentity(cwd, cfg)
+
+      const localPaths = discoverLocalRepoPaths({
+        cwd,
+        env,
+        issueIdentifier: issue?.identifier || "",
+        repoUrls: projectCtx.repoUrls,
+      })
+      const projectParts = []
+      if (projectCtx.projectText) projectParts.push(projectCtx.projectText)
+      if (localPaths.worktrees.length > 0 || localPaths.repos.length > 0) {
+        const localLines = []
+        for (const wt of localPaths.worktrees) localLines.push(`- 工作树：${wt}`)
+        for (const rp of localPaths.repos) localLines.push(`- 仓库：${rp}`)
+        projectParts.push(`本地仓库与工作树路径：\n${localLines.join("\n")}`)
+      }
+      const projectText = projectParts.join("\n\n").trim()
 
       const taskLines = []
       if (issue) {
@@ -903,54 +1179,99 @@ export function createMulticaIssueBridge({
       }
       const taskContent = taskLines.join("\n\n")
 
+      const otherRoots = roots.filter((r) => r && r.id && r.id !== threadId).slice(-8)
       const discussionLines = []
       if (threadComments.length > 0) {
         const formatted = threadComments.map(formatCommentEntry).filter(Boolean)
         if (formatted.length > 0) discussionLines.push(`当前讨论串：\n${formatted.join("\n")}`)
       }
-      const otherRoots = roots.filter((r) => r && r.id && r.id !== threadId).slice(-8)
-      if (otherRoots.length > 0) {
-        const summary = otherRoots.map(formatCommentEntry).filter(Boolean)
+
+      // Best-effort expansion of at most 1 explicitly referenced sibling thread.
+      const refSearchCorpus = [rawPrompt, ...threadComments.slice(-3).map((c) => c?.content || "")].join("\n")
+      let referencedRoot = null
+      for (const m of refSearchCorpus.matchAll(/(?:线程|thread)\s*([0-9a-f]{8}(?:-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?)/gi)) {
+        const prefix = m[1].toLowerCase()
+        const matched = otherRoots.find((r) => String(r.id).toLowerCase().startsWith(prefix))
+        if (matched) {
+          referencedRoot = matched
+          break
+        }
+      }
+      if (referencedRoot) {
+        const refThreadRaw = await tryReadJson(
+          ["issue", "comment", "list", issueId, "--thread", referencedRoot.id, "--tail", "10", "--compact", "--output", "json"],
+          cwd,
+          `comment list referenced thread ${referencedRoot.id}`,
+        )
+        const refComments = Array.isArray(refThreadRaw) ? refThreadRaw : []
+        const formattedRef = refComments.map(formatCommentEntry).filter(Boolean)
+        if (formattedRef.length > 0) {
+          discussionLines.push(`关联引用讨论串（${String(referencedRoot.id).slice(0, 8)}）：\n${formattedRef.join("\n")}`)
+        }
+      }
+
+      const summaryRoots = otherRoots.filter((r) => !referencedRoot || r.id !== referencedRoot.id)
+      if (summaryRoots.length > 0) {
+        const summary = summaryRoots.map(formatCommentEntry).filter(Boolean)
         if (summary.length > 0) discussionLines.push(`其他近期讨论摘要：\n${summary.join("\n")}`)
       }
       const discussionContent = discussionLines.join("\n\n")
 
       const cleanedTrigger = stripPlatformNoise(rawPrompt)
+      const triggerBody = extractTriggerCommentBody(cleanedTrigger)
+      const normTriggerBody = normalizeForComparison(triggerBody)
       const isDupOfThread =
-        cleanedTrigger &&
-        threadComments.some((c) => stripPlatformNoise(c?.content || "") === cleanedTrigger)
-      const triggerContent = cleanedTrigger && !isDupOfThread ? cleanedTrigger : ""
+        Boolean(normTriggerBody) &&
+        threadComments.some((c) => {
+          const normComment = normalizeForComparison(stripPlatformNoise(c?.content || ""))
+          return normComment && (normComment === normTriggerBody || normComment.includes(normTriggerBody) || normTriggerBody.includes(normComment))
+        })
+      const triggerContent = [cleanedTrigger && !isDupOfThread ? cleanedTrigger : "", ISSUE_DIRECT_REPLY_GUIDANCE]
+        .filter(Boolean)
+        .join("\n\n")
 
       const availableSkills = listAvailableSkillNames(cwd, env, ctx, cfg)
-      const skillCorpus = [
-        rawPrompt,
-        issue?.description || "",
-        parentIssue?.description || "",
-        projectCtx.projectText,
-        ...threadComments.map((c) => c?.content || ""),
-      ].join("\n")
-      const referencedSkills = extractReferencedSkills(skillCorpus, availableSkills, cfg)
+      const latestThreadComment = threadComments.length > 0 ? threadComments[threadComments.length - 1] : null
+      const triggerSkillCorpus = [rawPrompt, latestThreadComment?.content || ""].join("\n")
+      const triggerSkills = extractReferencedSkills(triggerSkillCorpus, availableSkills, cfg)
+      let selectedSkills = triggerSkills
+      if (selectedSkills.length === 0) {
+        selectedSkills = extractReferencedSkills(issue?.description || "", availableSkills, cfg)
+      }
+      if (selectedSkills.length === 0) {
+        selectedSkills = extractReferencedSkills(
+          threadComments.slice(-3).map((c) => c?.content || "").join("\n"),
+          availableSkills,
+          cfg,
+        )
+      }
       const defaultSkills = cfg.defaultIssueSkills.filter((s) => availableSkills.includes(s))
-      const orderedSkills = dedupe([...defaultSkills, ...referencedSkills])
+      const orderedSkills = dedupe([...defaultSkills, ...selectedSkills])
       const skillDocs = loadCleanSkillDocs(cwd, env, orderedSkills, 4500, ctx, cfg)
       const skillsContent = skillDocs.map((s) => `## 规范：${s.name}\n${s.content}`).join("\n\n")
 
+      const domainCorpus = [
+        rawPrompt,
+        issue?.description || "",
+        projectText,
+        ...threadComments.map((c) => c?.content || ""),
+      ].join("\n")
       const pinnedTexts = Array.isArray(issue?.pinned_comments) ? issue.pinned_comments.map((c) => c?.content || "") : []
       const directDocIds = [
         ...projectCtx.docIds,
-        ...extractMulticaReferences(rawPrompt, cfg).docIds,
-        ...extractMulticaReferences(issue?.description || "", cfg).docIds,
-        ...extractMulticaReferences(parentIssue?.description || "", cfg).docIds,
-        ...pinnedTexts.flatMap((t) => extractMulticaReferences(t, cfg).docIds),
-        ...threadComments.flatMap((c) => extractMulticaReferences(c?.content || "", cfg).docIds),
-        ...extractSkillDocIds(skillDocs, skillCorpus, cfg),
+        ...extractMulticaReferences(rawPrompt, cfg, activeDriverName).docIds,
+        ...extractMulticaReferences(issue?.description || "", cfg, activeDriverName).docIds,
+        ...extractMulticaReferences(parentIssue?.description || "", cfg, activeDriverName).docIds,
+        ...pinnedTexts.flatMap((t) => extractMulticaReferences(t, cfg, activeDriverName).docIds),
+        ...threadComments.flatMap((c) => extractMulticaReferences(c?.content || "", cfg, activeDriverName).docIds),
+        ...extractSkillDocIds(skillDocs, domainCorpus, cfg, activeDriverName),
       ]
-      const docsContent = await fetchCleanDocs(directDocIds, cwd)
+      const docsContent = await fetchCleanDocs(directDocIds, cwd, activeDriverName)
 
       const prompt = assembleBoundedPrompt(
         [
           { key: "role", title: "角色与边界", content: roleContent },
-          { key: "project", title: "项目与仓库信息", content: projectCtx.projectText },
+          { key: "project", title: "项目与仓库信息", content: projectText },
           { key: "task", title: "任务目标", content: taskContent },
           { key: "discussion", title: "当前触发指令与相关讨论", content: discussionContent },
           { key: "trigger", title: "本轮补充说明", content: triggerContent },

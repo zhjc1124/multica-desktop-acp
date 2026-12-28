@@ -5,6 +5,13 @@
   "blockedDocTitlePatterns": [
     "internal-quota-ledger"
   ],
+  "driverBlockedDocTitlePatterns": {
+    "gemini": [
+      "confidential",
+      "SSH|Server\\s*Runbook",
+      "Storage|NFS"
+    ]
+  },
   "excludedSkills": [
     "multica-platform"
   ],

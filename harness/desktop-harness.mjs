@@ -473,7 +473,7 @@ export function createDesktopHarness({
               ? `${taskCtx.agentId || driver.name}:issue:${taskCtx.issueId}`
               : ""
           if (issueBridge) {
-            issueCtx = await issueBridge.prepare({ cwd: session.cwd, rawPrompt })
+            issueCtx = await issueBridge.prepare({ cwd: session.cwd, rawPrompt, driverName: driver.name })
           }
           if (issueCtx?.prompt) {
             effectivePrompt = issueCtx.prompt

@@ -15,11 +15,12 @@ export function createMulticaAdapter({
   maxPromptChars = 40000,
   bridgeConfig = null,
   configPath = "",
+  driverName = "",
 } = {}) {
   return {
     name: "multica",
     sanitizePrompt: sanitizeDesktopPrompt,
     scrubEnv: scrubMulticaEnv,
-    issueBridge: createMulticaIssueBridge({ env, log, maxPromptChars, bridgeConfig, configPath }),
+    issueBridge: createMulticaIssueBridge({ env, log, maxPromptChars, bridgeConfig, configPath, driverName }),
   }
 }

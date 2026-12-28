@@ -99,7 +99,7 @@ async function main() {
   const driver = buildDriver(options, log)
   const adapter =
     options.adapter === "multica"
-      ? createMulticaAdapter({ env: process.env, log })
+      ? createMulticaAdapter({ env: process.env, log, driverName: options.driver })
       : options.adapter === "none"
         ? null
         : (() => {

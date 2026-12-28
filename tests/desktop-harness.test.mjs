@@ -1111,3 +1111,321 @@ test("health checks never kill or restart when Win32 desktop is locked or inacce
   assert.equal(d.action_needed, "unlock_desktop")
   assert.equal(dCalls.length, 1)
 })
+
+test("sanitizeDesktopPrompt and stripPlatformNoise remove issue wrappers and reply shell templates", () => {
+  const raw = [
+    "You are running as a local coding agent for a Multica workspace.",
+    "",
+    "Your assigned issue ID is: 01a20000-0000-7000-8000-000000000001",
+    "",
+    "Please review the module layout and summarize risks.",
+    "",
+    "Post your reply as a comment — always use the trigger comment ID below, do NOT reuse --parent values from previous turns in this session.",
+    "",
+    "PowerShell:",
+    "",
+    "    multica issue comment add 01a20000-0000-7000-8000-000000000001 --parent 01a20000-0000-7000-8000-000000000002 --content-file reply.md",
+    "    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }",
+    "",
+    "Git Bash:",
+    "",
+    "    multica issue comment add 01a20000-0000-7000-8000-000000000001 --content-file reply.md && rm reply.md",
+    "",
+    "Do NOT drop the exit-code check or the `&&`: a bare cleanup after a failed post reports success and deletes the body.",
+    "",
+    "Do NOT write literal `\\n` escapes to simulate line breaks; the file preserves real newlines.",
+  ].join("\n")
+
+  for (const fn of [sanitizeDesktopPrompt, stripPlatformNoise]) {
+    const cleaned = fn(raw)
+    assert.equal(cleaned, "Please review the module layout and summarize risks.")
+    assert.doesNotMatch(
+      cleaned,
+      /local coding agent|Your assigned issue ID|Post your reply|PowerShell:|Git Bash:|LASTEXITCODE|exit-code check|literal|reply\.md/i,
+    )
+  }
+})
+
+test("issue bridge deduplicates [NEW COMMENT] triggers and adds concise direct-reply guidance", async (t) => {
+  const dir = makeTempDir(t)
+  const issueId = "01a2cc00-0000-7000-8000-000000000001"
+  const threadId = "01a2cc00-0000-7000-8000-000000000002"
+  const triggerBody = "补充派单：请按 acceptance-and-spec 输出修订版方案，不做 UI 接线。"
+  fs.mkdirSync(path.join(dir, ".multica"), { recursive: true })
+  fs.writeFileSync(
+    path.join(dir, ".multica", "daemon_task_context.json"),
+    JSON.stringify({ issue_id: issueId, agent_id: "a1" }),
+  )
+
+  const bridge = createMulticaIssueBridge({
+    bridgeConfig: {},
+    cliRunner: async (args) => {
+      if (args[0] === "issue" && args[1] === "get") {
+        return JSON.stringify({ identifier: "DEMO-52", title: "方案修订", status: "started", description: "初始描述" })
+      }
+      if (args[0] === "issue" && args[1] === "comment" && args.includes("--roots-only")) {
+        return JSON.stringify([{ id: threadId, author_type: "agent", author_name: "Coordinator", content: triggerBody, created_at: "2026-12-27T19:00:00Z" }])
+      }
+      if (args[0] === "issue" && args[1] === "comment" && args.includes("--thread")) {
+        return JSON.stringify([{ id: threadId, author_type: "agent", author_name: "Coordinator", content: triggerBody, created_at: "2026-12-27T19:11:59Z" }])
+      }
+      throw new Error(`unexpected cli call: ${args.join(" ")}`)
+    },
+  })
+
+  const prep = await bridge.prepare({
+    cwd: dir,
+    rawPrompt: [
+      "You are running as a local coding agent for a Multica workspace.",
+      `Your assigned issue ID is: ${issueId}`,
+      "",
+      "[NEW COMMENT] Another agent (Coordinator) just left a new comment. Focus on the comment below; earlier comments are context:",
+      "",
+      `> ${triggerBody}`,
+      "",
+      "Post your reply as a comment — always use the trigger comment ID below.",
+      "PowerShell:",
+      `    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }`,
+      "Git Bash:",
+      "Do NOT drop the exit-code check or the `&&`: a bare cleanup after a failed post reports success and deletes the body.",
+      `multica issue comment add ${issueId} --parent ${threadId} --content-file reply.md`,
+    ].join("\n"),
+  })
+
+  const occurrences = prep.prompt.split(triggerBody).length - 1
+  assert.equal(occurrences, 1)
+  assert.match(prep.prompt, /直接输出最终回复正文即可，无需执行任何发评论命令/)
+  assert.match(prep.prompt, /以最新触发指令和人类最新拍板结论为准/)
+  assert.doesNotMatch(prep.prompt, /Post your reply|LASTEXITCODE|PowerShell:|Git Bash:|\[NEW COMMENT\]/i)
+})
+
+test("issue bridge isolates confidential/SSH docs for gemini, scrubs blocked UUIDs, and preserves docs for doubao", async (t) => {
+  const dir = makeTempDir(t)
+  const issueId = "01a2dd00-0000-7000-8000-000000000001"
+  const quotaDocId = "88888888-8888-4888-8888-888888888888"
+  const sshDocId = "11111111-1111-4111-8111-111111111112"
+  const redlineDocId = "22222222-2222-4222-8222-222222222223"
+  const safeDocId = "33333333-3333-4333-8333-333333333334"
+
+  fs.mkdirSync(path.join(dir, ".multica"), { recursive: true })
+  fs.writeFileSync(
+    path.join(dir, ".multica", "daemon_task_context.json"),
+    JSON.stringify({ issue_id: issueId, agent_id: "a1" }),
+  )
+  fs.writeFileSync(
+    path.join(dir, "AGENTS.md"),
+    [
+      "## Agent Identity",
+      `更新额度台账（${quotaDocId}）。`,
+      "仅做只读方案分析。",
+    ].join("\n"),
+  )
+
+  const bridge = createMulticaIssueBridge({
+    bridgeConfig: {
+      blockedDocIds: [quotaDocId],
+      blockedDocTitlePatterns: ["内部额度台账"],
+      driverBlockedDocTitlePatterns: { gemini: ["保密", "SSH\\s*使用手册"] },
+    },
+    cliRunner: async (args) => {
+      if (args[0] === "issue" && args[1] === "get") {
+        return JSON.stringify({
+          identifier: "DEMO-60",
+          title: "文档隔离验证",
+          status: "started",
+          description: `参考 multica doc get ${sshDocId} multica doc get ${redlineDocId} multica doc get ${safeDocId} multica doc get ${quotaDocId}`,
+        })
+      }
+      if (args[0] === "issue" && args[1] === "comment" && args[2] === "list") return JSON.stringify([])
+      if (args[0] === "doc" && args[1] === "get") {
+        if (args[2] === sshDocId) return JSON.stringify({ id: sshDocId, title: "SSH 使用手册（保密）", content: "内网主机 10.0.0.1" })
+        if (args[2] === redlineDocId) return JSON.stringify({ id: redlineDocId, title: "通用运行说明", content: "严禁转发到工作区外或外部模型 Prompt。\n内部地址 10.0.0.2" })
+        if (args[2] === safeDocId) return JSON.stringify({ id: safeDocId, title: "公开项目规范", content: "对外交付文档保持自解释。" })
+      }
+      throw new Error(`unexpected cli call: ${args.join(" ")}`)
+    },
+  })
+
+  const geminiPrep = await bridge.prepare({ cwd: dir, rawPrompt: "开始分析", driverName: "gemini" })
+  assert.match(geminiPrep.prompt, /对外交付文档保持自解释/)
+  assert.doesNotMatch(geminiPrep.prompt, /10\.0\.0\.1|10\.0\.0\.2|SSH 使用手册|严禁转发到工作区外/)
+  assert.equal(geminiPrep.prompt.includes(quotaDocId), false)
+
+  const doubaoPrep = await bridge.prepare({ cwd: dir, rawPrompt: "开始分析", driverName: "doubao" })
+  assert.match(doubaoPrep.prompt, /10\.0\.0\.1/)
+  assert.match(doubaoPrep.prompt, /对外交付文档保持自解释/)
+  assert.equal(doubaoPrep.prompt.includes(quotaDocId), false)
+})
+
+test("assembleBoundedPrompt keeps role and skills when docs exceed maxPromptChars", async (t) => {
+  const dir = makeTempDir(t)
+  const issueId = "01a2ee00-0000-7000-8000-000000000001"
+  const bigDocId = "44444444-4444-4444-8444-444444444444"
+  fs.mkdirSync(path.join(dir, ".multica"), { recursive: true })
+  fs.writeFileSync(
+    path.join(dir, ".multica", "daemon_task_context.json"),
+    JSON.stringify({ issue_id: issueId, agent_id: "a1" }),
+  )
+  fs.writeFileSync(
+    path.join(dir, "AGENTS.md"),
+    "## Agent Identity\n你是只读方案席位，严禁修改源码。\n",
+  )
+  fs.mkdirSync(path.join(dir, ".agents", "skills", "acceptance-and-spec"), { recursive: true })
+  fs.writeFileSync(
+    path.join(dir, ".agents", "skills", "acceptance-and-spec", "SKILL.md"),
+    "---\nname: acceptance-and-spec\n---\nSPEC 必备字段：背景与目标、验收标准。",
+  )
+
+  const bridge = createMulticaIssueBridge({
+    maxPromptChars: 1100,
+    bridgeConfig: {},
+    cliRunner: async (args) => {
+      if (args[0] === "issue" && args[1] === "get") {
+        return JSON.stringify({ identifier: "DEMO-70", title: "优先级验证", status: "started", description: `doc: multica doc get ${bigDocId}` })
+      }
+      if (args[0] === "issue" && args[1] === "comment" && args[2] === "list") return JSON.stringify([])
+      if (args[0] === "doc" && args[1] === "get") {
+        return JSON.stringify({ id: bigDocId, title: "超大参考文档", content: "X".repeat(4000) })
+      }
+      throw new Error(`unexpected cli call: ${args.join(" ")}`)
+    },
+  })
+
+  const prep = await bridge.prepare({ cwd: dir, rawPrompt: "请按 acceptance-and-spec 产出方案" })
+  assert.match(prep.prompt, /你是只读方案席位/)
+  assert.match(prep.prompt, /SPEC 必备字段：背景与目标/)
+  assert.ok(prep.prompt.length <= 1150)
+})
+
+test("issue bridge scopes skills to current trigger with fallback to issue description", async (t) => {
+  const dir = makeTempDir(t)
+  const issueId = "01a2ff00-0000-7000-8000-000000000001"
+  const parentId = "01a2ff00-0000-7000-8000-000000000002"
+  const threadId = "01a2ff00-0000-7000-8000-000000000003"
+  fs.mkdirSync(path.join(dir, ".multica"), { recursive: true })
+  fs.writeFileSync(
+    path.join(dir, ".multica", "daemon_task_context.json"),
+    JSON.stringify({ issue_id: issueId, agent_id: "a1" }),
+  )
+  for (const [name, body] of [
+    ["acceptance-and-spec", "SKILL_SPEC_BODY"],
+    ["review-report", "SKILL_REVIEW_BODY"],
+    ["test-discipline", "SKILL_TEST_BODY"],
+    ["systematic-debugging", "SKILL_DEBUG_BODY"],
+  ]) {
+    fs.mkdirSync(path.join(dir, ".agents", "skills", name), { recursive: true })
+    fs.writeFileSync(path.join(dir, ".agents", "skills", name, "SKILL.md"), `---\nname: ${name}\n---\n${body}`)
+  }
+
+  let latestComment = "请按 acceptance-and-spec 出修订版方案"
+  const bridge = createMulticaIssueBridge({
+    bridgeConfig: { defaultIssueSkills: [] },
+    cliRunner: async (args) => {
+      if (args[0] === "issue" && args[1] === "get" && args[2] === issueId) {
+        return JSON.stringify({
+          identifier: "DEMO-80",
+          title: "Skill 作用域",
+          status: "started",
+          parent_issue_id: parentId,
+          description: "历史描述曾提到 review-report 和 systematic-debugging",
+        })
+      }
+      if (args[0] === "issue" && args[1] === "get" && args[2] === parentId) {
+        return JSON.stringify({ identifier: "DEMO-79", title: "父单", status: "blocked", description: "父单提到 test-discipline" })
+      }
+      if (args[0] === "issue" && args[1] === "comment" && args.includes("--roots-only")) {
+        return JSON.stringify([{ id: threadId, author_type: "agent", content: "root", created_at: "2026-12-27T01:00:00Z" }])
+      }
+      if (args[0] === "issue" && args[1] === "comment" && args.includes("--thread")) {
+        return JSON.stringify([
+          { id: "c1", author_type: "agent", content: "之前提到 review-report 与 test-discipline", created_at: "2026-12-27T01:00:00Z" },
+          { id: "c2", author_type: "agent", content: latestComment, created_at: "2026-12-27T02:00:00Z" },
+        ])
+      }
+      throw new Error(`unexpected cli call: ${args.join(" ")}`)
+    },
+  })
+
+  const scoped = await bridge.prepare({ cwd: dir, rawPrompt: latestComment })
+  assert.match(scoped.prompt, /SKILL_SPEC_BODY/)
+  assert.doesNotMatch(scoped.prompt, /SKILL_REVIEW_BODY|SKILL_TEST_BODY|SKILL_DEBUG_BODY/)
+
+  // When trigger specifies no skill, fall back to issue description (never parent description).
+  latestComment = "继续推进"
+  const fallback = await bridge.prepare({ cwd: dir, rawPrompt: latestComment })
+  assert.match(fallback.prompt, /SKILL_REVIEW_BODY/)
+  assert.match(fallback.prompt, /SKILL_DEBUG_BODY/)
+  assert.doesNotMatch(fallback.prompt, /SKILL_TEST_BODY/)
+})
+
+test("issue bridge shows author names, filters transient failure noise, expands 1 referenced thread, and discovers local repo/worktree paths", async (t) => {
+  const root = makeTempDir(t)
+  const taskWorkdir = path.join(root, "workspace-demo", "task-1234", "workdir")
+  const wtPath = path.join(root, "worktrees", "alpha", "DEMO-99")
+  const repoAlpha = path.join(root, "repos", "alpha")
+  const repoBeta = path.join(root, "repos", "beta")
+  fs.mkdirSync(taskWorkdir, { recursive: true })
+  fs.mkdirSync(wtPath, { recursive: true })
+  fs.mkdirSync(repoAlpha, { recursive: true })
+  fs.mkdirSync(repoBeta, { recursive: true })
+
+  const issueId = "01a2ab99-0000-7000-8000-000000000099"
+  const activeThreadId = "01a2ab99-1111-7000-8000-000000000001"
+  const siblingThreadId = "01a2b8b2-2222-7000-8000-000000000002"
+
+  fs.mkdirSync(path.join(taskWorkdir, ".multica"), { recursive: true })
+  fs.writeFileSync(
+    path.join(taskWorkdir, ".multica", "daemon_task_context.json"),
+    JSON.stringify({ issue_id: issueId, agent_id: "a1" }),
+  )
+  fs.writeFileSync(
+    path.join(taskWorkdir, "AGENTS.md"),
+    "## Repositories\n- https://git.example.com/team/alpha.git\n",
+  )
+
+  const cliCalls = []
+  const bridge = createMulticaIssueBridge({
+    bridgeConfig: {},
+    cliRunner: async (args) => {
+      cliCalls.push(args)
+      if (args[0] === "issue" && args[1] === "get") {
+        return JSON.stringify({ identifier: "DEMO-99", title: "讨论与路径测试", status: "started", description: "desc" })
+      }
+      if (args[0] === "issue" && args[1] === "comment" && args.includes("--roots-only")) {
+        return JSON.stringify([
+          { id: siblingThreadId, author_type: "agent", author_name: "Coordinator", content: "关联主题摘要", created_at: "2026-12-27T10:00:00Z" },
+          { id: activeThreadId, author_type: "member", author_name: "Alice", content: "当前主题", created_at: "2026-12-27T18:00:00Z" },
+        ])
+      }
+      if (args[0] === "issue" && args[1] === "comment" && args.includes("--thread")) {
+        const tid = args[args.indexOf("--thread") + 1]
+        if (tid === siblingThreadId) {
+          return JSON.stringify([
+            { id: "s1", author_type: "agent", author_name: "Reviewer", content: "BLOCKER_DETAIL_FROM_SIBLING_THREAD", created_at: "2026-12-27T10:05:00Z" },
+          ])
+        }
+        return JSON.stringify([
+          { id: "c1", author_type: "member", author_name: "Alice", content: "最终目标是什么？", created_at: "2026-12-27T18:14:00Z" },
+          { id: "c2", author_type: "agent", author_name: "Worker-A", content: "AGY_ERROR: {\"status\":\"RESOURCE_EXHAUSTED\",\"error_code\":429}", created_at: "2026-12-27T18:17:00Z" },
+          { id: "c3", author_type: "system", content: "Worker-A's delegated run failed; Router was notified to resume.", created_at: "2026-12-27T18:18:00Z" },
+          { id: "c4", author_type: "system", content: "These mentions did not start when the parent comment was submitted", created_at: "2026-12-27T18:19:00Z" },
+          { id: "c5", author_type: "agent", author_name: "Coordinator", content: "与线程 01a2b8b2 同一问题，请开始输出方案。", created_at: "2026-12-27T19:00:00Z" },
+        ])
+      }
+      throw new Error(`unexpected cli call: ${args.join(" ")}`)
+    },
+  })
+
+  const prep = await bridge.prepare({ cwd: taskWorkdir, rawPrompt: "与线程 01a2b8b2 同一问题，请开始输出方案。" })
+  assert.match(prep.prompt, /\[负责人\(Alice\)\]/)
+  assert.match(prep.prompt, /\[Coordinator\]/)
+  assert.doesNotMatch(prep.prompt, /AGY_ERROR|delegated run failed|These mentions did not start/)
+  assert.match(prep.prompt, /关联引用讨论串（01a2b8b2）/)
+  assert.match(prep.prompt, /\[Reviewer\].*BLOCKER_DETAIL_FROM_SIBLING_THREAD/)
+  assert.match(prep.prompt, /本地仓库与工作树路径：/)
+  assert.ok(prep.prompt.includes(wtPath))
+  assert.ok(prep.prompt.includes(repoAlpha))
+  assert.ok(prep.prompt.includes(repoBeta))
+  const siblingFetches = cliCalls.filter((c) => c.includes(siblingThreadId))
+  assert.equal(siblingFetches.length, 1)
+})
