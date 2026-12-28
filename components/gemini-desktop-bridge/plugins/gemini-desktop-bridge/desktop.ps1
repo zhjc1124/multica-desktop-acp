@@ -226,7 +226,11 @@ $newNames = @('发起新对话', 'New chat', 'Gemini – 发起新对话', 'Gemi
 
 function Get-NodeProps($node) {
     if ($node -is [System.Windows.Automation.AutomationElement]) {
-        try { return $node.Cached } catch { return $node.Current }
+        try {
+            $cached = $node.Cached
+            if ($null -ne $cached.ControlType) { return $cached }
+        } catch {}
+        return $node.Current
     }
     return $node.Current
 }
@@ -404,7 +408,27 @@ function Get-LatestQuery($nodes) {
 }
 
 function Normalize-Query([string]$value) {
-    return (($value -replace '[\u200B\uFEFF]', '') -replace '\s+', ' ').Trim()
+    return (($value -replace '[\u200B\uFEFF\uFFFC]', '') -replace '\s+', ' ').Trim()
+}
+
+function Clean-QueryPatternText([string]$rawText, [string]$label = '') {
+    $text = $rawText.TrimStart()
+    $strippedLabel = $false
+    if ($label) {
+        $trimmedLabel = $label.Trim()
+        if ($trimmedLabel -and $text.StartsWith($trimmedLabel, [StringComparison]::Ordinal)) {
+            $rest = $text.Substring($trimmedLabel.Length).TrimStart()
+            if ($rest) {
+                $text = $rest
+                $strippedLabel = $true
+            }
+        }
+    }
+    if (!$strippedLabel) {
+        $text = $text -replace '^\s*(你说|You said)\s*[:：]?\s*', ''
+    }
+    $text = $text -replace '(?:\r?\n|\uFFFC)\s*(?:[\uFFFC\u200B\uFEFF]\s*)*(?:展开|收起|Show more|Show less|Expand|Collapse)\s*$', ''
+    return Normalize-Query $text
 }
 
 function Query-Matches($nodes, [string]$prompt) {
@@ -416,6 +440,20 @@ function Query-Matches($nodes, [string]$prompt) {
     if ($queryProps.ClassName -match '\bscreen-reader-user-query-label\b') {
         $label = $queryProps.Name
     } else {
+        if ($query -is [System.Windows.Automation.AutomationElement] -and $script:nodeCacheRequest) {
+            $pop = $script:nodeCacheRequest.Activate()
+            try { $children = @($query.FindAll($scope, $condition)) }
+            finally { $pop.Dispose() }
+        } else {
+            $children = @($query.FindAll($scope, $condition))
+        }
+        $label = ''
+        foreach ($child in $children) {
+            $item = Get-NodeProps $child
+            if ($item.ClassName -match '\bscreen-reader-user-query-label\b') {
+                $label = $item.Name
+            }
+        }
         # Prefer TextPattern on the query bubble so Hyperlink nodes (emails/URLs) match seamlessly.
         if ($query -is [System.Windows.Automation.AutomationElement]) {
             try {
@@ -427,13 +465,12 @@ function Query-Matches($nodes, [string]$prompt) {
                 if ($docParent) {
                     $tp = $docParent.GetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern)
                     $rawText = $tp.RangeFromChild($query).GetText(-1)
-                    $normText = Normalize-Query ($rawText -replace '^\s*(你说|You said)\s*[:：]?\s*', '')
+                    $normText = Clean-QueryPatternText $rawText $label
                     if ($normText -and $normText.Equals($expected, [StringComparison]::Ordinal)) { return $true }
                 }
             } catch {}
         }
-        $label = ''
-        $parts = foreach ($child in $query.FindAll($scope, $condition)) {
+        $parts = foreach ($child in $children) {
             $item = Get-NodeProps $child
             if ($item.ClassName -match '\bscreen-reader-user-query-label\b') {
                 $label = $item.Name
@@ -1176,6 +1213,78 @@ function Test-FolderAttached($nodes, [string]$path) {
                   ((Find-FolderRemoveButtons $nodes).Count -gt 0))
 }
 
+function Test-TaskModeOn($nodes) {
+    $taskBtn = Find-Named $nodes @('任务', 'Tasks', 'Task') $types::Button
+    if (!$taskBtn) { return $null }
+    try {
+        $toggleState = $taskBtn.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern).Current.ToggleState
+        return ($toggleState -eq [System.Windows.Automation.ToggleState]::On)
+    } catch {
+        return $null
+    }
+}
+
+function Ensure-TaskModeOn {
+    for ($i = 0; $i -lt 8; $i++) {
+        if ($i -gt 0) { Start-Sleep -Milliseconds 300 }
+        $nodes = @(Get-Nodes)
+        $taskBtn = Find-Named $nodes @('任务', 'Tasks', 'Task') $types::Button
+        if (!$taskBtn) { continue }
+        try {
+            $toggle = $taskBtn.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern)
+            if ($toggle.Current.ToggleState -eq [System.Windows.Automation.ToggleState]::On) {
+                return $true
+            }
+            if ($taskBtn.Current.IsEnabled) {
+                [GeminiNative]::AssertIsolated()
+                $toggle.Toggle()
+            }
+        } catch [System.Management.Automation.MethodInvocationException] {}
+    }
+    return ((Test-TaskModeOn @(Get-Nodes)) -eq $true)
+}
+
+function Get-FolderAttachDiagnostics($nodes, [string]$path) {
+    $taskOn = Test-TaskModeOn $nodes
+    $toggleState = if ($taskOn -eq $true) { 'On' } elseif ($taskOn -eq $false) { 'Off' } else { 'Missing' }
+    $hasFolderBtn = [bool](Find-Named $nodes @('文件夹', 'Folders', 'Folder') $types::Button -OutsideMessages)
+    $names = @(Get-FolderNames $path)
+    $hasChip = [bool](Find-Named $nodes $names $types::Button -OutsideMessages)
+    $removeCount = @(Find-FolderRemoveButtons $nodes).Count
+    return "taskToggle=$toggleState hasFolderBtn=$hasFolderBtn hasChip=$hasChip removeCount=$removeCount"
+}
+
+function Find-RecentFolderMenuItem($menuNodes, [string]$path, [bool]$allowBasename = $false) {
+    $addFolderNames = @(
+        '添加新文件夹', '添加新文件夹…', '添加文件夹',
+        'Add new folder', 'Add new folder…', 'Add new folder...', 'Add New Folder…', 'Add folder', 'Add a folder')
+    $excludedNames = @('文件夹', 'Folders', 'Folder') + $addFolderNames + $script:folderRemoveNames
+    $folderNames = @(Get-FolderNames $path)
+    $normPath = $path.TrimEnd([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar)
+    $allowedTypes = @($types::Button, $types::MenuItem, $types::ListItem)
+    $fullMatches = @()
+    $baseMatches = @()
+    $countCache = @{}
+    for ($i = 0; $i -lt $menuNodes.Count; $i++) {
+        $node = $menuNodes[$i]
+        try {
+            $item = Get-NodeProps $node
+            if ($item.ControlType -notin $allowedTypes) { continue }
+            $name = [string]$item.Name
+            if (!$name -or ($name -in $excludedNames)) { continue }
+            if (Test-MessageElement $menuNodes $i $countCache) { continue }
+            $isFull = ($normPath -and $name.IndexOf($normPath, [StringComparison]::OrdinalIgnoreCase) -ge 0)
+            $isBase = ($allowBasename -and ($name -in $folderNames))
+            if ($isFull) { $fullMatches += $node }
+            elseif ($isBase) { $baseMatches += $node }
+        } catch [System.Windows.Automation.ElementNotAvailableException] {}
+    }
+    if ($fullMatches.Count -eq 1) { return $fullMatches[0] }
+    if ($fullMatches.Count -gt 1) { return $null }
+    if ($allowBasename -and $baseMatches.Count -eq 1) { return $baseMatches[0] }
+    return $null
+}
+
 function Clear-AttachedFolders {
     for ($round = 0; $round -lt 8; $round++) {
         $nodes = @(Get-Nodes)
@@ -1235,70 +1344,137 @@ function Submit-FolderPickerDialog([IntPtr]$dialogHandle, [string]$path) {
     throw 'The Windows directory picker did not close after confirming the folder. No prompt was sent.'
 }
 
-function Add-TaskFolder([string]$path) {
-    # Always remove previously attached folder chip(s) so switching folders (even with identical basenames) is deterministic.
-    Clear-AttachedFolders
-    $folderButton = $null
-    for ($attempt = 0; $attempt -lt 24 -and !$folderButton; $attempt++) {
-        if ($attempt -gt 0) { Start-Sleep -Milliseconds 250 }
-        $nodes = @(Get-Nodes)
-        $folderButton = Find-Named $nodes @('文件夹', 'Folders', 'Folder') $types::Button -OutsideMessages
-    }
-    if (!$folderButton) { throw 'Gemini Task folder control is unavailable. No prompt was sent.' }
-    [GeminiNative]::AssertIsolated()
-    Expand-Control $folderButton
+function Add-TaskFolder([string]$path, [bool]$allowRecentBasename = $false) {
     $addFolderNames = @(
         '添加新文件夹', '添加新文件夹…', '添加文件夹',
         'Add new folder', 'Add new folder…', 'Add new folder...', 'Add New Folder…', 'Add folder', 'Add a folder')
-    $addFolder = $null
-    for ($attempt = 0; $attempt -lt 32 -and !$addFolder; $attempt++) {
-        Start-Sleep -Milliseconds 150
-        $menuNodes = @(Get-Nodes)
-        $addFolder = Find-Named $menuNodes $addFolderNames $types::Button -OutsideMessages
-        if (!$addFolder -and $attempt -eq 12) {
-            try {
-                $retryFolderBtn = Find-Named $menuNodes @('文件夹', 'Folders', 'Folder') $types::Button -OutsideMessages
-                if ($retryFolderBtn) {
-                    [GeminiNative]::AssertIsolated()
-                    Expand-Control $retryFolderBtn
-                }
-            } catch {}
+    $maxAttempts = 2
+    $lastNodes = @()
+    for ($attemptIdx = 0; $attemptIdx -lt $maxAttempts; $attemptIdx++) {
+        $currentNodes = @(Get-Nodes)
+        if ($attemptIdx -gt 0 -or (Test-TaskModeOn $currentNodes) -eq $false) {
+            $null = Ensure-TaskModeOn
         }
-    }
-    if (!$addFolder) { throw 'Gemini did not expose its Add folder control. No prompt was sent.' }
-
-    [GeminiNative]::AssertIsolated()
-    Invoke-Control $addFolder
-    $dialogHandle = [IntPtr]::Zero
-    for ($attempt = 0; $attempt -lt 60 -and $dialogHandle -eq [IntPtr]::Zero; $attempt++) {
-        Start-Sleep -Milliseconds 150
-        $dialogHandle = [GeminiNative]::FindFolderPickerWindow()
-    }
-    if ($dialogHandle -eq [IntPtr]::Zero) { throw 'Gemini did not open its Windows directory picker. No prompt was sent.' }
-
-    $attached = $false
-    try {
-        Submit-FolderPickerDialog $dialogHandle $path
-        for ($attempt = 0; $attempt -lt 60; $attempt++) {
+        # Always remove previously attached folder chip(s) so switching folders (even with identical basenames) is deterministic.
+        Clear-AttachedFolders
+        $folderButton = $null
+        for ($attempt = 0; $attempt -lt 24 -and !$folderButton; $attempt++) {
+            if ($attempt -gt 0) { Start-Sleep -Milliseconds 250 }
+            $nodes = @(Get-Nodes)
+            $folderButton = Find-Named $nodes @('文件夹', 'Folders', 'Folder') $types::Button -OutsideMessages
+        }
+        if (!$folderButton) {
+            $lastNodes = @(Get-Nodes)
+            if ($attemptIdx + 1 -lt $maxAttempts -and (Test-TaskModeOn $lastNodes) -eq $false) { continue }
+            throw "Gemini Task folder control is unavailable ($(Get-FolderAttachDiagnostics $lastNodes $path)). No prompt was sent."
+        }
+        [GeminiNative]::AssertIsolated()
+        Expand-Control $folderButton
+        $addFolder = $null
+        $recentItem = $null
+        for ($attempt = 0; $attempt -lt 32 -and !$addFolder; $attempt++) {
             Start-Sleep -Milliseconds 150
-            if (Test-FolderAttached @(Get-Nodes) $path) {
-                $attached = $true
-                return
+            $menuNodes = @(Get-Nodes)
+            if (!$recentItem) {
+                $recentItem = Find-RecentFolderMenuItem $menuNodes $path $allowRecentBasename
+            }
+            $addFolder = Find-Named $menuNodes $addFolderNames $types::Button -OutsideMessages
+            if ($recentItem -and ($addFolder -or $attempt -ge 4)) { break }
+            if (!$addFolder -and $attempt -eq 12) {
+                try {
+                    $retryFolderBtn = Find-Named $menuNodes @('文件夹', 'Folders', 'Folder') $types::Button -OutsideMessages
+                    if ($retryFolderBtn) {
+                        [GeminiNative]::AssertIsolated()
+                        Expand-Control $retryFolderBtn
+                    }
+                } catch {}
             }
         }
-        throw 'Gemini did not confirm the requested folder in the Task composer. No prompt was sent.'
-    } finally {
-        if (!$attached) {
+        if ($recentItem) {
             try {
-                $stillOpen = [GeminiNative]::FindFolderPickerWindow()
-                if ($stillOpen -ne [IntPtr]::Zero) {
-                    $cancelBtn = [GeminiNative]::FindDialogControl($stillOpen, 2, 'Button')
-                    if ($cancelBtn -ne [IntPtr]::Zero) { [GeminiNative]::ClickDialogButton($cancelBtn) }
-                    else { [GeminiNative]::CloseDialogWindow($stillOpen) }
+                [GeminiNative]::AssertIsolated()
+                Invoke-Control $recentItem
+                for ($poll = 0; $poll -lt 20; $poll++) {
+                    Start-Sleep -Milliseconds 150
+                    $checkNodes = @(Get-Nodes)
+                    if (Test-FolderAttached $checkNodes $path) { return }
                 }
-            } catch { }
+            } catch [System.Windows.Automation.ElementNotAvailableException] {}
+            # Fall through to the native picker if clicking the recent entry did not attach it.
+            $nodes = @(Get-Nodes)
+            $addFolder = Find-Named $nodes $addFolderNames $types::Button -OutsideMessages
+            if (!$addFolder) {
+                $retryFolderBtn = Find-Named $nodes @('文件夹', 'Folders', 'Folder') $types::Button -OutsideMessages
+                if ($retryFolderBtn) {
+                    try {
+                        [GeminiNative]::AssertIsolated()
+                        Expand-Control $retryFolderBtn
+                        for ($attempt = 0; $attempt -lt 20 -and !$addFolder; $attempt++) {
+                            Start-Sleep -Milliseconds 150
+                            $addFolder = Find-Named @(Get-Nodes) $addFolderNames $types::Button -OutsideMessages
+                        }
+                    } catch {}
+                }
+            }
         }
+        if (!$addFolder) {
+            $lastNodes = @(Get-Nodes)
+            if ($attemptIdx + 1 -lt $maxAttempts -and (Test-TaskModeOn $lastNodes) -eq $false) { continue }
+            throw "Gemini did not expose its Add folder control ($(Get-FolderAttachDiagnostics $lastNodes $path)). No prompt was sent."
+        }
+
+        [GeminiNative]::AssertIsolated()
+        Invoke-Control $addFolder
+        $dialogHandle = [IntPtr]::Zero
+        for ($attempt = 0; $attempt -lt 60 -and $dialogHandle -eq [IntPtr]::Zero; $attempt++) {
+            Start-Sleep -Milliseconds 150
+            $dialogHandle = [GeminiNative]::FindFolderPickerWindow()
+        }
+        if ($dialogHandle -eq [IntPtr]::Zero) {
+            $lastNodes = @(Get-Nodes)
+            if ($attemptIdx + 1 -lt $maxAttempts -and (Test-TaskModeOn $lastNodes) -eq $false) { continue }
+            throw "Gemini did not open its Windows directory picker ($(Get-FolderAttachDiagnostics $lastNodes $path)). No prompt was sent."
+        }
+
+        $attached = $false
+        $droppedToChat = $false
+        try {
+            Submit-FolderPickerDialog $dialogHandle $path
+            $taskOffStreak = 0
+            for ($attempt = 0; $attempt -lt 60; $attempt++) {
+                Start-Sleep -Milliseconds 150
+                $checkNodes = @(Get-Nodes)
+                $lastNodes = $checkNodes
+                if (Test-FolderAttached $checkNodes $path) {
+                    $attached = $true
+                    return
+                }
+                if ((Test-TaskModeOn $checkNodes) -eq $false) {
+                    $taskOffStreak++
+                    if ($taskOffStreak -ge 3) {
+                        $droppedToChat = $true
+                        break
+                    }
+                } else {
+                    $taskOffStreak = 0
+                }
+            }
+        } finally {
+            if (!$attached) {
+                try {
+                    $stillOpen = [GeminiNative]::FindFolderPickerWindow()
+                    if ($stillOpen -ne [IntPtr]::Zero) {
+                        $cancelBtn = [GeminiNative]::FindDialogControl($stillOpen, 2, 'Button')
+                        if ($cancelBtn -ne [IntPtr]::Zero) { [GeminiNative]::ClickDialogButton($cancelBtn) }
+                        else { [GeminiNative]::CloseDialogWindow($stillOpen) }
+                    }
+                } catch { }
+            }
+        }
+        if ($droppedToChat -and ($attemptIdx + 1 -lt $maxAttempts)) { continue }
+        throw "Gemini did not confirm the requested folder in the Task composer ($(Get-FolderAttachDiagnostics $lastNodes $path)). No prompt was sent."
     }
+    throw "Gemini did not confirm the requested folder in the Task composer ($(Get-FolderAttachDiagnostics $lastNodes $path)). No prompt was sent."
 }
 
 function Get-QueryCount($nodes) {
@@ -1519,10 +1695,11 @@ function Submit-Prompt([string]$prompt, [string]$mode, [string]$requestedModel, 
             if ($cachedFolder -and $cachedFolder.Equals($folder, [StringComparison]::OrdinalIgnoreCase) -and (Test-FolderAttached $nodes $folder)) {
                 # Exact same folder is already attached; skip redundant picker churn.
             } else {
-                Add-TaskFolder $folder
+                $allowRecentBasename = [bool]($cachedFolder -and $cachedFolder.Equals($folder, [StringComparison]::OrdinalIgnoreCase))
+                Add-TaskFolder $folder $allowRecentBasename
                 $nodes = @(Get-Nodes)
                 if (!(Test-FolderAttached $nodes $folder)) {
-                    throw 'The requested folder was not visibly attached to the Gemini Task. No prompt was sent.'
+                    throw "The requested folder was not visibly attached to the Gemini Task ($(Get-FolderAttachDiagnostics $nodes $folder)). No prompt was sent."
                 }
                 try { Set-Content -LiteralPath $attachedCache -Value $folder -Encoding UTF8 -NoNewline } catch {}
             }
@@ -1663,11 +1840,18 @@ function Confirm-TaskOnboarding {
     $root=Get-Root
     $dialog=$root.FindFirst($scope,[System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::NameProperty,'Spark onboarding'))
     if(!$dialog){throw 'The exact Gemini Task onboarding dialog is not present.'}
-    $names=@($dialog.FindAll($scope,$condition)|ForEach-Object{$_.Current.Name})
+    if ($script:nodeCacheRequest) {
+        $pop = $script:nodeCacheRequest.Activate()
+        try { $dialogNodes = @($dialog.FindAll($scope, $condition)) }
+        finally { $pop.Dispose() }
+    } else {
+        $dialogNodes = @($dialog.FindAll($scope, $condition))
+    }
+    $names = @($dialogNodes | ForEach-Object { (Get-NodeProps $_).Name })
     $chinese=('将任务交给 Gemini' -in $names -and '监督敏感任务' -in $names -and ($names -match 'Gemini 可能会与第三方共享信息'))
     $english=('Delegate tasks to Gemini' -in $names -and ($names -match 'Supervise sensitive tasks|Oversee sensitive tasks') -and ($names -match 'share information with third parties'))
     if(!$chinese -and !$english){throw 'The displayed terms do not match the known Gemini Task onboarding disclosure.'}
-    $button=Find-Named @($dialog.FindAll($scope,$condition)) @('继续','Continue') $types::Button
+    $button=Find-Named $dialogNodes @('继续','Continue') $types::Button
     Invoke-Control $button
     return @{status='running';message='Gemini Task first-use onboarding accepted; polling can continue.'}
 }

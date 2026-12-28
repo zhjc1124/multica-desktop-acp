@@ -7,11 +7,12 @@ $tokens = $null
 $errors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$tokens, [ref]$errors)
 if ($errors) { throw $errors[0] }
-$functions = @('Get-NodeProps', 'Get-DescendantCount', 'Get-LatestQuery', 'Normalize-Query', 'Query-Matches', 'Conversation-Url',
+$functions = @('Get-NodeProps', 'Get-DescendantCount', 'Get-LatestQuery', 'Normalize-Query', 'Clean-QueryPatternText', 'Query-Matches', 'Conversation-Url',
                'Find-Named', 'Find-AllNamed', 'Get-Confirmation', 'Get-Login', 'Get-LoginPending', 'Get-Busy', 'Get-JobView',
                'Get-FinalBody', 'Detach-JobView', 'Stop-JobView', 'Read-BridgeRequest',
                'Test-MessageElement', 'Get-LatestBodyIndex', 'Save-SendCheckpoint')
-$functions += @('Get-FolderNames', 'Find-FolderRemoveButtons', 'Test-FolderAttached')
+$functions += @('Get-FolderNames', 'Find-FolderRemoveButtons', 'Test-FolderAttached',
+                'Test-TaskModeOn', 'Get-FolderAttachDiagnostics', 'Find-RecentFolderMenuItem')
 $functions += @('Get-ElementChildren', 'Get-ElementValue', 'Get-ElementFontWeight', 'Get-ElementHeadingLevel',
                 'Clean-InlineMarkdown', 'Format-InlineNode', 'Format-CodeBlock', 'Format-Table',
                 'Format-List', 'Convert-BodyToMarkdown', 'Get-Response')
@@ -295,4 +296,78 @@ if (!(Test-MessageElement $cacheNodes 1 $countCache)) { throw 'Cached Test-Messa
 if (!(Test-MessageElement $cacheNodes 2 $countCache)) { throw 'Cached Test-MessageElement missed child 2.' }
 if ($script:findAllCalls -ne 1) {
     throw "Test-MessageElement recomputed descendant count instead of using cache (calls=$script:findAllCalls)."
+}
+
+# Verify Task-mode detection, diagnostics, and safe recent-folder menu matching.
+function New-ToggleButton([string]$name, $state) {
+    $btn = New-TestNode $types::Button '' $name
+    $btn | Add-Member -MemberType ScriptMethod -Name GetCurrentPattern -Value {
+        param($pattern)
+        return [pscustomobject]@{ Current = @{ ToggleState = $state } }
+    }.GetNewClosure()
+    return $btn
+}
+$taskOnBtn = New-ToggleButton '任务' ([System.Windows.Automation.ToggleState]::On)
+$taskOffBtn = New-ToggleButton '任务' ([System.Windows.Automation.ToggleState]::Off)
+if ((Test-TaskModeOn @($taskOnBtn)) -ne $true) { throw 'Test-TaskModeOn did not detect On state.' }
+if ((Test-TaskModeOn @($taskOffBtn)) -ne $false) { throw 'Test-TaskModeOn did not detect Off state.' }
+if ($null -ne (Test-TaskModeOn @((New-TestNode $types::Button '' '对话')))) { throw 'Test-TaskModeOn should return null when missing.' }
+
+$diagOff = Get-FolderAttachDiagnostics @($taskOffBtn) 'C:\work\demo'
+if ($diagOff -cne 'taskToggle=Off hasFolderBtn=False hasChip=False removeCount=0') {
+    throw "Unexpected Off diagnostics: $diagOff"
+}
+$diagOn = Get-FolderAttachDiagnostics @($taskOnBtn, (New-TestNode $types::Button '' '文件夹'), (New-TestNode $types::Button '' 'demo'), (New-TestNode $types::Button '' '移除')) 'C:\work\demo'
+if ($diagOn -cne 'taskToggle=On hasFolderBtn=True hasChip=True removeCount=1') {
+    throw "Unexpected On diagnostics: $diagOn"
+}
+
+$fullMenuItem = New-TestNode $types::MenuItem '' 'C:\work\demo'
+$baseMenuItem = New-TestNode $types::MenuItem '' 'demo'
+$baseMenuItemDup = New-TestNode $types::Button '' 'demo'
+$addItem = New-TestNode $types::Button '' '添加新文件夹'
+if ((Find-RecentFolderMenuItem @($addItem, $fullMenuItem) 'C:\work\demo' $false) -ne $fullMenuItem) {
+    throw 'Find-RecentFolderMenuItem did not match exact full path.'
+}
+if ($null -ne (Find-RecentFolderMenuItem @($addItem, $baseMenuItem) 'C:\work\demo' $false)) {
+    throw 'Find-RecentFolderMenuItem must not match basename when allowBasename is false.'
+}
+if ((Find-RecentFolderMenuItem @($addItem, $baseMenuItem) 'C:\work\demo' $true) -ne $baseMenuItem) {
+    throw 'Find-RecentFolderMenuItem did not match unique basename when allowBasename is true.'
+}
+if ($null -ne (Find-RecentFolderMenuItem @($addItem, $baseMenuItem, $baseMenuItemDup) 'C:\work\demo' $true)) {
+    throw 'Find-RecentFolderMenuItem must reject ambiguous duplicate basenames.'
+}
+
+# Verify Clean-QueryPatternText handles collapsed multiline bubbles, preview labels, and trailing expand controls.
+$zhExpected = "[角色与边界]`n参考 https://example.com/repo/demo`n请详细展开"
+$zhLabel = '你说 [角色与边界] 参考 https://example.com/repo/demo…'
+$zhRaw = "$zhLabel`n$zhExpected`n$([char]0xFFFC)`n展开"
+if ((Clean-QueryPatternText $zhRaw $zhLabel) -cne (Normalize-Query $zhExpected)) {
+    throw "Collapsed Chinese TextPattern cleanup mismatch: $(Clean-QueryPatternText $zhRaw $zhLabel)"
+}
+
+$enExpected = "Review https://example.com/docs`nList all risks."
+$enLabel = 'You said Review https://example.com/docs…'
+$enRaw = "$enLabel`n$enExpected`n$([char]0xFFFC)`nShow more"
+if ((Clean-QueryPatternText $enRaw $enLabel) -cne (Normalize-Query $enExpected)) {
+    throw "Collapsed English TextPattern cleanup mismatch: $(Clean-QueryPatternText $enRaw $enLabel)"
+}
+
+$inlineExpand = "请详细展开"
+if ((Clean-QueryPatternText $inlineExpand '') -cne '请详细展开') {
+    throw 'Clean-QueryPatternText must not strip inline trailing 展开 prose.'
+}
+
+$zhLeadExpected = "你说过要保留这句"
+$zhLeadLabel = "你说 你说过要保留这句"
+$zhLeadRaw = "$zhLeadLabel`n$zhLeadExpected"
+if ((Clean-QueryPatternText $zhLeadRaw $zhLeadLabel) -cne $zhLeadExpected) {
+    throw "Clean-QueryPatternText altered prompt beginning with 你说: $(Clean-QueryPatternText $zhLeadRaw $zhLeadLabel)"
+}
+
+# Regression: uncached AutomationElement.Cached returns an empty struct without throwing in pwsh 7.
+$rootProps = Get-NodeProps ([System.Windows.Automation.AutomationElement]::RootElement)
+if ($null -eq $rootProps.ControlType) {
+    throw 'Get-NodeProps failed to fall back to Current on an uncached AutomationElement.'
 }
