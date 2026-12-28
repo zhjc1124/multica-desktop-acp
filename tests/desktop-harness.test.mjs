@@ -1961,3 +1961,78 @@ test("issue bridge discovers hashed task workdirs, scopes skills from cleaned tr
   // Broader author fallback picks up author.username.
   assert.equal(cliCalls.some((c) => c.includes(errorRootId)), false)
 })
+
+test("issue bridge preserves discussion tail when truncating, keeps project paths, ranks prefix/recent worktrees, and filters trailing errors and nudge roots", async (t) => {
+  const root = makeTempDir(t)
+  const taskWorkdir = path.join(root, "team-a1e9ff27412b", "demo-39-12345678abcd", "workdir")
+  const repoAlpha = path.join(root, "repos", "alpha")
+  fs.mkdirSync(taskWorkdir, { recursive: true })
+  fs.mkdirSync(repoAlpha, { recursive: true })
+
+  // Create 8 worktrees: matching prefix + newer recent worktrees must beat older alphabetical ones.
+  const baseTime = Date.now() / 1000
+  const oldNames = ["DEMO-01", "DEMO-02", "DEMO-03", "DEMO-04", "DEMO-05", "DEMO-06"]
+  for (let i = 0; i < oldNames.length; i++) {
+    const p = path.join(root, "worktrees", "alpha", oldNames[i])
+    fs.mkdirSync(p, { recursive: true })
+    fs.utimesSync(p, baseTime - 3600 * (10 - i), baseTime - 3600 * (10 - i))
+  }
+  const matchWt = path.join(root, "worktrees", "alpha", "DEMO-39-fix")
+  const recentWt = path.join(root, "worktrees", "alpha", "DEMO-99-recent")
+  fs.mkdirSync(matchWt, { recursive: true })
+  fs.mkdirSync(recentWt, { recursive: true })
+  fs.utimesSync(matchWt, baseTime - 600, baseTime - 600)
+  fs.utimesSync(recentWt, baseTime - 60, baseTime - 60)
+
+  const issueId = "01a2f100-0000-7000-8000-000000000039"
+  const activeThreadId = "01a2f100-1111-7000-8000-000000000001"
+  fs.mkdirSync(path.join(taskWorkdir, ".multica"), { recursive: true })
+  fs.writeFileSync(
+    path.join(taskWorkdir, ".multica", "daemon_task_context.json"),
+    JSON.stringify({ issue_id: issueId, agent_id: "a1" }),
+  )
+  fs.writeFileSync(
+    path.join(taskWorkdir, "AGENTS.md"),
+    "## Role\n只读审查。\n## Repositories\n- https://git.example.com/team/alpha.git\n",
+  )
+
+  const bridge = createMulticaIssueBridge({
+    maxPromptChars: 1500,
+    bridgeConfig: { defaultIssueSkills: [] },
+    cliRunner: async (args) => {
+      if (args[0] === "issue" && args[1] === "get") {
+        return JSON.stringify({ identifier: "DEMO-39", title: "尾部保留与降噪", status: "started", description: "SHORT_TASK_DESC" })
+      }
+      if (args[0] === "issue" && args[1] === "comment" && args.includes("--roots-only")) {
+        return JSON.stringify([
+          { id: "r1", author_type: "agent", content: "SUBSTANTIVE_ROOT_SUMMARY_KEEP", created_at: "2026-12-27T10:00:00Z" },
+          { id: "r2", author_type: "member", content: "@Bot 继续推进", created_at: "2026-12-27T11:00:00Z" },
+          { id: "r3", author_type: "member", content: "继续推进", created_at: "2026-12-27T12:00:00Z" },
+          { id: activeThreadId, author_type: "member", content: "LATEST_DISPATCH_TAIL_KEEP", created_at: "2026-12-28T02:00:00Z" },
+        ])
+      }
+      if (args[0] === "issue" && args[1] === "comment" && args.includes("--thread")) {
+        return JSON.stringify([
+          { id: "c1", author_type: "agent", content: `OLD_TOP_HISTORY ${"A".repeat(2200)}`, created_at: "2026-12-28T01:00:00Z" },
+          { id: "c2", author_type: "agent", content: "API Error: Request rejected (429) rate limit", created_at: "2026-12-28T01:30:00Z" },
+          { id: "c3", author_type: "agent", content: "claude stderr: unrecognized_model", created_at: "2026-12-28T01:31:00Z" },
+          { id: "c4", author_type: "agent", content: "LATEST_DISPATCH_TAIL_KEEP", created_at: "2026-12-28T02:00:00Z" },
+          { id: "c5", author_type: "agent", content: "hermes session/prompt failed: trailing failure noise", created_at: "2026-12-28T02:05:00Z" },
+        ])
+      }
+      throw new Error(`unexpected cli call: ${args.join(" ")}`)
+    },
+  })
+
+  const prep = await bridge.prepare({ cwd: taskWorkdir, rawPrompt: "LATEST_DISPATCH_TAIL_KEEP", driverName: "doubao" })
+  // Project info and matching/recent worktrees survive even when discussion is huge.
+  assert.ok(prep.prompt.includes(matchWt))
+  assert.ok(prep.prompt.includes(recentWt))
+  assert.equal(prep.prompt.includes(path.join(root, "worktrees", "alpha", "DEMO-01")), false)
+  // Discussion truncates from the start, keeping latest trigger tail and substantive summary.
+  assert.match(prep.prompt, /\.\.\.\(earlier truncated\)/)
+  assert.match(prep.prompt, /LATEST_DISPATCH_TAIL_KEEP/)
+  assert.match(prep.prompt, /SUBSTANTIVE_ROOT_SUMMARY_KEEP/)
+  assert.doesNotMatch(prep.prompt, /OLD_TOP_HISTORY|@Bot 继续推进|API Error: Request rejected|claude stderr:|hermes session\/prompt failed/)
+  assert.match(prep.prompt, /SHORT_TASK_DESC/)
+})

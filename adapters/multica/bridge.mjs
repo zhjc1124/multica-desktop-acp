@@ -38,7 +38,10 @@ const DEFAULT_RESTRICTED_DOC_CONTENT_RE =
   /(?:严禁转发到工作区外|严禁.*外部模型\s*Prompt|do not (?:forward|send) to external models)/i
 
 const TRANSIENT_ERROR_COMMENT_RE =
-  /(?:AGY_ERROR:|delegated run failed;\s*Router was notified|These mentions did not start when the parent comment was submitted|(?:opencode|hermes)\s+session\/prompt\s+failed:)/i
+  /(?:AGY_ERROR:|delegated run failed;\s*Router was notified|These mentions did not start when the parent comment was submitted|(?:opencode|hermes)\s+session\/prompt\s+failed:|API Error:\s*Request rejected\s*\(\d+\)|claude stderr:)/i
+
+const NUDGE_ONLY_COMMENT_RE =
+  /^(?:@[A-Za-z0-9_.-]+\s*)*(?:继续推进|推进|继续|ping|重试|催一下)?[\s。！!？?]*$/i
 
 const ISSUE_DIRECT_REPLY_GUIDANCE = [
   "直接输出最终回复正文即可，无需执行任何发评论命令（系统会自动回贴到当前工单讨论串）。",
@@ -756,6 +759,12 @@ function isTransientFailureComment(c) {
   return TRANSIENT_ERROR_COMMENT_RE.test(raw)
 }
 
+function isNudgeOnlyComment(c) {
+  const cleaned = stripPlatformNoise(c?.content ?? "").trim()
+  if (!cleaned) return true
+  return NUDGE_ONLY_COMMENT_RE.test(cleaned)
+}
+
 function extractTriggerCommentBody(cleanedTrigger) {
   let text = String(cleanedTrigger ?? "").replace(/\r\n/g, "\n").trim()
   if (!text) return ""
@@ -858,6 +867,25 @@ function discoverLocalRepoPaths({ cwd, env = process.env, issueIdentifier = "", 
   const workspaceRoot = inferWorkspaceRoot(resolvedCwd, env)
   if (!workspaceRoot) return { worktrees, repos }
 
+  const matchesIssueId = (name) => {
+    if (!idLower) return false
+    const lower = String(name ?? "").toLowerCase()
+    return lower === idLower || lower.startsWith(`${idLower}-`) || lower.startsWith(`${idLower}_`)
+  }
+  const sortByRecency = (paths) =>
+    paths
+      .map((p) => {
+        let mtimeMs = 0
+        try {
+          mtimeMs = fs.statSync(p).mtimeMs
+        } catch {
+          mtimeMs = 0
+        }
+        return { p, mtimeMs }
+      })
+      .sort((a, b) => (b.mtimeMs !== a.mtimeMs ? b.mtimeMs - a.mtimeMs : a.p.localeCompare(b.p)))
+      .map((x) => x.p)
+
   const wtRoot = path.join(workspaceRoot, "worktrees")
   try {
     if (fs.existsSync(wtRoot) && fs.statSync(wtRoot).isDirectory()) {
@@ -868,7 +896,7 @@ function discoverLocalRepoPaths({ cwd, env = process.env, issueIdentifier = "", 
       for (const top of topDirs) {
         const topPath = path.join(wtRoot, top.name)
         const topLower = top.name.toLowerCase()
-        if (idLower && topLower === idLower) {
+        if (matchesIssueId(top.name)) {
           idMatches.push(topPath)
           continue
         }
@@ -881,7 +909,7 @@ function discoverLocalRepoPaths({ cwd, env = process.env, issueIdentifier = "", 
         let matchedChild = false
         for (const sub of subDirs) {
           const subPath = path.join(topPath, sub.name)
-          if (idLower && sub.name.toLowerCase() === idLower) {
+          if (matchesIssueId(sub.name)) {
             idMatches.push(subPath)
             matchedChild = true
           } else if (repoNames.includes(topLower)) {
@@ -895,7 +923,9 @@ function discoverLocalRepoPaths({ cwd, env = process.env, issueIdentifier = "", 
           otherEntries.push(topPath)
         }
       }
-      for (const p of [...idMatches, ...repoMatches, ...otherEntries]) addWorktree(p)
+      for (const p of [...sortByRecency(idMatches), ...sortByRecency(repoMatches), ...sortByRecency(otherEntries)]) {
+        addWorktree(p)
+      }
     }
   } catch {
     // ignore unreadable worktrees root
@@ -918,21 +948,45 @@ function discoverLocalRepoPaths({ cwd, env = process.env, issueIdentifier = "", 
 
 function assembleBoundedPrompt(sections, maxPromptChars) {
   const ordered = sections.filter((s) => s && s.content && s.content.trim())
-  const priorityOrder = ["role", "trigger", "skills", "discussion", "task", "project", "docs"]
+  const priorityOrder = ["role", "trigger", "skills", "project", "discussion", "task", "docs"]
+  const totalChars = ordered.reduce((sum, s) => sum + `[${s.title}]\n${s.content.trim()}`.length + 2, 0)
+  const taskSec = ordered.find((s) => s.key === "task")
+  const hasTask = Boolean(taskSec)
+  const taskReserve = taskSec
+    ? Math.min(`[${taskSec.title}]\n${taskSec.content.trim()}`.length + 2, Math.floor(maxPromptChars * 0.25))
+    : 0
   const included = new Map()
   let used = 0
 
   for (const key of priorityOrder) {
     const sec = ordered.find((s) => s.key === key)
     if (!sec) continue
-    const block = `[${sec.title}]\n${sec.content.trim()}`
-    if (used + block.length + 2 <= maxPromptChars) {
+    const trimmed = sec.content.trim()
+    const header = `[${sec.title}]\n`
+    const block = `${header}${trimmed}`
+    const remaining = maxPromptChars - used
+    const cap =
+      key === "discussion" && hasTask && totalChars > maxPromptChars
+        ? Math.min(Math.max(0, remaining - taskReserve), Math.floor(maxPromptChars * 0.65))
+        : remaining
+
+    if (block.length + 2 <= cap) {
       included.set(key, block)
       used += block.length + 2
-    } else if (maxPromptChars - used > 300) {
-      const budget = maxPromptChars - used - 32
-      included.set(key, `${block.slice(0, budget)}\n...(truncated)`)
-      used = maxPromptChars
+    } else if (cap > 300) {
+      if (sec.truncateFrom === "start") {
+        const marker = "...(earlier truncated)\n"
+        const budget = Math.max(0, cap - header.length - marker.length - 2)
+        const truncatedBlock = `${header}${marker}${trimmed.slice(-budget)}`
+        included.set(key, truncatedBlock)
+        used += truncatedBlock.length + 2
+      } else {
+        const suffix = "\n...(truncated)"
+        const budget = Math.max(0, cap - header.length - suffix.length - 2)
+        const truncatedBlock = `${header}${trimmed.slice(0, budget)}${suffix}`
+        included.set(key, truncatedBlock)
+        used += truncatedBlock.length + 2
+      }
     }
   }
 
@@ -1147,9 +1201,8 @@ export function createMulticaIssueBridge({
         }
       }
       const rawThreadComments = Array.isArray(threadRaw) ? threadRaw : []
-      const threadComments = rawThreadComments.filter(
-        (c, idx) => idx === rawThreadComments.length - 1 || !isTransientFailureComment(c),
-      )
+      const nonErrorThreadComments = rawThreadComments.filter((c) => !isTransientFailureComment(c))
+      const threadComments = nonErrorThreadComments.length > 0 ? nonErrorThreadComments : rawThreadComments.slice(-1)
 
       const parentIssue = issue?.parent_issue_id
         ? await tryReadJson(
@@ -1266,7 +1319,9 @@ export function createMulticaIssueBridge({
         }
       }
 
-      const summaryRoots = allOtherRoots.filter((r) => !seenRefRootIds.has(r.id)).slice(-8)
+      const summaryRoots = allOtherRoots
+        .filter((r) => !seenRefRootIds.has(r.id) && !isNudgeOnlyComment(r))
+        .slice(-8)
       if (summaryRoots.length > 0) {
         const summary = summaryRoots.map(formatCommentEntry).filter(Boolean)
         if (summary.length > 0) discussionLines.push(`其他近期讨论摘要：\n${summary.join("\n")}`)
@@ -1326,7 +1381,7 @@ export function createMulticaIssueBridge({
           { key: "role", title: "角色与边界", content: roleContent },
           { key: "project", title: "项目与仓库信息", content: projectText },
           { key: "task", title: "任务目标", content: taskContent },
-          { key: "discussion", title: "当前触发指令与相关讨论", content: discussionContent },
+          { key: "discussion", title: "当前触发指令与相关讨论", content: discussionContent, truncateFrom: "start" },
           { key: "trigger", title: "本轮补充说明", content: triggerContent },
           { key: "docs", title: "参考文档", content: docsContent },
           { key: "skills", title: "相关执行规范", content: skillsContent },
