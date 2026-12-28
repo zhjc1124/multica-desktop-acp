@@ -2036,3 +2036,108 @@ test("issue bridge preserves discussion tail when truncating, keeps project path
   assert.doesNotMatch(prep.prompt, /OLD_TOP_HISTORY|@Bot 继续推进|API Error: Request rejected|claude stderr:|hermes session\/prompt failed/)
   assert.match(prep.prompt, /SHORT_TASK_DESC/)
 })
+
+test("parseIssueTriggerFromPrompt prefers reply section and last comment add --parent over earlier context", () => {
+  const issueId = "01a2bb80-7c16-71dd-90a2-4be1f42dd9c8"
+  const oldParentId = "01a2bb9b-8aff-717f-98a2-7da9b4da2600"
+  const expectedParentId = "01a2bba3-93ff-7760-89af-be8c59932cd6"
+
+  const withReplySection = [
+    `Earlier instruction quoted: multica issue comment add ${issueId} --parent ${oldParentId} --content-file old.md`,
+    "",
+    "Post your reply as a comment — always use the trigger comment ID below.",
+    "PowerShell:",
+    `  multica issue comment add ${issueId} --parent ${expectedParentId} --content-file reply.md`,
+    "Git Bash:",
+    `  multica issue comment add ${issueId} --parent ${expectedParentId} --content-file reply.md`,
+  ].join("\n")
+
+  const parsedWithSection = parseIssueTriggerFromPrompt(withReplySection)
+  assert.equal(parsedWithSection.parentCommentId, expectedParentId)
+  assert.equal(parsedWithSection.threadId, expectedParentId)
+  assert.equal(parsedWithSection.issueIdFromPrompt, issueId)
+
+  const withoutReplySection = [
+    `Previous context had --parent ${oldParentId}`,
+    `multica issue comment add ${issueId} --parent ${oldParentId} --content-file prev.md`,
+    `multica issue comment add ${issueId} --parent ${expectedParentId} --content-file reply.md`,
+  ].join("\n")
+
+  const parsedLast = parseIssueTriggerFromPrompt(withoutReplySection)
+  assert.equal(parsedLast.parentCommentId, expectedParentId)
+  assert.equal(parsedLast.threadId, expectedParentId)
+})
+
+test("issue bridge deliver retries once on parent_id Request conflict and avoids infinite retries", async (t) => {
+  const dir = makeTempDir(t)
+  const issueId = "01a2bb80-7c16-71dd-90a2-4be1f42dd9c8"
+  const oldParentId = "01a2bb9b-8aff-717f-98a2-7da9b4da2600"
+  const expectedParentId = "01a2bba3-93ff-7760-89af-be8c59932cd6"
+  const body = "Review completed cleanly."
+
+  // Case 1: first call fails with parent_id conflict, retry succeeds with expected parent & new idempotency key.
+  const calls = []
+  let replyFileDuringRetry = ""
+  let fileExistsDuringRetry = false
+  const warnings = []
+  const bridgeRetry = createMulticaIssueBridge({
+    log: (msg) => warnings.push(msg),
+    cliRunner: async (args) => {
+      calls.push(args)
+      const file = args[args.indexOf("--content-file") + 1]
+      if (calls.length === 1) {
+        throw new Error(
+          `multica CLI failed (1): Request conflict: parent_id ${oldParentId} is not a comment this task may reply under; set parent_id (--parent) to ${expectedParentId} or a coalesced comment id`,
+        )
+      }
+      replyFileDuringRetry = file
+      fileExistsDuringRetry = fs.existsSync(file)
+      return JSON.stringify({ id: "comment-ok" })
+    },
+  })
+
+  const res = await bridgeRetry.deliver({ issueId, parentCommentId: oldParentId, answer: body, cwd: dir, taskId: "t-conflict-1" })
+  assert.deepEqual(res, { id: "comment-ok" })
+  assert.equal(calls.length, 2)
+  assert.equal(calls[0][calls[0].indexOf("--parent") + 1], oldParentId)
+  assert.equal(calls[1][calls[1].indexOf("--parent") + 1], expectedParentId)
+  assert.notEqual(
+    calls[0][calls[0].indexOf("--idempotency-key") + 1],
+    calls[1][calls[1].indexOf("--idempotency-key") + 1],
+  )
+  assert.equal(fileExistsDuringRetry, true)
+  assert.equal(fs.existsSync(replyFileDuringRetry), false)
+  assert.equal(warnings.some((w) => w.includes(expectedParentId)), true)
+
+  // Case 2: expected parent matches original -> do NOT retry.
+  let sameParentCalls = 0
+  const bridgeSame = createMulticaIssueBridge({
+    cliRunner: async () => {
+      sameParentCalls += 1
+      throw new Error(
+        `multica CLI failed (1): Request conflict: parent_id ${expectedParentId} is not a comment this task may reply under; set parent_id (--parent) to ${expectedParentId} or a coalesced comment id`,
+      )
+    },
+  })
+  await assert.rejects(
+    () => bridgeSame.deliver({ issueId, parentCommentId: expectedParentId, answer: body, cwd: dir, taskId: "t-conflict-2" }),
+    /Request conflict/,
+  )
+  assert.equal(sameParentCalls, 1)
+
+  // Case 3: retry also fails with conflict -> only retry once (2 calls total).
+  let failingRetryCalls = 0
+  const bridgeFailTwice = createMulticaIssueBridge({
+    cliRunner: async () => {
+      failingRetryCalls += 1
+      throw new Error(
+        `multica CLI failed (1): Request conflict: parent_id ${oldParentId} is not a comment this task may reply under; set parent_id (--parent) to ${expectedParentId} or a coalesced comment id`,
+      )
+    },
+  })
+  await assert.rejects(
+    () => bridgeFailTwice.deliver({ issueId, parentCommentId: oldParentId, answer: body, cwd: dir, taskId: "t-conflict-3" }),
+    /Request conflict/,
+  )
+  assert.equal(failingRetryCalls, 2)
+})

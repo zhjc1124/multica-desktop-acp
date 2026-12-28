@@ -52,6 +52,7 @@ const FEISHU_DESKTOP_CLICK_RE =
   /(?:^|[，,；;。])\s*(?:请\s*)?(?:(?:(?:先|再)?(?:打开|启动|切换到)[^，,；;。]*?(?:飞书|Lark|Feishu)(?:桌面)?(?:客户端|应用)|(?:通过|使用|用)(?:桌面操控|模拟点击)[^，,；;。]*|(?:open|launch)\s+(?:the\s+)?(?:signed[- ]in\s+)?(?:Lark|Feishu)(?:\s+desktop)?\s+(?:client|app))\s*)(?:[，,；;。]\s*(?:再|然后)?(?:进入|打开|点击)(?:飞书)?(?:日历|聊天|文档)[^，,；;。]*)*(?:[，,；;。]\s*(?:然后|再)?\s*)?/gi
 
 const UUID_RE = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+const PARENT_CONFLICT_RE = new RegExp(`set\\s+parent_id\\s*\\(--parent\\)\\s+to\\s+(${UUID_RE})`, "i")
 
 function dedupe(arr) {
   return [...new Set((arr || []).filter(Boolean))]
@@ -229,7 +230,8 @@ export function detectMulticaTaskContext(cwd) {
   const issueId = typeof parsed.issue_id === "string" ? parsed.issue_id.trim() : ""
   const chatSessionId = typeof parsed.chat_session_id === "string" ? parsed.chat_session_id.trim() : ""
   const agentId = typeof parsed.agent_id === "string" ? parsed.agent_id.trim() : ""
-  if (issueId) return { mode: "issue", issueId, agentId }
+  const triggerCommentId = typeof parsed.trigger_comment_id === "string" ? parsed.trigger_comment_id.trim() : ""
+  if (issueId) return { mode: "issue", issueId, agentId, ...(triggerCommentId ? { triggerCommentId } : {}) }
   if (chatSessionId) return { mode: "chat", chatSessionId, agentId }
   return null
 }
@@ -266,21 +268,50 @@ export function extractMulticaReferences(text, cfg = EMPTY_BRIDGE_CONFIG, driver
   }
 }
 
+function lastMatchGroup(str, regex) {
+  let last = ""
+  for (const m of str.matchAll(regex)) {
+    if (m[1]) last = m[1]
+  }
+  return last
+}
+
 /**
  * Parses thread/reply identifiers and issue references from the raw Multica trigger prompt
  * BEFORE CLI lines are stripped.
  */
 export function parseIssueTriggerFromPrompt(rawPrompt) {
   const text = String(rawPrompt ?? "")
-  const parentMatch = text.match(new RegExp(`--parent\\s+["']?(${UUID_RE})["']?`, "i"))
-  const triggerMatch = text.match(new RegExp(`trigger(?:ing)?\\s+comment[^\\n0-9a-f]*(${UUID_RE})`, "i"))
-  const threadMatch = text.match(new RegExp(`--thread\\s+["']?(${UUID_RE})["']?`, "i"))
-  const issueMatch = text.match(
-    new RegExp(`\\bmultica(?:\\.exe)?["']?\\s+issue\\s+(?:get|comment\\s+add)\\s+["']?(${UUID_RE}|[A-Z]+-\\d+)["']?`, "i"),
+  const replyHeadingRe = /(?:^|\n)Post your reply as a comment\b/gi
+  let replyHeadingIndex = -1
+  for (const m of text.matchAll(replyHeadingRe)) {
+    if (typeof m.index === "number") replyHeadingIndex = m.index
+  }
+  const replySection = replyHeadingIndex >= 0 ? text.slice(replyHeadingIndex) : ""
+
+  const commentAddParentRe = new RegExp(
+    `\\bmultica(?:\\.exe)?["']?\\s+issue\\s+comment\\s+add\\b[^\\n]*?--parent\\s+["']?(${UUID_RE})["']?`,
+    "gi",
   )
-  const parentCommentId = parentMatch?.[1] || triggerMatch?.[1] || threadMatch?.[1] || ""
-  const threadId = threadMatch?.[1] || parentCommentId || ""
-  const issueIdFromPrompt = issueMatch?.[1] || ""
+  const parentFlagRe = new RegExp(`--parent\\s+["']?(${UUID_RE})["']?`, "gi")
+  const triggerRe = new RegExp(`trigger(?:ing)?\\s+comment[^\\n0-9a-f]*(${UUID_RE})`, "gi")
+  const threadRe = new RegExp(`--thread\\s+["']?(${UUID_RE})["']?`, "gi")
+  const issueRe = new RegExp(
+    `\\bmultica(?:\\.exe)?["']?\\s+issue\\s+(?:get|comment\\s+add)\\s+["']?(${UUID_RE}|[A-Z]+-\\d+)["']?`,
+    "gi",
+  )
+
+  const parentFromReply = replySection
+    ? lastMatchGroup(replySection, commentAddParentRe) || lastMatchGroup(replySection, parentFlagRe)
+    : ""
+  const parentFromCommentAdd = lastMatchGroup(text, commentAddParentRe)
+  const triggerId = lastMatchGroup(text, triggerRe)
+  const parentFromFlag = lastMatchGroup(text, parentFlagRe)
+  const threadFromFlag = lastMatchGroup(text, threadRe)
+
+  const parentCommentId = parentFromReply || parentFromCommentAdd || triggerId || parentFromFlag || threadFromFlag || ""
+  const threadId = threadFromFlag || parentCommentId || ""
+  const issueIdFromPrompt = (replySection && lastMatchGroup(replySection, issueRe)) || lastMatchGroup(text, issueRe) || ""
   return { parentCommentId, threadId, issueIdFromPrompt }
 }
 
@@ -1168,7 +1199,15 @@ export function createMulticaIssueBridge({
         return prepareChatMode({ ctx, cwd, rawPrompt, activeDriverName })
       }
 
-      log(`issue-bridge prepare issue=${issueId} parent=${trigger.parentCommentId || "(top-level)"} driver=${activeDriverName || "(default)"}`)
+      const envTriggerId =
+        typeof env?.MULTICA_TRIGGER_COMMENT_ID === "string" &&
+        new RegExp(`^${UUID_RE}$`, "i").test(env.MULTICA_TRIGGER_COMMENT_ID.trim())
+          ? env.MULTICA_TRIGGER_COMMENT_ID.trim()
+          : ""
+      const resolvedParentCommentId = ctx.triggerCommentId || envTriggerId || trigger.parentCommentId || ""
+      const resolvedThreadId = trigger.threadId || resolvedParentCommentId || ""
+
+      log(`issue-bridge prepare issue=${issueId} parent=${resolvedParentCommentId || "(top-level)"} driver=${activeDriverName || "(default)"}`)
       const projectCtx = extractProjectAndRepoContext(cwd, cfg, activeDriverName)
       const [issue, rootsRaw, prefetchedThreadRaw] = await Promise.all([
         tryReadJson(["issue", "get", issueId, "--compact", "--output", "json"], cwd, "issue get"),
@@ -1177,9 +1216,9 @@ export function createMulticaIssueBridge({
           cwd,
           "comment list roots",
         ),
-        trigger.threadId
+        resolvedThreadId
           ? tryReadJson(
-            ["issue", "comment", "list", issueId, "--thread", trigger.threadId, "--tail", "20", "--compact", "--output", "json"],
+            ["issue", "comment", "list", issueId, "--thread", resolvedThreadId, "--tail", "20", "--compact", "--output", "json"],
             cwd,
             "comment list thread",
           )
@@ -1187,7 +1226,7 @@ export function createMulticaIssueBridge({
       ])
       const roots = Array.isArray(rootsRaw) ? rootsRaw : []
 
-      let threadId = trigger.threadId
+      let threadId = resolvedThreadId
       let threadRaw = prefetchedThreadRaw
       if (!threadId && roots.length > 0) {
         const lastRoot = roots[roots.length - 1]
@@ -1392,7 +1431,7 @@ export function createMulticaIssueBridge({
       return {
         isIssue: true,
         issueId,
-        parentCommentId: trigger.parentCommentId || "",
+        parentCommentId: resolvedParentCommentId,
         prompt: prompt || cleanedTrigger || "请根据当前工作目录和任务上下文完成本轮任务。",
       }
     },
@@ -1404,18 +1443,30 @@ export function createMulticaIssueBridge({
       const targetDir = cwd && fs.existsSync(cwd) ? cwd : process.cwd()
       const safeTaskId = String(taskId || "reply").replace(/[^A-Za-z0-9_-]/g, "")
       const replyFile = path.join(targetDir, `.multica-reply-${safeTaskId}.md`)
-      const idempotencyKey = createHash("sha256")
-        .update(`${issueId}\0${parentCommentId || ""}\0${body}`, "utf8")
-        .digest("hex")
+      const buildArgs = (targetParentId) => {
+        const idempotencyKey = createHash("sha256")
+          .update(`${issueId}\0${targetParentId || ""}\0${body}`, "utf8")
+          .digest("hex")
+        const args = ["issue", "comment", "add", issueId]
+        if (targetParentId) args.push("--parent", targetParentId)
+        args.push("--content-file", replyFile, "--idempotency-key", idempotencyKey, "--output", "json")
+        return args
+      }
 
       fs.writeFileSync(replyFile, body, "utf8")
-      const args = ["issue", "comment", "add", issueId]
-      if (parentCommentId) args.push("--parent", parentCommentId)
-      args.push("--content-file", replyFile, "--idempotency-key", idempotencyKey, "--output", "json")
 
       try {
-        const out = await runCli(args, { cwd: targetDir })
+        const out = await runCli(buildArgs(parentCommentId), { cwd: targetDir })
         return safeJsonParse(out) ?? { ok: true }
+      } catch (err) {
+        const match = String(err?.message ?? err).match(PARENT_CONFLICT_RE)
+        const expectedParentId = match?.[1] || ""
+        if (expectedParentId && expectedParentId.toLowerCase() !== String(parentCommentId || "").toLowerCase()) {
+          log(`issue-bridge warn: parent_id conflict (${parentCommentId || "(top-level)"} -> ${expectedParentId}), retrying delivery once`)
+          const retryOut = await runCli(buildArgs(expectedParentId), { cwd: targetDir })
+          return safeJsonParse(retryOut) ?? { ok: true }
+        }
+        throw err
       } finally {
         try {
           fs.unlinkSync(replyFile)
