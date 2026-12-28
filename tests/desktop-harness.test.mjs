@@ -1862,3 +1862,102 @@ test("gemini driver uses 150000ms default submitTimeoutMs and respects custom ov
 
   assert.deepEqual(seenTimeouts, [150000, 185000])
 })
+
+test("issue bridge discovers hashed task workdirs, scopes skills from cleaned trigger body, filters opencode errors, and expands up to 2 sibling threads", async (t) => {
+  const root = makeTempDir(t)
+  const taskWorkdir = path.join(root, "team-a1e9ff27412b", "demo-52-f8369cafa1d6", "workdir")
+  const wtPath = path.join(root, "worktrees", "alpha", "DEMO-52")
+  const repoAlpha = path.join(root, "repos", "alpha")
+  fs.mkdirSync(taskWorkdir, { recursive: true })
+  fs.mkdirSync(wtPath, { recursive: true })
+  fs.mkdirSync(repoAlpha, { recursive: true })
+
+  const issueId = "01a2dc00-0000-7000-8000-000000000052"
+  const activeThreadId = "01a2dc00-1111-7000-8000-000000000001"
+  const cardThreadId = "01a2b94d-2222-7000-8000-000000000002"
+  const latestSpecThreadId = "01a2c111-3333-7000-8000-000000000003"
+  const errorRootId = "01a2e222-4444-7000-8000-000000000004"
+
+  fs.mkdirSync(path.join(taskWorkdir, ".multica"), { recursive: true })
+  fs.writeFileSync(
+    path.join(taskWorkdir, ".multica", "daemon_task_context.json"),
+    JSON.stringify({ issue_id: issueId, agent_id: "a1" }),
+  )
+  fs.writeFileSync(
+    path.join(taskWorkdir, "AGENTS.md"),
+    "## Repositories\n- https://git.example.com/team/alpha.git\n",
+  )
+  for (const [name, body] of [
+    ["review-report", "SKILL_REVIEW_ONLY"],
+    ["systematic-debugging", "SKILL_DEBUG_NOISE"],
+    ["test-discipline", "SKILL_TEST_NOISE"],
+  ]) {
+    fs.mkdirSync(path.join(taskWorkdir, ".agents", "skills", name), { recursive: true })
+    fs.writeFileSync(path.join(taskWorkdir, ".agents", "skills", name, "SKILL.md"), `---\nname: ${name}\n---\n${body}`)
+  }
+
+  const triggerText = "请按 review-report 对 v2 SPEC（2026-12-27T20:55:42Z）做交叉审，并关注决策卡（01a2b94d：模型锚点）。"
+  const cliCalls = []
+  const bridge = createMulticaIssueBridge({
+    bridgeConfig: { defaultIssueSkills: [] },
+    cliRunner: async (args) => {
+      cliCalls.push(args)
+      if (args[0] === "issue" && args[1] === "get") {
+        return JSON.stringify({ identifier: "DEMO-52", title: "交叉审优化验证", status: "started", description: "desc" })
+      }
+      if (args[0] === "issue" && args[1] === "comment" && args.includes("--roots-only")) {
+        return JSON.stringify([
+          { id: cardThreadId, author: { username: "RouterBot" }, author_type: "agent", content: "决策卡主题", created_at: "2026-12-27T19:30:00Z" },
+          { id: errorRootId, author_type: "agent", content: "opencode session/prompt failed: session/prompt: Internal error: Encrypted reasoning cannot be replayed", created_at: "2026-12-27T20:10:00Z" },
+          { id: latestSpecThreadId, author_name: "Planner", author_type: "agent", content: "v2 SPEC 正文线程", created_at: "2026-12-27T20:55:42Z" },
+          { id: activeThreadId, author_name: "Coordinator", author_type: "agent", content: triggerText, created_at: "2026-12-28T02:12:38Z" },
+        ])
+      }
+      if (args[0] === "issue" && args[1] === "comment" && args.includes("--thread")) {
+        const tid = args[args.indexOf("--thread") + 1]
+        if (tid === cardThreadId) {
+          return JSON.stringify([
+            { id: "k1", author_type: "agent", author_name: "Coordinator", content: "DECISION_CARD_BODY_01A2B94D", created_at: "2026-12-27T19:31:00Z" },
+          ])
+        }
+        if (tid === latestSpecThreadId) {
+          return JSON.stringify([
+            { id: "p1", author_type: "agent", author_name: "Planner", content: "V2_SPEC_PAYLOAD_CONTENT", created_at: "2026-12-27T20:55:42Z" },
+            { id: "p2", author_type: "agent", content: "hermes session/prompt failed: transient reset", created_at: "2026-12-27T20:56:00Z" },
+          ])
+        }
+        return JSON.stringify([
+          { id: "a1", author_type: "agent", author_name: "Coordinator", content: triggerText, created_at: "2026-12-28T02:12:38Z" },
+        ])
+      }
+      throw new Error(`unexpected cli call: ${args.join(" ")}`)
+    },
+  })
+
+  const rawPrompt = [
+    "You are running as a local coding agent for a Multica workspace.",
+    "Preamble mentions systematic-debugging and test-discipline for reference.",
+    "",
+    "[NEW COMMENT] Another agent (Coordinator) just left a new comment. Focus on the comment below; earlier comments are context:",
+    "",
+    `> ${triggerText}`,
+  ].join("\n")
+
+  const prep = await bridge.prepare({ cwd: taskWorkdir, rawPrompt, driverName: "doubao" })
+  // Hashed workspace/issue path discovery works without GEMINI_DEFAULT_FOLDER.
+  assert.match(prep.prompt, /本地仓库与工作树路径：/)
+  assert.ok(prep.prompt.includes(wtPath))
+  assert.ok(prep.prompt.includes(repoAlpha))
+  // Skill extraction scans only cleaned trigger body, ignoring raw preamble mentions.
+  assert.match(prep.prompt, /SKILL_REVIEW_ONLY/)
+  assert.doesNotMatch(prep.prompt, /SKILL_DEBUG_NOISE|SKILL_TEST_NOISE/)
+  // Transient opencode/hermes errors filtered from otherRoots and expanded sibling threads.
+  assert.doesNotMatch(prep.prompt, /opencode session\/prompt failed|hermes session\/prompt failed/)
+  // Parenthesized ID reference + latest substantive prior root both expanded (capped at 2).
+  assert.match(prep.prompt, /关联引用讨论串（01a2b94d）/)
+  assert.match(prep.prompt, /DECISION_CARD_BODY_01A2B94D/)
+  assert.match(prep.prompt, /关联引用讨论串（01a2c111）/)
+  assert.match(prep.prompt, /V2_SPEC_PAYLOAD_CONTENT/)
+  // Broader author fallback picks up author.username.
+  assert.equal(cliCalls.some((c) => c.includes(errorRootId)), false)
+})

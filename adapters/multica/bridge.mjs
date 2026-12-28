@@ -38,7 +38,7 @@ const DEFAULT_RESTRICTED_DOC_CONTENT_RE =
   /(?:严禁转发到工作区外|严禁.*外部模型\s*Prompt|do not (?:forward|send) to external models)/i
 
 const TRANSIENT_ERROR_COMMENT_RE =
-  /(?:AGY_ERROR:|delegated run failed;\s*Router was notified|These mentions did not start when the parent comment was submitted)/i
+  /(?:AGY_ERROR:|delegated run failed;\s*Router was notified|These mentions did not start when the parent comment was submitted|(?:opencode|hermes)\s+session\/prompt\s+failed:)/i
 
 const ISSUE_DIRECT_REPLY_GUIDANCE = [
   "直接输出最终回复正文即可，无需执行任何发评论命令（系统会自动回贴到当前工单讨论串）。",
@@ -725,7 +725,14 @@ function safeJsonParse(raw) {
 }
 
 function extractCommentAuthorName(c) {
-  const raw = c?.author_name || c?.author?.name || c?.author?.display_name || c?.sender_name || ""
+  const raw =
+    c?.author_name ||
+    c?.author?.name ||
+    c?.author?.display_name ||
+    c?.author?.username ||
+    c?.sender_name ||
+    c?.creator_name ||
+    ""
   return String(raw ?? "").trim()
 }
 
@@ -793,8 +800,19 @@ function inferWorkspaceRoot(cwd, env = process.env) {
     const root = path.resolve(taskMatch[1])
     if (fs.existsSync(root)) return root
   }
-  if (env?.GEMINI_DEFAULT_FOLDER) {
-    const defaultRoot = path.resolve(env.GEMINI_DEFAULT_FOLDER)
+  const hashedTaskMatch = resolved.match(/^(.*?)[\\/]+[^\\/]+-[0-9a-f]{8,}[\\/]+[^\\/]+-[0-9a-f]{8,}(?:[\\/]+workdir)?$/i)
+  if (hashedTaskMatch && hashedTaskMatch[1]) {
+    const root = path.resolve(hashedTaskMatch[1])
+    if (
+      fs.existsSync(root) &&
+      (fs.existsSync(path.join(root, "worktrees")) || fs.existsSync(path.join(root, "repos")))
+    ) {
+      return root
+    }
+  }
+  for (const envRoot of [env?.GEMINI_DEFAULT_FOLDER, env?.DESKTOP_WORKSPACE_ROOT]) {
+    if (!envRoot) continue
+    const defaultRoot = path.resolve(envRoot)
     if (isPathInside(resolved, defaultRoot) && fs.existsSync(defaultRoot)) {
       return defaultRoot
     }
@@ -1179,46 +1197,82 @@ export function createMulticaIssueBridge({
       }
       const taskContent = taskLines.join("\n\n")
 
-      const otherRoots = roots.filter((r) => r && r.id && r.id !== threadId).slice(-8)
+      const allOtherRoots = roots.filter((r) => r && r.id && r.id !== threadId && !isTransientFailureComment(r))
       const discussionLines = []
       if (threadComments.length > 0) {
         const formatted = threadComments.map(formatCommentEntry).filter(Boolean)
         if (formatted.length > 0) discussionLines.push(`当前讨论串：\n${formatted.join("\n")}`)
       }
 
-      // Best-effort expansion of at most 1 explicitly referenced sibling thread.
-      const refSearchCorpus = [rawPrompt, ...threadComments.slice(-3).map((c) => c?.content || "")].join("\n")
-      let referencedRoot = null
-      for (const m of refSearchCorpus.matchAll(/(?:线程|thread)\s*([0-9a-f]{8}(?:-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?)/gi)) {
-        const prefix = m[1].toLowerCase()
-        const matched = otherRoots.find((r) => String(r.id).toLowerCase().startsWith(prefix))
-        if (matched) {
-          referencedRoot = matched
-          break
+      const cleanedTrigger = stripPlatformNoise(rawPrompt)
+      const triggerBody = extractTriggerCommentBody(cleanedTrigger)
+      const latestThreadComment = threadComments.length > 0 ? threadComments[threadComments.length - 1] : null
+
+      // Best-effort expansion of up to 2 explicitly referenced sibling threads (or latest prior root for fresh reviews).
+      const refSearchCorpus = [
+        triggerBody || cleanedTrigger,
+        ...threadComments.slice(-3).map((c) => c?.content || ""),
+      ].join("\n")
+      const referencedRoots = []
+      const seenRefRootIds = new Set()
+      const refPatterns = [
+        /(?:线程|thread|评论|comment|决策卡|卡|card|#)\s*([0-9a-f]{8}(?:-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?)/gi,
+        /[（(\[]\s*([0-9a-f]{8}(?:-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?)\b/gi,
+      ]
+      for (const re of refPatterns) {
+        for (const m of refSearchCorpus.matchAll(re)) {
+          if (referencedRoots.length >= 2) break
+          const prefix = m[1].toLowerCase()
+          const matched = allOtherRoots.find((r) => String(r.id).toLowerCase().startsWith(prefix))
+          if (matched && !seenRefRootIds.has(matched.id)) {
+            seenRefRootIds.add(matched.id)
+            referencedRoots.push(matched)
+          }
         }
+        if (referencedRoots.length >= 2) break
       }
-      if (referencedRoot) {
-        const refThreadRaw = await tryReadJson(
-          ["issue", "comment", "list", issueId, "--thread", referencedRoot.id, "--tail", "10", "--compact", "--output", "json"],
-          cwd,
-          `comment list referenced thread ${referencedRoot.id}`,
-        )
-        const refComments = Array.isArray(refThreadRaw) ? refThreadRaw : []
-        const formattedRef = refComments.map(formatCommentEntry).filter(Boolean)
-        if (formattedRef.length > 0) {
-          discussionLines.push(`关联引用讨论串（${String(referencedRoot.id).slice(0, 8)}）：\n${formattedRef.join("\n")}`)
+
+      const referencesPriorArtifact = /\b(?:SPEC|REVIEW|OUTLINE|v\d+)\b|上一版|前版|20\d{2}-\d{2}-\d{2}T\d{2}:\d{2}/i.test(
+        [triggerBody || cleanedTrigger, latestThreadComment?.content || ""].join("\n"),
+      )
+      if (threadComments.length <= 1 && referencesPriorArtifact && referencedRoots.length < 2) {
+        for (let i = allOtherRoots.length - 1; i >= 0 && referencedRoots.length < 2; i--) {
+          const candidate = allOtherRoots[i]
+          if (!seenRefRootIds.has(candidate.id)) {
+            seenRefRootIds.add(candidate.id)
+            referencedRoots.push(candidate)
+          }
         }
       }
 
-      const summaryRoots = otherRoots.filter((r) => !referencedRoot || r.id !== referencedRoot.id)
+      if (referencedRoots.length > 0) {
+        const refResults = await Promise.all(
+          referencedRoots.map((root) =>
+            tryReadJson(
+              ["issue", "comment", "list", issueId, "--thread", root.id, "--tail", "10", "--compact", "--output", "json"],
+              cwd,
+              `comment list referenced thread ${root.id}`,
+            ),
+          ),
+        )
+        for (let i = 0; i < referencedRoots.length; i++) {
+          const root = referencedRoots[i]
+          const refRaw = Array.isArray(refResults[i]) ? refResults[i] : []
+          const refComments = refRaw.filter((c) => !isTransientFailureComment(c))
+          const formattedRef = refComments.map(formatCommentEntry).filter(Boolean)
+          if (formattedRef.length > 0) {
+            discussionLines.push(`关联引用讨论串（${String(root.id).slice(0, 8)}）：\n${formattedRef.join("\n")}`)
+          }
+        }
+      }
+
+      const summaryRoots = allOtherRoots.filter((r) => !seenRefRootIds.has(r.id)).slice(-8)
       if (summaryRoots.length > 0) {
         const summary = summaryRoots.map(formatCommentEntry).filter(Boolean)
         if (summary.length > 0) discussionLines.push(`其他近期讨论摘要：\n${summary.join("\n")}`)
       }
       const discussionContent = discussionLines.join("\n\n")
 
-      const cleanedTrigger = stripPlatformNoise(rawPrompt)
-      const triggerBody = extractTriggerCommentBody(cleanedTrigger)
       const normTriggerBody = normalizeForComparison(triggerBody)
       const isDupOfThread =
         Boolean(normTriggerBody) &&
@@ -1231,8 +1285,7 @@ export function createMulticaIssueBridge({
         .join("\n\n")
 
       const availableSkills = listAvailableSkillNames(cwd, env, ctx, cfg)
-      const latestThreadComment = threadComments.length > 0 ? threadComments[threadComments.length - 1] : null
-      const triggerSkillCorpus = [rawPrompt, latestThreadComment?.content || ""].join("\n")
+      const triggerSkillCorpus = [triggerBody || cleanedTrigger, latestThreadComment?.content || ""].join("\n")
       const triggerSkills = extractReferencedSkills(triggerSkillCorpus, availableSkills, cfg)
       let selectedSkills = triggerSkills
       if (selectedSkills.length === 0) {
