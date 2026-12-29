@@ -654,15 +654,22 @@ export const MODE_SWITCH = (label) => js(`
   const atCloud = (t) => t.includes("云") && !t.includes("本地");
   const atLocal = (t) => t.includes("本地") && !t.includes("云");
   const atTarget = (el) => cloud ? atCloud(first(el)) : atLocal(first(el));
-  let b = $("[data-testid=chat_input_action_mode]");
-  if (b && !visible(b)) b = null;
-  if (!b) {
+  const findButton = () => {
+    const old = $("[data-testid=chat_input_action_mode]");
+    if (old && visible(old)) return { button: old, error: "" };
     const bar = $("[data-testid=config-action-toolbar], [class*=config-action-toolbar]") || document;
     const found = $$("button, [role=button]", bar).filter((el) => visible(el) && (atCloud(first(el)) || atLocal(first(el))));
-    if (!found.length) return "no mode button";
-    if (found.length > 1) return "ambiguous mode button";
-    b = found[0];
+    if (found.length > 1) return { button: null, error: "ambiguous mode button" };
+    return { button: found[0] || null, error: found.length ? "" : "no mode button" };
+  };
+  let b = null;
+  for (let i = 0; i < 40; i++) {
+    const res = findButton();
+    if (res.error === "ambiguous mode button") return res.error;
+    if (res.button) { b = res.button; break; }
+    if (i < 39) await wait(200);
   }
+  if (!b) return "no mode button";
   if (atTarget(b)) return "";
   press(b);
   const want = (t) => cloud ? (t.includes("在云端运行") || t.includes("云电脑")) : (t.includes("在本地电脑运行") || t.includes("本地电脑"));
@@ -813,7 +820,12 @@ export const SET_AUTH = (level) => {
 export const pickModel = (label) =>
   js(`
   const label = ${JSON.stringify(label)};
-  const b = $("[data-testid=chat_input_action_model]");
+  let b = null;
+  for (let i = 0; i < 25; i++) {
+    const cand = $("[data-testid=chat_input_action_model]");
+    if (cand && !cand.disabled && cand.getAttribute("aria-disabled") !== "true") { b = cand; break; }
+    if (i < 24) await wait(200);
+  }
   if (!b) return "no model button";
   if (b.innerText.split("\\n")[0].trim() === label) return "";
   const esc = () => document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));

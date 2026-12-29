@@ -78,11 +78,12 @@ export const ATTACH_PROJECT = (name, exact = false) =>
     const visibleWithText = withText.filter(isVisible);
     return visibleWithText[visibleWithText.length - 1] || withText[withText.length - 1] || null;
   };
+  const enabled = (e) => !e.disabled && e.getAttribute("aria-disabled") !== "true";
   const labelled = (e, label) => [e.getAttribute("title"), e.getAttribute("aria-label"), first(e)].includes(label);
-  const inComposer = () => [...box.querySelectorAll("button,[role=button]")].find((e) => labelled(e, "项目"));
+  const inComposer = () => [...box.querySelectorAll("button,[role=button]")].find((e) => enabled(e) && labelled(e, "项目"));
   const inToolbar = () => {
     const bar = $("[data-testid=config-action-toolbar], [class*=config-action-toolbar]");
-    return bar ? [...bar.querySelectorAll("button,[role=button]")].find((e) => labelled(e, "项目")) : null;
+    return bar ? [...bar.querySelectorAll("button,[role=button]")].find((e) => enabled(e) && labelled(e, "项目")) : null;
   };
   let btn = null;
   for (let i = 0; i < 25 && !btn; i++) {

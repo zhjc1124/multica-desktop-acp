@@ -258,3 +258,46 @@ test("ATTACH_PROJECT reports a composer without the button and a missing project
   const why = await fixture([box2, menu([item("other")])]).run(ATTACH_PROJECT("multica"))
   assert.equal(why, "no project multica（可选：other）")
 })
+
+test("MODE_SWITCH waits for toolbar mode button to leave aria-disabled", async () => {
+  const already = toolbarFixture("本地运行")
+  already.mode.attributes["aria-disabled"] = "true"
+  const uiAlready = fixture([already.bar, already.menu], {
+    late: (document, waits) => { if (waits === 3) already.mode.attributes["aria-disabled"] = "" },
+  })
+  assert.equal(await uiAlready.run(MODE_SWITCH("本地电脑")), "")
+  assert.equal(already.local.clicks, 0)
+
+  const switching = toolbarFixture("云端运行")
+  switching.mode.attributes["aria-disabled"] = "true"
+  const uiSwitch = fixture([switching.bar, switching.menu], {
+    late: (document, waits) => { if (waits === 3) switching.mode.attributes["aria-disabled"] = "" },
+  })
+  assert.equal(await uiSwitch.run(MODE_SWITCH("本地电脑")), "")
+  assert.equal(switching.mode.innerText, "本地运行")
+  assert.equal(switching.local.clicks, 1)
+})
+
+test("ATTACH_PROJECT waits for 项目 button to leave aria-disabled", async () => {
+  const project = button("项目", { "aria-label": "项目", "aria-disabled": "true" })
+  const target = item("multica")
+  target.onClick = () => { project.innerText = "multica" }
+  const bar = el({ "data-testid": "config-action-toolbar" }, "", [button("本地运行", { "aria-label": "本地运行" }), project])
+  const box = el({ "data-testid": "chat_input" }, "", [bar])
+  const ui = fixture([box, menu([target])], {
+    late: (document, waits) => { if (waits === 3) project.attributes["aria-disabled"] = "" },
+  })
+  assert.equal(await ui.run(ATTACH_PROJECT("multica")), "")
+  assert.equal(target.clicks, 1)
+})
+
+test("pickModel waits for late chat_input_action_model button", async () => {
+  const { button: modelBtn, rows, children } = modelMenu(["均衡", "GLM 5.4"])
+  rows[0].onClick = () => { modelBtn.innerText = "均衡" }
+  const ui = fixture(children.slice(1), {
+    late: (document, waits) => { if (waits === 3) document.children.unshift(modelBtn) },
+  })
+  assert.equal(await ui.run(pickModel("均衡")), "")
+  assert.equal(modelBtn.innerText, "均衡")
+  assert.equal(rows[0].clicks, 1)
+})
