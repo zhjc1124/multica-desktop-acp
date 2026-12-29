@@ -25,7 +25,7 @@ flowchart TD
     R --> H["通用 Desktop Agent Harness (harness/desktop-harness.mjs)"]
     H --> H1["任务队列 (maxConcurrency=1)"]
     H --> H2["跨进程会话复用 (chat_session_id / issue_id)"]
-    H --> H3["超时取消与恢复"]
+    H --> H3["空闲检测、取消与恢复"]
     H --> H4["流式结果回传"]
 
     H --> X["Doubao Driver (harness/drivers/doubao-driver.mjs)"]
@@ -138,7 +138,7 @@ multica-desktop-acp/
 ├── adapters/multica/                 # Multica 协议适配层（清洗、知识库/Skill 预取、工单闭环）
 ├── harness/
 │   ├── acp-runtime.mjs               # ACP v1 stdio 入口（--driver, --adapter）
-│   ├── desktop-harness.mjs           # 通用单实例桌面 Harness（队列、超时、回传）
+│   ├── desktop-harness.mjs           # 通用单实例桌面 Harness（队列、空闲检测、回传）
 │   └── drivers/                      # Doubao（CDP）与 Gemini（UIA）驱动
 ├── desktop_isolation/win32.py        # Win32 不可见隔离桌面启动与检查器
 ├── components/

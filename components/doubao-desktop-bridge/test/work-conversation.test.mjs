@@ -91,11 +91,11 @@ for (const mode of ["local", "cloud"]) {
     t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }))
     const { page, calls, route } = conversationPage(t)
     const run = async (text, workId) => {
-      const db = new Doubao({ app: { dataDir }, poll: 1, total: 1000 })
+      const db = new Doubao({ app: { dataDir }, poll: 1 })
       db.connect = async () => page
       db.modelList = () => ({ auto: { label: "自动" } })
       db.stale = () => false
-      const options = { workScope: [mode, workId], poll: 1, total: 1000, sendTimeout: 500 }
+      const options = { workScope: [mode, workId], poll: 1, sendTimeout: 500 }
       return mode === "local" ? askLocalProject(db, text, options) : db.ask(text, options)
     }
     assert.equal((await run("first", "DEMO-12")).text, "first")
@@ -108,9 +108,9 @@ for (const mode of ["local", "cloud"]) {
     const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "work-conversation-"))
     t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }))
     const { page, route, state } = conversationPage(t)
-    const options = () => ({ workScope: [mode, "DEMO-12"], poll: 1, total: 5000, sendTimeout: 300 })
+    const options = () => ({ workScope: [mode, "DEMO-12"], poll: 1, sendTimeout: 300 })
     const makeDb = () => {
-      const db = new Doubao({ app: { dataDir }, poll: 1, total: 5000 })
+      const db = new Doubao({ app: { dataDir }, poll: 1 })
       db.connect = async () => page
       db.modelList = () => ({ auto: { label: "自动" } })
       db.stale = () => false
@@ -177,13 +177,13 @@ for (const model of ["auto", "AUTO", "自动"]) {
 
   test(`cloud: an explicit ${model} is still picked when the live list has it`, async (t) => {
     const { page, picked } = conversationPage(t)
-    const db = new Doubao({ app: { dataDir: emptyCache(t) }, poll: 1, total: 1000 })
+    const db = new Doubao({ app: { dataDir: emptyCache(t) }, poll: 1 })
     db.connect = async () => page
     db.table = { auto: { label: "自动" } }
     db.stale = () => false
     db.discover = async () => { db.table = { auto: { label: "自动" }, "glm-5.4": { label: "GLM 5.4" } }; db.liveVerified = true }
 
-    const reply = await db.ask("hi", { model, poll: 1, total: 1000 })
+    const reply = await db.ask("hi", { model, poll: 1 })
     assert.equal(reply.text, "hi")
     assert.deepEqual(picked, ["自动"])
   })
@@ -203,13 +203,13 @@ test("cloud: a failed live read for an explicit 自动 is not papered over with 
 
 test("cold start without a model picks glm-5.4, not the cached 自动", async (t) => {
   const { page, picked } = conversationPage(t, { models: ["GLM 5.4", "自动"] })
-  const db = new Doubao({ app: { dataDir: emptyCache(t) }, poll: 1, total: 1000 })
+  const db = new Doubao({ app: { dataDir: emptyCache(t) }, poll: 1 })
   db.connect = async () => page
   db.table = { auto: { label: "自动" }, "doubao-2.1-pro": { label: "豆包 2.1 Pro" } }
   db.tableAt = 0
   db.discover = async () => { db.table = { auto: { label: "自动" }, "glm-5.4": { label: "GLM 5.4" } }; db.liveVerified = true }
 
-  assert.equal((await db.ask("hi", { poll: 1, total: 1000 })).text, "hi")
+  assert.equal((await db.ask("hi", { poll: 1 })).text, "hi")
   assert.deepEqual(picked, ["GLM 5.4"])
 })
 
@@ -394,11 +394,11 @@ test("AC-5: a resumed work on a pooled page starts no new task and releases the 
   const released = []
   const handle = { page, lease: { targetId: "t2", isPrimary: false }, degraded: false, release: async (o) => { released.push(o.conversationId) } }
   const asked = []
-  const db = new Doubao({ app: { dataDir }, poll: 1, total: 1000, concurrency: 2, pagePool: { acquire: async (o) => { asked.push(o); return handle } } })
+  const db = new Doubao({ app: { dataDir }, poll: 1, concurrency: 2, pagePool: { acquire: async (o) => { asked.push(o); return handle } } })
   db.app.start = async () => 37055
   db.modelList = () => ({ auto: { label: "自动" } })
   db.stale = () => false
-  assert.equal((await db.ask("first", { workScope: ["cloud", "DEMO-57"], poll: 1, total: 1000, sendTimeout: 500 })).text, "first")
+  assert.equal((await db.ask("first", { workScope: ["cloud", "DEMO-57"], poll: 1, sendTimeout: 500 })).text, "first")
   assert.deepEqual(calls, ["new", [expectRoute(1), "first"]])
   assert.deepEqual(released, ["1"], "the page is handed back with the conversation it shows")
   assert.equal(asked.length, 1)
@@ -438,9 +438,73 @@ test("cloud: resumed turn accepts send when virtualized list shrinks sends count
   db.connect = async () => page
   db.modelList = () => ({ auto: { label: "自动" } })
   db.stale = () => false
-  const out = await db.ask("third", { workScope: scope, poll: 5, total: 5000, sendTimeout: 300 })
+  const out = await db.ask("third", { workScope: scope, poll: 5, sendTimeout: 300 })
   assert.equal(out.text, "ok-virt")
   assert.equal(stops, 0)
+})
+
+test("cloud: no fixed total cap; a long progressing turn ignores legacy total and finishes", async (t) => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "work-conversation-"))
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }))
+  let reads = 0
+  const page = {
+    async call() {},
+    async eval(source) {
+      if (source === STATE) return { url: "chrome://doubaowork-chat/chat/1", signedIn: true, input: true }
+      if (source === NEW_TASK) return ""
+      if (source === CLOUD) return ""
+      if (source === pickModel("自动")) return ""
+      if (source === READ_AUTH) return { uiPermit: "auto", storedPermit: "auto" }
+      if (source === PERMIT(PERMIT_LABELS.auto)) return { ok: true }
+      if (source === fill("long")) return 4
+      if (source === SEND_COUNT) return 0
+      if (source === SEND) return true
+      if (source === READ_CONFIRM) return null
+      if (source === READ) {
+        reads += 1
+        return reads < 4
+          ? { sends: 1, reply: true, finished: false, busy: true, text: `step ${reads}` }
+          : { sends: 1, reply: true, finished: true, busy: false, text: "long done", reason: "succeed" }
+      }
+      throw new Error("unexpected page expression")
+    },
+  }
+  const db = new Doubao({ app: { dataDir }, poll: 5, total: 1 })
+  db.connect = async () => page
+  db.modelList = () => ({ auto: { label: "自动" } })
+  db.stale = () => false
+  const out = await db.ask("long", { poll: 5, total: 1, sendTimeout: 300 })
+  assert.equal(out.text, "long done")
+})
+
+test("cloud: idle watchdog still aborts a stalled reply", async (t) => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "work-conversation-"))
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }))
+  const page = {
+    async call() {},
+    async eval(source) {
+      if (source === STATE) return { url: "chrome://doubaowork-chat/chat/1", signedIn: true, input: true }
+      if (source === NEW_TASK) return ""
+      if (source === CLOUD) return ""
+      if (source === pickModel("自动")) return ""
+      if (source === READ_AUTH) return { uiPermit: "auto", storedPermit: "auto" }
+      if (source === PERMIT(PERMIT_LABELS.auto)) return { ok: true }
+      if (source === fill("stall")) return 5
+      if (source === SEND_COUNT) return 0
+      if (source === SEND) return true
+      if (source === READ_CONFIRM) return null
+      if (source === READ) return { sends: 1, reply: true, finished: false, busy: false, text: "partial" }
+      throw new Error("unexpected page expression")
+    },
+  }
+  const db = new Doubao({ app: { dataDir }, poll: 5, idle: 40 })
+  db.connect = async () => page
+  db.modelList = () => ({ auto: { label: "自动" } })
+  db.stale = () => false
+  await assert.rejects(db.ask("stall", { poll: 5, sendTimeout: 300 }), {
+    code: "doubao_timeout",
+    message: /回复停了/,
+  })
 })
 
 test("readAfter falls back to numeric BigInt comparison when previous message is virtualized out of DOM", () => {

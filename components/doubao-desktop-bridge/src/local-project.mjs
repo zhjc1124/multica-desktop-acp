@@ -194,9 +194,9 @@ export async function askLocalProject(db, prompt, {
   signal,
   onUpdate = () => {},
   poll = 150,
-  // 不传时用 runLocked 的默认值（idle 10 分钟 / total 30 分钟 / sendTimeout 30 秒）。
+  // 不传时用 runLocked 的默认值（idle 10 分钟 / sendTimeout 30 秒）。
+  // 不设固定总时长上限：长任务靠 busy 判活持续运行，随时可手动取消。
   idle,
-  total,
   sendTimeout,
   // true：项目绑定失败不阻塞（沿用豆包默认项目）；默认失败即失败，
   // 避免本地模式把文件写进错误的项目文件夹。DOUBAO_PROJECT_LENIENT=1 同义。
@@ -204,18 +204,17 @@ export async function askLocalProject(db, prompt, {
 } = {}) {
   signal?.throwIfAborted()
   // 跨进程锁：DoubaoCode/DoubaoDoc 等多个智能体共享一个豆包窗口，
-  // 并发驱动会互相踩（抢同一个「项目」下拉）。这里全局互斥，后来的排队等锁。
-  // 等锁上限 = 任务总时长 + 15 分钟余量：前一个任务合法跑满 total 时，排队者不应先超时。
+  // 并发驱动会互相踩（抢同一个「项目」下拉）。这里全局互斥，后来的排队等锁，
+  // 不设固定等待上限，直到持有者释放或调用方取消（signal abort）。
   // 不同的工作（workScope）在并发模式下各持一把工作锁（同一对话不会被两个进程
   // 同时驱动），不同工作可以并行；无作用域或串行模式仍用全局锁。
-  const totalMs = total ?? 1800000
   const parallel = db.parallel && !!workScope
   const lock = parallel
-    ? makeWorkLock(db.app.dataDir, JSON.stringify(workScope), { totalMs })
+    ? makeWorkLock(db.app.dataDir, JSON.stringify(workScope))
     : makeLock(db.app?.dataDir || os.tmpdir())
-  await lock.acquire({ signal, timeoutMs: totalMs + 900000 })
+  await lock.acquire({ signal })
   try {
-    return await runLocked(db, prompt, { project, workScope, onResumeMissing, exactProject, model, effort, permit, confirmPolicy, log, signal, onUpdate, poll, idle, total, sendTimeout, lenient, primaryOnly: !localParallel() })
+    return await runLocked(db, prompt, { project, workScope, onResumeMissing, exactProject, model, effort, permit, confirmPolicy, log, signal, onUpdate, poll, idle, sendTimeout, lenient, primaryOnly: !localParallel() })
   } finally {
     lock.release()
   }
@@ -239,14 +238,11 @@ async function waitSignedInPage(page, signal, { maxMs = 60000, pollMs = 400 } = 
 // runLocked borrows the page for the turn (the one window, or a page of the
 // pool when local work may run in parallel) and hands it back afterwards.
 async function runLocked(db, prompt, options) {
-  const { signal, workScope, primaryOnly = false, total = 1800000 } = options
+  const { signal, workScope, primaryOnly = false } = options
   let borrowed
   if (db.borrow) {
-    // 等待上限由 borrow（页面池）自己控制：默认串行模式下本地任务排队等主窗口
-    // 可能合法地超过 30 秒（前一个任务跑满 total），外层 race 会先把请求判死，
-    // 且不会取消后台的 acquire，等主窗口空闲时它仍会拿到租约却无人释放。
-    // 与 doubao.mjs 的 ask 一致：上限 = 任务总时长 + 15 分钟余量。
-    borrowed = await db.borrow(signal, { workScope, primaryOnly, timeoutMs: total + 900000 })
+    // 等待页面没有固定上限：排队直到拿到页面或调用方取消（signal abort）。
+    borrowed = await db.borrow(signal, { workScope, primaryOnly })
     if (!borrowed?.page) borrowed = { page: borrowed, lease: null, degraded: false, release: async () => {} }
   } else {
     // a db without the pool (an older adapter) gives its one page through
@@ -295,7 +291,6 @@ async function runOnPage(db, page, borrowed, prompt, {
   onUpdate = () => {},
   poll = 150,
   idle = 600000,   // 10 分钟无新文本才判停（豆包内部限流下 Kimi/GLM 思考几分钟很正常）
-  total = 1800000, // 30 分钟总上限（重任务 + 限流排队）
   sendTimeout = 30000, // 发送后 30 秒仍未见条数上涨 = 消息没有发出
   lenient = false,
 } = {}) {
@@ -413,7 +408,6 @@ async function runOnPage(db, page, borrowed, prompt, {
   try {
     for (let sent = false; ; ) {
       await sleep(poll, signal)
-      if (Date.now() - start > total) throw new DoubaoError(`超过 ${Math.round(total / 60000)} 分钟`, "doubao_timeout", { status: 504 })
       const r = await page.eval(previous ? readAfter(previous) : READ)
       for (const a of r.acts || []) acts.add(a)
       if (!sent) {

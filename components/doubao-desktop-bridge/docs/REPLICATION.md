@@ -37,7 +37,7 @@
 > 2. `#ask`/`askLocalProject` 对模型表里没有的模型**报错**（刷新菜单后仍没有 → `doubao_model`），不再静默降级「自动」；
 > 3. 本地模式项目绑定失败**报错**（`doubao_project`），不再静默落默认目录（`DOUBAO_PROJECT_LENIENT=1` 恢复旧行为）；
 > 4. 本地模式补齐 `spentNotice` 额度耗尽检测（对齐云端 429）；
-> 5. 锁：内容 `{pid, at}`、60s mtime 心跳（挂死 5 分钟可抢）、release 校验归属、等锁上限 = total + 15 分钟；
+> 5. 锁：内容 `{pid, at}`、60s mtime 心跳（挂死 5 分钟可抢）、release 校验归属；不设固定总上限（后续已取消 total，等锁/运行按持有者释放、idle 判活或调用方取消结束）；
 > 6. 准备阶段瞬时 UI 失败 reload 重试一次；
 > 7. ACP：排队中可取消、改写文本最终全文补发、effort/permit 作为 configOptions、版本号取自 package.json、优雅退出（stdin close 先 STOP 再退出）；
 > 8. HTTP 服务：Bearer token 鉴权、abort 改挂 `res.on("close")`、local 端点模型校验 + promptTokens；

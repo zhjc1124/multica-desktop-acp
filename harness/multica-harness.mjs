@@ -4,13 +4,11 @@ import { readFile } from "node:fs/promises"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
 
-const TIMEOUT_MS = 30 * 60 * 1000
-
 function error(message, code) {
   return Object.assign(new Error(message), { code })
 }
 
-export function runProviderAcp({ command, args = [], prompt, cwd, model, effort, spawnImpl = spawn, timeoutMs = TIMEOUT_MS }) {
+export function runProviderAcp({ command, args = [], prompt, cwd, model, effort, spawnImpl = spawn, timeoutMs = 0 }) {
   if (!command || typeof prompt !== "string" || !prompt.trim()) return Promise.reject(error("Provider command and non-empty prompt are required.", "provider_input_invalid"))
   return new Promise((resolve, reject) => {
     const child = spawnImpl(command, args, { cwd: cwd || process.cwd(), windowsHide: true, shell: false, stdio: ["pipe", "pipe", "pipe"] })
@@ -21,12 +19,12 @@ export function runProviderAcp({ command, args = [], prompt, cwd, model, effort,
     let buffer = ""
     let stderr = ""
     let settled = false
-    const timer = setTimeout(() => finish(error("Provider ACP timed out.", "provider_timeout")), timeoutMs)
+    const timer = timeoutMs > 0 ? setTimeout(() => finish(error("Provider ACP timed out.", "provider_timeout")), timeoutMs) : null
 
     function finish(cause, result) {
       if (settled) return
       settled = true
-      clearTimeout(timer)
+      if (timer) clearTimeout(timer)
       child.stdin.end()
       if (cause) reject(cause)
       else resolve(result)

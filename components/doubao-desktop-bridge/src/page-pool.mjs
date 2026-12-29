@@ -59,7 +59,7 @@ export function createPagePool(dataDir, {
   createTimeoutMs = 30000,
   pollMs = 1000,
   poolLockMs = 30000,
-  waitMs = 45 * 60 * 1000,
+  waitMs = 0,
   targetsImpl = targets,
   openByIdImpl = Page.openById,
   browserCallImpl = browserCall,
@@ -215,7 +215,8 @@ export function createPagePool(dataDir, {
     // strictly serial path). The pool lock is held only while the leases are
     // reconciled and the page is marked busy — never while the turn runs.
     async acquire({ port, workKey = "", conversationId = "", primaryOnly = false, timeoutMs = waitMs, signal, lockTimeoutMs = poolLockMs } = {}) {
-      const until = now() + timeoutMs
+      // timeoutMs <= 0 waits until a page is free or signal aborts.
+      const until = Number.isFinite(timeoutMs) && timeoutMs > 0 ? now() + timeoutMs : Infinity
       let degraded = false
       let createFailed = false
       for (;;) {

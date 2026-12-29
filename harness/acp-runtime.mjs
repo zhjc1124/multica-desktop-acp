@@ -21,7 +21,9 @@ export function parseRuntimeArgs(argv = []) {
   let project = ""
   let permit = ""
   let defaultFolder = ""
-  let timeoutMs = 30 * 60 * 1000
+  // No fixed total deadline by default: long but progressing turns rely on the
+  // driver idle watchdog and manual cancel. --timeout-ms > 0 opts into a cap.
+  let timeoutMs = 0
   let concurrency = 1
   let maxFiveHourPercent = null
   let maxWeeklyPercent = null
@@ -49,7 +51,7 @@ export function parseRuntimeArgs(argv = []) {
       quotaPauseFile = next() || ""
     } else if (token === "--timeout-ms") {
       const n = Number(next())
-      if (Number.isFinite(n) && n > 0) timeoutMs = n
+      if (Number.isFinite(n) && n >= 0) timeoutMs = n
     } else if (token === "--concurrency") {
       const n = Number(next())
       if (Number.isInteger(n) && n >= 1 && n <= 4) concurrency = n
@@ -172,7 +174,7 @@ async function main() {
     harness.shutdown().finally(() => process.exit(0))
   })
 
-  log(`ready driver=${options.driver} concurrency=${options.concurrency} timeoutMs=${options.timeoutMs}`)
+  log(`ready driver=${options.driver} concurrency=${options.concurrency} timeoutMs=${options.timeoutMs > 0 ? options.timeoutMs : "disabled"}`)
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(new URL(import.meta.url))) {

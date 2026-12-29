@@ -157,10 +157,11 @@ export function createTaskManager({ maxConcurrency = 1 } = {}) {
 }
 
 /**
- * 超时与恢复: wraps an async turn with configurable deadline, abort propagation, and driver cancel hook.
+ * 超时与恢复: wraps an async turn with optional deadline (0 = no fixed cap),
+ * abort propagation, and driver cancel hook.
  */
 export async function runWithTimeoutAndRecovery({
-  timeoutMs = 30 * 60 * 1000,
+  timeoutMs = 0,
   signal,
   onTimeout,
   execute,
@@ -240,7 +241,7 @@ export function createDesktopHarness({
   log = () => {},
   info = { name: "multica-desktop-acp", version: "0.2.0" },
   maxConcurrency = 1,
-  timeoutMs = 30 * 60 * 1000,
+  timeoutMs = 0,
   requireExistingCwd = false,
   requireAbsoluteCwd = false,
   sanitizeMulticaCli = false,

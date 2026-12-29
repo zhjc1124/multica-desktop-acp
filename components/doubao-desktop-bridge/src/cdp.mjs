@@ -560,7 +560,7 @@ export class Page {
     return new Promise((resolve, reject) => {
       const id = ++this.id
       // 每次 CDP 调用都有超时：渲染进程卡死时不能让整个 turn 挂死
-      // （轮询循环里的 idle/total 兜底都依赖 eval 能返回）。
+      // （轮询循环里的 idle 兜底依赖 eval 能返回）。
       const timer = setTimeout(() => {
         this.pending.delete(id)
         reject(Error(`${method}: CDP 调用超时（> ${Math.round(timeoutMs / 1000)}s）`))

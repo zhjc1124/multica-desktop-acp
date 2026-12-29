@@ -32,7 +32,7 @@ function fixture(t, { permit = "full", uiPermit = permit, storedPermit = permit,
       throw new Error("unexpected page expression")
     } }),
   }
-  return { calls, logs, run: (confirmPolicy) => askLocalProject(db, prompt, { permit, confirmPolicy, log: (message) => logs.push(message), poll: 1, total: 5000 }) }
+  return { calls, logs, run: (confirmPolicy) => askLocalProject(db, prompt, { permit, confirmPolicy, log: (message) => logs.push(message), poll: 1 }) }
 }
 
 for (const [permit, uiPermit, storedPermit, reason] of [
@@ -78,7 +78,7 @@ test("manual waits without clicks and logs each card once", async (t) => {
 // test's control: `attach` answers each ATTACH_PROJECT read, `states` the
 // successive STATE reads (a cold window answers signedIn without its editor
 // first).
-function flowFixture(t, { attach = () => "", selectAny = () => "no project row multica", states = [{ signedIn: true, input: true }] } = {}) {
+function flowFixture(t, { attach = () => "", selectAny = () => "no project row multica", states = [{ signedIn: true, input: true }], read = () => ({ sends: 1, reply: true, finished: true, text: "done", mode: "本地运行" }) } = {}) {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "local-project-test-"))
   t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }))
   const calls = []
@@ -105,7 +105,7 @@ function flowFixture(t, { attach = () => "", selectAny = () => "no project row m
       if (source === SEND) return true
       if (source === READ_CONFIRM) return null
       if (source === STOP) return ""
-      if (source === READ || source === readAfter()) return { sends: 1, reply: true, finished: true, text: "done", mode: "本地运行" }
+      if (source === READ || source === readAfter()) return read()
       throw new Error("unexpected page expression")
     },
   }
@@ -120,7 +120,7 @@ function flowFixture(t, { attach = () => "", selectAny = () => "no project row m
 
 test("prepare switches to local mode before it binds the project", async (t) => {
   const { calls, db } = flowFixture(t)
-  assert.equal((await askLocalProject(db, prompt, { project: "multica", permit: "full", poll: 1, total: 5000 })).text, "done")
+  assert.equal((await askLocalProject(db, prompt, { project: "multica", permit: "full", poll: 1 })).text, "done")
   const at = (source) => calls.indexOf(source)
   assert.ok(at(NEW_TASK) >= 0)
   assert.ok(at(NEW_TASK) < at(LOCAL), "NEW_TASK before LOCAL")
@@ -131,7 +131,7 @@ test("prepare switches to local mode before it binds the project", async (t) => 
 
 test("a project the list doesn't have is doubao_project, with no reload and no send", async (t) => {
   const { calls, db, reloads } = flowFixture(t, { attach: () => "no project multica（可选：other）" })
-  await assert.rejects(askLocalProject(db, prompt, { project: "multica", poll: 1, total: 5000 }), { code: "doubao_project" })
+  await assert.rejects(askLocalProject(db, prompt, { project: "multica", poll: 1 }), { code: "doubao_project" })
   assert.equal(reloads(), 0)
   assert.equal(calls.includes(SEND), false)
 })
@@ -139,7 +139,7 @@ test("a project the list doesn't have is doubao_project, with no reload and no s
 test("a composer whose 项目 button hasn't rendered yet is retried after one reload", async (t) => {
   let attempt = 0
   const { db, reloads } = flowFixture(t, { attach: () => (++attempt === 1 ? "no 项目 button in composer" : "") })
-  assert.equal((await askLocalProject(db, prompt, { project: "multica", permit: "full", poll: 1, total: 5000 })).text, "done")
+  assert.equal((await askLocalProject(db, prompt, { project: "multica", permit: "full", poll: 1 })).text, "done")
   assert.equal(reloads(), 1)
   assert.equal(attempt, 2)
 })
@@ -149,7 +149,7 @@ test("fallback SELECT_PROJECT_ANY success clears primary attachProject error and
     attach: () => "no project multica（可选：、、、、）",
     selectAny: () => "",
   })
-  assert.equal((await askLocalProject(db, prompt, { project: "multica", permit: "full", poll: 1, total: 5000 })).text, "done")
+  assert.equal((await askLocalProject(db, prompt, { project: "multica", permit: "full", poll: 1 })).text, "done")
   assert.equal(reloads(), 0)
   assert.equal(calls.includes(SEND), true)
 })
@@ -160,7 +160,7 @@ test("empty project menu options trigger one reload and recover on retry", async
     attach: () => (++attempt === 1 ? "no project multica（可选：、、、、）" : ""),
     selectAny: () => "no project row multica",
   })
-  assert.equal((await askLocalProject(db, prompt, { project: "multica", permit: "full", poll: 1, total: 5000 })).text, "done")
+  assert.equal((await askLocalProject(db, prompt, { project: "multica", permit: "full", poll: 1 })).text, "done")
   assert.equal(reloads(), 1)
   assert.equal(attempt, 2)
 })
@@ -171,7 +171,7 @@ test("persistent empty project menu options fail as doubao_ui after reload witho
     selectAny: () => "no project row multica",
   })
   await assert.rejects(
-    askLocalProject(db, prompt, { project: "multica", permit: "full", poll: 1, total: 5000 }),
+    askLocalProject(db, prompt, { project: "multica", permit: "full", poll: 1 }),
     { code: "doubao_ui" },
   )
   assert.equal(reloads(), 1)
@@ -182,7 +182,7 @@ test("a cold window is waited for until signedIn && input", async (t) => {
   const { calls, db } = flowFixture(t, {
     states: [{ signedIn: true, input: false }, { signedIn: true, input: true }],
   })
-  assert.equal((await askLocalProject(db, prompt, { project: "multica", permit: "full", poll: 1, total: 5000 })).text, "done")
+  assert.equal((await askLocalProject(db, prompt, { project: "multica", permit: "full", poll: 1 })).text, "done")
   // two readiness reads, then ensureFreshTask reads the page once before NEW_TASK
   assert.equal(calls.filter((source) => source === STATE).length, 3)
   assert.ok(calls.indexOf(NEW_TASK) > 1, "the task is only started after the page is ready")
@@ -195,7 +195,7 @@ for (const model of ["auto", "AUTO", "自动"]) {
     db.table = { auto: { label: "自动" } }
     db.stale = () => false
     db.discover = async () => { db.table = { auto: { label: "自动" }, "glm-5.4": { label: "GLM 5.4" } }; db.liveVerified = true }
-    assert.equal((await askLocalProject(db, prompt, { project: "multica", model, permit: "full", poll: 1, total: 5000 })).text, "done")
+    assert.equal((await askLocalProject(db, prompt, { project: "multica", model, permit: "full", poll: 1 })).text, "done")
     assert.ok(calls.includes(pickModel("自动")), "it selects the 自动 row")
     assert.ok(calls.includes(SEND), "it sends")
   })
@@ -205,7 +205,7 @@ for (const model of ["auto", "AUTO", "自动"]) {
     db.table = { auto: { label: "自动" } }
     db.stale = () => false
     db.discover = async () => { db.table = { "glm-5.4": { label: "GLM 5.4" } }; db.liveVerified = true }
-    await assert.rejects(askLocalProject(db, prompt, { project: "multica", model, poll: 1, total: 5000 }), {
+    await assert.rejects(askLocalProject(db, prompt, { project: "multica", model, poll: 1 }), {
       code: "doubao_model",
       message: /模型表里没有.*(auto|自动)/i,
     })
@@ -218,7 +218,7 @@ for (const model of ["auto", "AUTO", "自动"]) {
 test("exact project mode rejects a failed binding even when lenient is on", async (t) => {
   const { calls, db, reloads } = flowFixture(t, { attach: () => "no project multica（可选：other）" })
   await assert.rejects(
-    askLocalProject(db, prompt, { project: "multica", exactProject: true, lenient: true, permit: "full", poll: 1, total: 5000 }),
+    askLocalProject(db, prompt, { project: "multica", exactProject: true, lenient: true, permit: "full", poll: 1 }),
     { code: "doubao_project", message: /no project multica/ },
   )
   assert.equal(calls.includes(SEND), false)
@@ -248,7 +248,7 @@ test("AC-5/AC-2: local work on a secondary page without NEW_TASK resets the page
   Object.defineProperty(parallelDb, "parallel", { value: true })
   parallelDb.pool = pool
   Object.defineProperty(parallelDb, "concurrency", { value: 2 })
-  const out = await askLocalProject(parallelDb, prompt, { project: "multica", permit: "full", poll: 1, total: 5000, workScope: ["local", "DEMO-57", "multica"] })
+  const out = await askLocalProject(parallelDb, prompt, { project: "multica", permit: "full", poll: 1, workScope: ["local", "DEMO-57", "multica"] })
   assert.equal(out.text, "done")
   assert.equal(navigated, 1, "the page without the button is reset to the blank chat")
   assert.equal(asked.length, 1)
@@ -299,15 +299,14 @@ test("AC-1/AC-2: two local turns of different works queue for the primary window
   const parallelDb = Object.create(db)
   Object.defineProperty(parallelDb, "parallel", { value: true })
   parallelDb.borrow = pool.borrow
-  const total = 5000
   const acA = new AbortController()
   const acB = new AbortController()
-  const pa = askLocalProject(parallelDb, prompt, { project: "multica", permit: "full", poll: 1, total, workScope: scopeA, signal: acA.signal })
-  const pb = askLocalProject(parallelDb, prompt, { project: "multica", permit: "full", poll: 1, total, workScope: scopeB, signal: acB.signal })
+  const pa = askLocalProject(parallelDb, prompt, { project: "multica", permit: "full", poll: 1, workScope: scopeA, signal: acA.signal })
+  const pb = askLocalProject(parallelDb, prompt, { project: "multica", permit: "full", poll: 1, workScope: scopeB, signal: acB.signal })
   await new Promise((r) => setTimeout(r, 20))
   assert.deepEqual(pool.asked.map((a) => a.primaryOnly), [true, true], "DEFAULT_LOCAL_PARALLEL=false pins both turns to the primary window")
-  // the wait bound is the one doubao.mjs gives borrow: total + 15 min, not an outer 30s race
-  assert.deepEqual(pool.asked.map((a) => a.timeoutMs), [total + 900000, total + 900000])
+  // no fixed wait bound is passed: a queued turn waits until the holder releases or its caller aborts
+  assert.deepEqual(pool.asked.map((a) => a.timeoutMs), [undefined, undefined])
   assert.equal(pool.held, 1, "one primary lease at a time: the second turn waits for the first to release")
   const [a, b] = await Promise.all([pa, pb])
   assert.deepEqual([a.text, b.text], ["done", "done"])
@@ -323,9 +322,8 @@ test("AC-4: a queued local turn aborted by its caller never takes the primary le
   parallelDb.borrow = pool.borrow
   const acA = new AbortController()
   const acB = new AbortController()
-  const total = 5000
-  const pa = askLocalProject(parallelDb, prompt, { project: "multica", permit: "full", poll: 1, total, workScope: scopeA, signal: acA.signal })
-  const pb = askLocalProject(parallelDb, prompt, { project: "multica", permit: "full", poll: 1, total, workScope: scopeB, signal: acB.signal })
+  const pa = askLocalProject(parallelDb, prompt, { project: "multica", permit: "full", poll: 1, workScope: scopeA, signal: acA.signal })
+  const pb = askLocalProject(parallelDb, prompt, { project: "multica", permit: "full", poll: 1, workScope: scopeB, signal: acB.signal })
   await new Promise((r) => setTimeout(r, 20))
   assert.equal(pool.held, 1)
   acB.abort(new Error("caller gave up"))
@@ -375,7 +373,7 @@ test("retries SEND when first click does not increment sends and recovers", asyn
     modelList() { return this.table },
     connect: async () => page,
   }
-  const out = await askLocalProject(db, prompt, { project: "multica", permit: "full", poll: 10, sendTimeout: 1000, total: 5000 })
+  const out = await askLocalProject(db, prompt, { project: "multica", permit: "full", poll: 10, sendTimeout: 1000 })
   assert.equal(out.text, "done")
   assert.ok(sendCalls >= 2, `expected SEND retry, got ${sendCalls}`)
 })
@@ -420,7 +418,7 @@ test("does not retry SEND when page is already busy before sends increments", as
     modelList() { return this.table },
     connect: async () => page,
   }
-  const out = await askLocalProject(db, prompt, { project: "multica", permit: "full", poll: 10, sendTimeout: 1000, total: 5000 })
+  const out = await askLocalProject(db, prompt, { project: "multica", permit: "full", poll: 10, sendTimeout: 1000 })
   assert.equal(out.text, "done")
   assert.equal(sendCalls, 1)
 })
@@ -471,7 +469,6 @@ function sendTimeoutFixture(t, { diag, recoverOnReload = false } = {}) {
     permit: "full",
     poll: 10,
     sendTimeout: 120,
-    total: 5000,
     log: (msg) => logs.push(msg),
   })
   return { run, logs, reloads: () => reloads }
@@ -576,10 +573,33 @@ test("resumed turn accepts send when virtualized list shrinks sends count while 
     permit: "full",
     poll: 10,
     sendTimeout: 1000,
-    total: 5000,
   })
   assert.equal(out.text, "v2.4 done")
   assert.equal(sendCalls, 1)
   assert.equal(stopCalls, 0)
+})
+
+test("local: no fixed total cap; a long progressing turn ignores legacy total and finishes", async (t) => {
+  let reads = 0
+  const { db } = flowFixture(t, {
+    read: () => {
+      reads += 1
+      return reads < 4
+        ? { sends: 1, reply: true, finished: false, busy: true, text: `step ${reads}`, mode: "本地运行" }
+        : { sends: 1, reply: true, finished: true, busy: false, text: "long done", mode: "本地运行" }
+    },
+  })
+  const out = await askLocalProject(db, prompt, { project: "multica", permit: "full", poll: 5, total: 1 })
+  assert.equal(out.text, "long done")
+})
+
+test("local: idle watchdog still aborts a turn that makes no progress", async (t) => {
+  const { db } = flowFixture(t, {
+    read: () => ({ sends: 1, reply: true, finished: false, busy: false, text: "partial", mode: "本地运行" }),
+  })
+  await assert.rejects(
+    askLocalProject(db, prompt, { project: "multica", permit: "full", poll: 5, idle: 30 }),
+    { code: "doubao_timeout", message: /没有检测到任务运行/ },
+  )
 })
 

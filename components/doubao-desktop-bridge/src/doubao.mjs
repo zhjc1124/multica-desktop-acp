@@ -1635,7 +1635,7 @@ export class DoubaoError extends Error {
 // gives a check-in 25s. menuWindowMs/menuAttemptMs/menuGapMs bound the model
 // menu read (see readModelMenu); tests shorten them to stay in milliseconds.
 export class Doubao {
-  constructor({ app, openPage = Page.open, poll = 150, idle = 180000, total = 900000, fresh = 6 * 60 * 60 * 1000, queryWait = 15000, sendTimeout = 15000, menuWindowMs = MENU_WINDOW_MS, menuAttemptMs = MENU_ATTEMPT_MS, menuGapMs = MENU_GAP_MS, concurrency = 1, pagePool = null, channel, log = (...a) => console.error("[doubao-acp]", ...a) } = {}) {
+  constructor({ app, openPage = Page.open, poll = 150, idle = 180000, fresh = 6 * 60 * 60 * 1000, queryWait = 15000, sendTimeout = 15000, menuWindowMs = MENU_WINDOW_MS, menuAttemptMs = MENU_ATTEMPT_MS, menuGapMs = MENU_GAP_MS, concurrency = 1, pagePool = null, channel, log = (...a) => console.error("[doubao-acp]", ...a) } = {}) {
     if (!app) {
       const c = choose(process.platform, os.homedir(), fs.existsSync, systemHints, { channel })
       // 后台页面默认被 Chromium 节流（隐藏页面定时器降频），多开页面并行时
@@ -1652,7 +1652,7 @@ export class Doubao {
       })
     }
     this.app = app
-    Object.assign(this, { openPage, poll, idle, total, fresh, queryWait, sendTimeout, menuWindowMs, menuAttemptMs, menuGapMs })
+    Object.assign(this, { openPage, poll, idle, fresh, queryWait, sendTimeout, menuWindowMs, menuAttemptMs, menuGapMs })
     this.missAt = 0
     this.readAt = 0
     this.cacheFile = this.app?.dataDir ? path.join(this.app.dataDir, "models.json") : ""
@@ -1682,7 +1682,7 @@ export class Doubao {
   // window connect() gives. Otherwise it is a lease from the page pool: the
   // primary window only (primaryOnly) or any page, the one already on this
   // work's dialog first. The caller releases it when the turn is over.
-  async borrow(signal, { workScope, primaryOnly = false, timeoutMs = this.total + 900000 } = {}) {
+  async borrow(signal, { workScope, primaryOnly = false, timeoutMs = 0 } = {}) {
     if (!this.parallel) return { page: await this.connect(signal), lease: null, degraded: false, release: async () => {} }
     const port = await this.app.start({ signal })
     scheduleHideWindow(this.app?.binary)
@@ -1914,9 +1914,9 @@ export class Doubao {
   ask(prompt, opts = {}) {
     const dataDir = this.app?.dataDir || os.tmpdir()
     if (this.parallel && opts.workScope) {
-      const workLock = makeWorkLock(dataDir, JSON.stringify(opts.workScope), { totalMs: opts.total ?? this.total })
+      const workLock = makeWorkLock(dataDir, JSON.stringify(opts.workScope))
       return (async () => {
-        await workLock.acquire({ signal: opts.signal, timeoutMs: opts.lockTimeoutMs ?? (opts.total ?? this.total) + 900000 })
+        await workLock.acquire({ signal: opts.signal, timeoutMs: opts.lockTimeoutMs ?? 0 })
         try {
           return await this.#ask(prompt, opts)
         } finally {
@@ -1926,8 +1926,8 @@ export class Doubao {
     }
     const lock = makeLock(dataDir)
     const run = this.queue.then(async () => {
-      // 等锁上限 = 任务总时长 + 15 分钟余量：前一个任务合法跑满 total 时，排队者不应先超时。
-      await lock.acquire({ signal: opts.signal, timeoutMs: opts.lockTimeoutMs ?? this.total + 900000 })
+      // 等锁不设固定上限：直到前一个任务释放或调用方取消（signal abort）。
+      await lock.acquire({ signal: opts.signal, timeoutMs: opts.lockTimeoutMs ?? 0 })
       try {
         return await this.#ask(prompt, opts)
       } finally {
@@ -1963,7 +1963,7 @@ export class Doubao {
   // model's own default.
   async #ask(prompt, { model = "", effort = "", permit = "", signal, onUpdate = () => {}, images = false, workScope, onResumeMissing, sendTimeout = this.sendTimeout }) {
     signal?.throwIfAborted()
-    const borrowed = await this.borrow(signal, { workScope, timeoutMs: this.total + 900000 })
+    const borrowed = await this.borrow(signal, { workScope })
     const page = borrowed.page
     const conversation = workConversation(this, workScope, {
       onResumeMissing,
@@ -2102,7 +2102,6 @@ export class Doubao {
         return r
       }
       if (Date.now() - changed > this.idle) throw new DoubaoError(`豆包的回复停了 ${Math.round(this.idle / 60000)} 分钟。`, "doubao_timeout", { status: 504 })
-      if (Date.now() - start > this.total) throw new DoubaoError(`豆包的回复超过了 ${Math.round(this.total / 60000)} 分钟。`, "doubao_timeout", { status: 504 })
     }
   }
 }

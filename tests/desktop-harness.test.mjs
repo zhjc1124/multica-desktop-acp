@@ -46,6 +46,8 @@ test("parseRuntimeArgs accepts hermes-style positional acp argument and flags", 
   assert.equal(parsed.timeoutMs, 5000)
   const rawAcp = parseRuntimeArgs(["--driver", "gemini", "--adapter", "none"])
   assert.equal(rawAcp.adapter, "none")
+  assert.equal(rawAcp.timeoutMs, 0, "no fixed total deadline by default")
+  assert.equal(parseRuntimeArgs(["--driver", "doubao", "--timeout-ms", "0"]).timeoutMs, 0)
   assert.equal(parsed.concurrency, 1)
   assert.deepEqual(parsed.passthrough, [])
 })

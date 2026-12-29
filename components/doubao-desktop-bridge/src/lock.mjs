@@ -54,9 +54,10 @@ export function makeLock(dir, name = "run.lock", { kill = (pid, sig) => process.
   let held = false
   let heart = null
   return {
-    async acquire({ timeoutMs = 900000, pollMs = 1500, signal } = {}) {
+    // timeoutMs <= 0 waits until the holder releases or signal aborts.
+    async acquire({ timeoutMs = 0, pollMs = 1500, signal } = {}) {
       if (held) return // 本进程内已持有（queue 已串行，不需要重入）
-      const until = Date.now() + timeoutMs
+      const until = Number.isFinite(timeoutMs) && timeoutMs > 0 ? Date.now() + timeoutMs : Infinity
       for (;;) {
         try {
           const fd = fs.openSync(file, "wx") // 独占创建 = 抢锁
@@ -108,14 +109,11 @@ export function makePoolLock(dataDir, { kill = (pid, sig) => process.kill(pid, s
 // makeWorkLock is the per-work lock: <dataDir>/locks/work-<key>.lock, where key
 // is the hash of scopeKey (a work scope or its key). Two processes on different
 // works hold different files and run at once; two on the same work queue, so a
-// dialog is never driven twice. The default wait is totalMs (a task's own
-// limit) plus 15 minutes, like the run lock.
-export function makeWorkLock(dataDir, scopeKey, { kill = (pid, sig) => process.kill(pid, sig), totalMs = 900000, mkdir = (dir) => fs.mkdirSync(dir, { recursive: true, mode: 0o700 }) } = {}) {
+// dialog is never driven twice. Waiting has no fixed deadline: it ends when the
+// holder releases or the caller's signal is aborted.
+export function makeWorkLock(dataDir, scopeKey, { kill = (pid, sig) => process.kill(pid, sig), mkdir = (dir) => fs.mkdirSync(dir, { recursive: true, mode: 0o700 }) } = {}) {
   const directory = path.join(dataDir, "locks")
   try { mkdir(directory) } catch {}
   const key = createHash("sha256").update(String(scopeKey ?? "")).digest("hex")
-  const lock = makeLock(directory, `work-${key}.lock`, { kill })
-  const acquire = lock.acquire.bind(lock)
-  lock.acquire = (options = {}) => acquire({ timeoutMs: totalMs + 900000, ...options })
-  return lock
+  return makeLock(directory, `work-${key}.lock`, { kill })
 }

@@ -25,7 +25,7 @@ flowchart TD
     R --> H["Desktop Agent Harness (harness/desktop-harness.mjs)"]
     H --> H1["Task Queue (maxConcurrency=1)"]
     H --> H2["Session Reuse (chat_session_id / issue_id)"]
-    H --> H3["Timeout, Cancel & Recovery"]
+    H --> H3["Idle Detection, Cancel & Recovery"]
     H --> H4["Streaming Result Delivery"]
 
     H --> X["Doubao Driver (harness/drivers/doubao-driver.mjs)"]
@@ -138,7 +138,7 @@ multica-desktop-acp/
 ├── adapters/multica/                 # Multica-specific sanitization, KB/skill prefetch, Issue bridge
 ├── harness/
 │   ├── acp-runtime.mjs               # ACP v1 stdio entrypoint (--driver, --adapter)
-│   ├── desktop-harness.mjs           # Generic single-window harness (queue, timeout, delivery)
+│   ├── desktop-harness.mjs           # Generic single-window harness (queue, idle detection, delivery)
 │   └── drivers/                      # Doubao (CDP) & Gemini (UIA) drivers
 ├── desktop_isolation/win32.py        # Non-input Win32 isolated desktop launcher & inspector
 ├── components/
