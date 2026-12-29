@@ -111,14 +111,23 @@ export function workConversation(db, scope, { onResumeMissing = "fail", resumeTi
     throw unavailable(`原工作对话不可用，未发送续问（conversationId=${id || "(未知)"}；已尝试=${steps || "无"}；策略=${onResumeMissing}）`)
   }
   const settled = async (page, targetId, signal, deadline) => {
+    const busyGraceMs = Math.min(2000, Math.max(150, Math.floor(Math.max(0, deadline - Date.now()) / 3)))
+    let busySince = 0
     for (;;) {
       signal?.throwIfAborted()
       if (Date.now() >= deadline) return false
       const state = await page.eval(STATE).catch(() => null)
       if (state && conversationIdOf(state.url) === targetId && state.signedIn && state.input) {
         const reply = await page.eval(READ).catch(() => null)
-        if (reply?.busy) throw unavailable(`原工作对话仍在运行（conversationId=${targetId}），未重复写入`)
-        if (reply?.id && reply.finished) return reply.id
+        if (reply?.busy) {
+          if (!busySince) busySince = Date.now()
+          if (Date.now() - busySince >= busyGraceMs || Date.now() + 150 >= deadline) {
+            throw unavailable(`原工作对话仍在运行（conversationId=${targetId}），未重复写入`)
+          }
+        } else {
+          busySince = 0
+          if (reply?.id && reply.finished) return reply.id
+        }
       }
       await sleep(150, signal)
     }
@@ -136,7 +145,7 @@ export function workConversation(db, scope, { onResumeMissing = "fail", resumeTi
         steps.push("已在目标对话")
       } else {
         const active = await page.eval(READ).catch(() => null)
-        if (active?.busy) throw unavailable(`当前对话仍在运行（conversationId=${targetId}），未打断并切换`)
+        if (active?.busy) throw unavailable(`当前对话仍在运行（conversationId=${conversationIdOf(current.url) || targetId}），未打断并切换`)
         steps.push("当前无运行中任务")
         let opened = ""
         try { opened = await page.eval(OPEN_CONVERSATION(targetId)) } catch { opened = "侧栏脚本不可用" }
@@ -510,6 +519,32 @@ const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 const press = (el) => { for (const t of ["pointerdown", "mousedown", "pointerup", "mouseup", "click"]) el.dispatchEvent(new MouseEvent(t, { bubbles: true, cancelable: true, view: window })); };
+const isStopVisible = (el) => {
+  if (!el || el.isConnected === false || el.hidden) return false;
+  const attr = (n, k) => (typeof n.getAttribute === "function" ? n.getAttribute(k) : null);
+  const hasBangHidden = (n) => {
+    if (n.classList && typeof n.classList.contains === "function" && n.classList.contains("!hidden")) return true;
+    const cls = String(attr(n, "class") ?? n.className ?? "").trim();
+    return cls ? cls.split(/\s+/).includes("!hidden") : false;
+  };
+  const hiddenByStyle = (n) => {
+    const gcs = typeof window !== "undefined" && typeof window.getComputedStyle === "function" ? window.getComputedStyle : null;
+    if (!gcs) return false;
+    try {
+      const cs = gcs(n);
+      if (!cs) return false;
+      return cs.display === "none" || cs.visibility === "hidden" || (cs.opacity !== "" && cs.opacity != null && Number(cs.opacity) === 0);
+    } catch { return false; }
+  };
+  if (attr(el, "aria-hidden") === "true" || hasBangHidden(el) || hiddenByStyle(el)) return false;
+  if (typeof el.getClientRects === "function") {
+    try { if (el.getClientRects().length === 0) return false; } catch {}
+  }
+  for (let p = el.parentElement, d = 0; p && d < 12; p = p.parentElement, d++) {
+    if (p.hidden || attr(p, "aria-hidden") === "true" || hasBangHidden(p) || hiddenByStyle(p)) return false;
+  }
+  return true;
+};
 // dismiss closes a menu left open: a pointerdown outside it, as Radix
 // takes one. A menu can stay open after its item is pressed (its closing
 // animation waits for a frame a window in the background doesn't draw),
@@ -1085,9 +1120,7 @@ export const readAfter = (previousId = "") => js(`
   const mb = modeButton();
   const mode = mb ? mb.innerText.trim() : "";
   // 运行态探测：输入区的“断开”按钮或停止按钮可见 = 任务正在执行（不吐字也在跑）
-  const shownCls = (e) => !String(e.getAttribute("class") || "").split(/\s+/).includes("!hidden");
-  const stopBtn = $("[data-testid=stop_generate]");
-  const busy = !!($$("[data-testid=chat_input_local_break_button]").find(shownCls) || (stopBtn && shownCls(stopBtn)));
+  const busy = !!($$("[data-testid=chat_input_local_break_button]").find(isStopVisible) || $$("[data-testid=stop_generate]").find(isStopVisible));
   const r = message(turnReplies.pop());
   if (!r) return { sends: sends.length, reply: false, acts, mode, images, refused, busy };
   const blocks = r.content_blocks_v2 || [];
@@ -1117,8 +1150,7 @@ export const SEND_COUNT = js(`return $$("[data-testid=send_message]").length`)
 // button while a task runs (hidden, "!hidden", when none does), else the
 // reply's 停止. A confirmation the app asks for is answered.
 export const STOP = js(`
-  const shown = (e) => !String(e.getAttribute("class") || "").split(/\\s+/).includes("!hidden");
-  const b = $$("[data-testid=chat_input_local_break_button]").find(shown) || $("[data-testid=stop_generate]");
+  const b = $$("[data-testid=chat_input_local_break_button]").find(isStopVisible) || $$("[data-testid=stop_generate]").find(isStopVisible);
   if (!b) return "no stop button";
   press(b);
   for (let i = 0; i < 5; i++) {

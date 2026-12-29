@@ -3,7 +3,7 @@ import assert from "node:assert/strict"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
-import { Doubao, CLOUD, STATE, NEW_TASK, READ, readAfter, SEND_COUNT, READ_AUTH, READ_CONFIRM, SEND, fill, pickModel, PERMIT, PERMIT_LABELS, LIST, MENU, OWN_QUERY, DoubaoError, conversationIdOf, workConversation, OPEN_CONVERSATION, ensureFreshTask } from "../src/doubao.mjs"
+import { Doubao, CLOUD, STATE, NEW_TASK, READ, readAfter, SEND_COUNT, STOP, READ_AUTH, READ_CONFIRM, SEND, fill, pickModel, PERMIT, PERMIT_LABELS, LIST, MENU, OWN_QUERY, DoubaoError, conversationIdOf, workConversation, OPEN_CONVERSATION, ensureFreshTask } from "../src/doubao.mjs"
 import { createHash } from "node:crypto"
 import { askLocalProject, LOCAL } from "../src/local-project.mjs"
 import { workKeyOf } from "../src/page-pool.mjs"
@@ -543,6 +543,182 @@ test("readAfter falls back to numeric BigInt comparison when previous message is
       assert.equal(res.reply, false)
     }),
   ])
+})
+
+function fakeStopDom({ breakButtons = [], stopButtons = [], styles = new WeakMap() } = {}) {
+  const clicked = []
+  const makeEl = (spec = {}) => {
+    const events = []
+    const el = {
+      isConnected: spec.isConnected ?? true,
+      hidden: spec.hidden ?? false,
+      parentElement: spec.parentElement ?? null,
+      className: spec.className ?? "",
+      innerText: spec.innerText ?? "",
+      getAttribute(k) {
+        if (k === "class") return spec.className ?? ""
+        if (k === "aria-hidden") return spec.ariaHidden ?? null
+        return null
+      },
+      getClientRects() {
+        return spec.rects ?? [{}]
+      },
+      dispatchEvent(ev) {
+        events.push(ev.type)
+        if (ev.type === "click") clicked.push(spec.label || spec.className || "button")
+      },
+      _events: events,
+    }
+    if (spec.style) styles.set(el, spec.style)
+    if (spec.parentStyle && spec.parentElement) styles.set(spec.parentElement, spec.parentStyle)
+    return el
+  }
+  const brks = breakButtons.map(makeEl)
+  const stops = stopButtons.map(makeEl)
+  const document = {
+    querySelector: (sel) => {
+      if (sel === "[data-testid=stop_generate]") return stops[0] ?? null
+      return null
+    },
+    querySelectorAll: (sel) => {
+      if (sel === "[data-testid=chat_input_local_break_button]") return brks
+      if (sel === "[data-testid=stop_generate]") return stops
+      return []
+    },
+  }
+  const window = {
+    getComputedStyle: (el) => styles.get(el) ?? { display: "flex", visibility: "visible", opacity: "1" },
+  }
+  class FakeMouseEvent {
+    constructor(type) { this.type = type }
+  }
+  return { document, window, MouseEvent: FakeMouseEvent, clicked }
+}
+
+test("READ uses real whitespace regex and detects hidden stop/break controls accurately", async () => {
+  assert.equal(/\.split\(\/s\+\/\)/.test(READ), false, "READ must not unescape \\s+ to /s+/")
+  assert.match(READ, /\.split\(\/\\s\+\/\)/, "READ must split classes on whitespace")
+
+  const evalRead = async (dom) => {
+    const fn = new Function("document", "window", `return (${READ})`)
+    return fn(dom.document, dom.window)
+  }
+
+  // Directly reproduces the production bug: "!hidden" alongside other Tailwind classes containing "s"
+  assert.equal(
+    (await evalRead(fakeStopDom({ breakButtons: [{ className: "flex items-center justify-center !hidden" }] }))).busy,
+    false,
+  )
+  // stop_generate hidden via !hidden, computed display:none, empty rects, or hidden ancestor
+  assert.equal(
+    (await evalRead(fakeStopDom({ stopButtons: [{ className: "btn !hidden" }] }))).busy,
+    false,
+  )
+  assert.equal(
+    (await evalRead(fakeStopDom({ stopButtons: [{ className: "btn", style: { display: "none", visibility: "visible", opacity: "1" } }] }))).busy,
+    false,
+  )
+  assert.equal(
+    (await evalRead(fakeStopDom({ stopButtons: [{ className: "btn", rects: [] }] }))).busy,
+    false,
+  )
+  assert.equal(
+    (await evalRead(fakeStopDom({
+      stopButtons: [{
+        className: "btn",
+        parentElement: {
+          hidden: false,
+          getAttribute: (k) => (k === "class" ? "wrapper !hidden" : null),
+          parentElement: null,
+        },
+      }],
+    }))).busy,
+    false,
+  )
+  assert.equal(
+    (await evalRead(fakeStopDom({
+      stopButtons: [{
+        className: "btn",
+        parentElement: {
+          hidden: false,
+          getAttribute: () => null,
+          parentElement: null,
+        },
+        parentStyle: { display: "none", visibility: "visible", opacity: "1" },
+      }],
+    }))).busy,
+    false,
+  )
+
+  // Visible break/stop controls (including responsive "hidden sm:flex" with computed display:flex) report busy
+  assert.equal(
+    (await evalRead(fakeStopDom({ breakButtons: [{ className: "hidden sm:flex items-center", style: { display: "flex", visibility: "visible", opacity: "1" } }] }))).busy,
+    true,
+  )
+  assert.equal(
+    (await evalRead(fakeStopDom({ stopButtons: [{ className: "btn flex", style: { display: "flex", visibility: "visible", opacity: "1" } }] }))).busy,
+    true,
+  )
+})
+
+test("STOP ignores hidden break/stop buttons and clicks a visible one", async () => {
+  const evalStop = async (dom) => {
+    const fn = new Function("document", "window", "MouseEvent", `return (${STOP})`)
+    return fn(dom.document, dom.window, dom.MouseEvent)
+  }
+
+  const hiddenDom = fakeStopDom({
+    breakButtons: [{ label: "hidden-brk", className: "flex items-center !hidden" }],
+    stopButtons: [{ label: "hidden-stop", className: "btn !hidden" }],
+  })
+  assert.equal(await evalStop(hiddenDom), "no stop button")
+  assert.deepEqual(hiddenDom.clicked, [])
+
+  const visibleDom = fakeStopDom({
+    breakButtons: [{ label: "hidden-brk", className: "flex items-center !hidden" }],
+    stopButtons: [{ label: "visible-stop", className: "btn flex", style: { display: "flex", visibility: "visible", opacity: "1" } }],
+  })
+  assert.equal(await evalStop(visibleDom), "")
+  assert.deepEqual(visibleDom.clicked, ["visible-stop"])
+})
+
+test("workConversation.resume recovers from transient busy flicker and still rejects persistent busy", async (t) => {
+  const scope = ["cloud", "DEMO-GRACE"]
+  const { db } = mappingFixture(t, scope, JSON.stringify({
+    v: 2,
+    conversationId: "12345",
+    url: "chrome://doubaowork-chat/chat/12345",
+  }))
+
+  let polls = 0
+  const flickerPage = {
+    current: "chrome://doubaowork-chat/chat/12345",
+    navigated: [],
+    async eval(source) {
+      if (source === STATE) return { url: this.current, signedIn: true, input: true }
+      if (source === READ) {
+        polls += 1
+        return polls <= 2
+          ? { sends: 1, reply: true, finished: false, busy: true, id: "msg-1" }
+          : { sends: 1, reply: true, finished: true, busy: false, id: "msg-1" }
+      }
+      return "conversation not in the history list"
+    },
+    async call(method, params) {
+      this.navigated.push([method, params])
+      return {}
+    },
+  }
+  assert.equal(await workConversation(db, scope, { resumeTimeoutMs: 3000 }).resume(flickerPage), "msg-1")
+  assert.equal(polls, 3)
+  assert.deepEqual(flickerPage.navigated, [])
+
+  const stuckPage = resumePage({ current: "chrome://doubaowork-chat/chat/12345", busy: true, finished: false, replyId: "msg-1" })
+  await assert.rejects(workConversation(db, scope, { resumeTimeoutMs: 1200 }).resume(stuckPage), {
+    code: "doubao_resume_unavailable",
+    message: /仍在运行/,
+  })
+  assert.deepEqual(stuckPage.navigated, [])
 })
 
 
