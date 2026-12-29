@@ -219,7 +219,7 @@ export function resolveGeminiFolder(cwd, defaultFolder = "") {
   const rawCwd = cwd ? path.resolve(cwd) : ""
   const root = defaultFolder ? path.resolve(defaultFolder) : ""
   if (!rawCwd) {
-    return { attachFolder: "", taskCwd: "" }
+    return { attachFolder: root, taskCwd: "" }
   }
   if (root) {
     const isWin = process.platform === "win32" || /^[a-zA-Z]:\\/.test(root)
@@ -227,10 +227,10 @@ export function resolveGeminiFolder(cwd, defaultFolder = "") {
       ? path.win32.relative(root.toLowerCase(), rawCwd.toLowerCase())
       : path.relative(root, rawCwd)
     if (rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel) && !path.win32.isAbsolute(rel))) {
-      return { attachFolder: "", taskCwd: rawCwd }
+      return { attachFolder: root, taskCwd: rawCwd }
     }
   }
-  return { attachFolder: "", taskCwd: rawCwd }
+  return { attachFolder: rawCwd, taskCwd: rawCwd }
 }
 
 function defaultRunBridge(bridgeDir, bridgeCmd, args, { timeoutMs = 90000 } = {}) {
@@ -534,7 +534,6 @@ export function createPersistentGeminiBridge({
 export function createGeminiDriver({
   bridgeDir = process.env.GEMINI_DESKTOP_BRIDGE_DIR || DEFAULT_BRIDGE_DIR,
   defaultFolder = "",
-  allowLocalFolder = false,
   defaultModel = "auto",
   defaultEffort = "auto",
   pollIntervalMs = 1200,
@@ -626,22 +625,25 @@ export function createGeminiDriver({
       await guard.checkBeforeTurn()
       await mkdir(workDir, { recursive: true })
       const promptFile = path.join(workDir, `gemini-${randomUUID().replace(/-/g, "")}.txt`)
-      const { attachFolder: resolvedAttachFolder, taskCwd } = resolveGeminiFolder(cwd, defaultFolder)
-      const attachFolder = allowLocalFolder ? resolvedAttachFolder : ""
+      const { attachFolder, taskCwd } = resolveGeminiFolder(cwd, defaultFolder)
       const isDefaultRoot =
         defaultFolder &&
         attachFolder &&
         path.resolve(attachFolder).toLowerCase() === path.resolve(defaultFolder).toLowerCase()
       const effectivePrompt = [
-        "Do not run PowerShell, shell commands, or any local execution. Do not read, write, or modify local files. Answer from the prompt text below; if the answer requires running code, executing tests, or inspecting local files, say that it cannot be verified here.",
-        allowLocalFolder && attachFolder ? `Use this local workspace folder for file operations: ${attachFolder}` : "",
+        "Never run PowerShell, shell commands, tests, builds, or any other local execution. You may read and write files inside the attached folder only; executing commands is forbidden, and execution-dependent results must be reported as unverified.",
+        isDefaultRoot
+          ? ""
+          : attachFolder
+            ? `Use this local workspace folder for file operations: ${attachFolder}`
+            : "",
         prompt,
       ].filter(Boolean).join("\n\n")
       await writeFile(promptFile, effectivePrompt, "utf8")
 
       let state
       try {
-        const args = ["chat", "--prompt-file", promptFile]
+        const args = ["task", "--prompt-file", promptFile]
         if (attachFolder) args.push("--folder", attachFolder)
         if (scopeKey) args.push("--scope", scopeKey)
         if (session.model && session.model !== "auto") args.push("--model", session.model)

@@ -1716,14 +1716,15 @@ function Submit-Prompt([string]$prompt, [string]$mode, [string]$requestedModel, 
             if ($toggleButton -and $toggleButton.Current.IsEnabled) {
                 try {
                     $toggle = Try-GetPattern $toggleButton ([System.Windows.Automation.TogglePattern]::Pattern)
-                    if (!$toggle) { continue }
-                    if ($toggle.Current.ToggleState -eq [System.Windows.Automation.ToggleState]::On) {
-                        $modeVerified=$true
-                        break
+                    if ($toggle) {
+                        if ($toggle.Current.ToggleState -eq [System.Windows.Automation.ToggleState]::On) {
+                            $modeVerified=$true
+                            break
+                        }
+                        [GeminiNative]::AssertIsolated()
+                        $toggle.Toggle()
+                        $toggledMode=$true
                     }
-                    [GeminiNative]::AssertIsolated()
-                    $toggle.Toggle()
-                    $toggledMode=$true
                 } catch [System.Management.Automation.MethodInvocationException] {
                     # A Chromium/UIA control can temporarily reject Toggle().
                     # The next iteration inspects the actual state before retrying.
