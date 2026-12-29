@@ -80,23 +80,18 @@ def prompt_worker(request_id, session_id, prompt, session, cancellation):
     prompt_file = ROOT / "work" / f"gemini-{uuid.uuid4().hex}.txt"
     try:
         prompt_file.parent.mkdir(parents=True, exist_ok=True)
-        cwd = session["cwd"]
         model = session["model"]
         effort = session["effort"]
-        folder = ""
-        if cwd:
-            if not Path(cwd).is_absolute():
-                raise ValueError("Gemini Task requires an absolute workspace folder in session/new (cwd).")
-            workspace = Path(os.path.abspath(cwd))
-            if not workspace.is_dir():
-                raise ValueError(f"Gemini Task workspace folder does not exist: {workspace}")
-            folder = str(workspace)
-            prompt = f"Use this local workspace folder for file operations: {folder}\n\n{prompt}"
+        prompt = (
+            "Do not run PowerShell, shell commands, or any local execution. "
+            "Do not read, write, or modify local files. Answer from the prompt "
+            "text below; if the answer requires running code, executing tests, "
+            "or inspecting local files, say that it cannot be verified here."
+            f"\n\n{prompt}"
+        )
         prompt_file.write_text(prompt, encoding="utf-8")
         try:
-            args = ["task", "--prompt-file", str(prompt_file)]
-            if folder:
-                args.extend(["--folder", folder])
+            args = ["chat", "--prompt-file", str(prompt_file)]
             if model and model != "auto":
                 args.extend(["--model", model])
             if effort and effort != "auto":

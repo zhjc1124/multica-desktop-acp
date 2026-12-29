@@ -377,8 +377,26 @@ function Connect-Desktop {
     return $nodes
 }
 
+function Try-GetPattern($el, $pattern) {
+    if (!$el) { return $null }
+    try {
+        $resolved = $null
+        if ($el.TryGetCurrentPattern($pattern, [ref]$resolved) -and $resolved) { return $resolved }
+        return $null
+    } catch {
+        return $null
+    }
+}
+
+function Test-ToggleOn($el) {
+    $toggle = Try-GetPattern $el ([System.Windows.Automation.TogglePattern]::Pattern)
+    return ($toggle -and $toggle.Current.ToggleState -eq [System.Windows.Automation.ToggleState]::On)
+}
+
 function Get-Value($edit) {
-    return [string]$edit.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).Current.Value
+    $vp = Try-GetPattern $edit ([System.Windows.Automation.ValuePattern]::Pattern)
+    if ($vp) { return [string]$vp.Current.Value }
+    return ''
 }
 
 function Normalize-Text([string]$value) {
@@ -392,7 +410,9 @@ function Is-Blank($edit) {
 function Invoke-Control($control) {
     if (!$control -or !$control.Current.IsEnabled) { throw 'Gemini action control is unavailable.' }
     [GeminiNative]::AssertIsolated()
-    $control.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+    $invoke = Try-GetPattern $control ([System.Windows.Automation.InvokePattern]::Pattern)
+    if (!$invoke) { throw 'Gemini action control does not expose the Invoke pattern.' }
+    $invoke.Invoke()
 }
 
 function Get-Confirmation($nodes) {
@@ -488,7 +508,7 @@ function Query-Matches($nodes, [string]$prompt) {
                     $docParent = $walker.GetParent($docParent)
                 }
                 if ($docParent) {
-                    $tp = $docParent.GetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern)
+                    $tp = Try-GetPattern $docParent ([System.Windows.Automation.TextPattern]::Pattern)
                     $rawText = $tp.RangeFromChild($query).GetText(-1)
                     $normText = Clean-QueryPatternText $rawText $label
                     if ($normText -and $normText.Equals($expected, [StringComparison]::Ordinal)) { return $true }
@@ -641,7 +661,7 @@ function Get-ElementValue($el) {
     if (!$el) { return '' }
     if ($el -is [System.Windows.Automation.AutomationElement]) {
         try {
-            $vp = $el.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
+            $vp = Try-GetPattern $el ([System.Windows.Automation.ValuePattern]::Pattern)
             if ($vp -and $null -ne $vp.Current.Value) { return [string]$vp.Current.Value }
         } catch {}
         return ''
@@ -1017,7 +1037,7 @@ function Get-Response($nodes) {
         $parent = $body
         while ($parent -and $parent.Current.ControlType -ne $types::Document) { $parent = $walker.GetParent($parent) }
         if ($parent) {
-            try { $textPattern = $parent.GetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern) } catch {}
+            try { $textPattern = Try-GetPattern $parent ([System.Windows.Automation.TextPattern]::Pattern) } catch {}
         }
     }
     $cachedBody = $body
@@ -1116,7 +1136,8 @@ function Read-ModelMenu($nodes) {
             if ($item.ControlType -ne $types::RadioButton -or $item.IsOffscreen -or (Test-MessageElement $nodes $i $countCache)) { continue }
             $id=Get-ModelId $item.Name
             if ($id) {
-                $selected=$node.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Current.IsSelected
+                $selectedItem = Try-GetPattern $node ([System.Windows.Automation.SelectionItemPattern]::Pattern)
+                $selected = ($selectedItem -and $selectedItem.Current.IsSelected)
                 @{id=$id;label=$item.Name;enabled=$item.IsEnabled;selected=$selected;control=$node}
             }
         } catch [System.Windows.Automation.ElementNotAvailableException] {}
@@ -1127,7 +1148,8 @@ function Get-ModelOptions([string]$requestedModel, $initialNodes = $null) {
     $selector=Find-ModelSelector $(if ($null -ne $initialNodes) { $initialNodes } else { @(Get-Nodes) })
     if (!$selector -or !$selector.Current.IsEnabled) { throw 'The Gemini model selector is unavailable in this view.' }
     $current=Get-ModelId $selector.Current.Name
-    $pattern=$selector.GetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern)
+    $pattern = Try-GetPattern $selector ([System.Windows.Automation.ExpandCollapsePattern]::Pattern)
+    if (!$pattern) { return $false }
     $openedHere=$pattern.Current.ExpandCollapseState -eq [System.Windows.Automation.ExpandCollapseState]::Collapsed
     try {
         [GeminiNative]::AssertIsolated()
@@ -1171,8 +1193,8 @@ function Get-ModelOptions([string]$requestedModel, $initialNodes = $null) {
                 [GeminiNative]::AssertIsolated()
                 $fresh=Find-ModelSelector @(Get-Nodes)
                 if ($fresh) {
-                    $menu=$fresh.GetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern)
-                    if ($menu.Current.ExpandCollapseState -eq [System.Windows.Automation.ExpandCollapseState]::Expanded) { $menu.Collapse() }
+                    $menu = Try-GetPattern $fresh ([System.Windows.Automation.ExpandCollapsePattern]::Pattern)
+                    if ($menu -and $menu.Current.ExpandCollapseState -eq [System.Windows.Automation.ExpandCollapseState]::Expanded) { $menu.Collapse() }
                 }
             } catch [System.Windows.Automation.ElementNotAvailableException] {}
         }
@@ -1204,13 +1226,16 @@ function Expand-Control($control) {
     if (!$control -or !$control.Current.IsEnabled) { throw 'Gemini menu control is unavailable.' }
     [GeminiNative]::AssertIsolated()
     try {
-        $pattern = $control.GetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern)
+        $pattern = Try-GetPattern $control ([System.Windows.Automation.ExpandCollapsePattern]::Pattern)
+        if (!$pattern) { return $false }
         if ($pattern.Current.ExpandCollapseState -ne [System.Windows.Automation.ExpandCollapseState]::Expanded) {
             $pattern.Expand()
         }
         return
     } catch [System.InvalidOperationException] {}
-    $control.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+    $invoke = Try-GetPattern $control ([System.Windows.Automation.InvokePattern]::Pattern)
+    if (!$invoke) { return $false }
+    $invoke.Invoke()
 }
 
 $script:folderRemoveNames = @('移除附加的文件夹', '移除', 'Remove attached folder', 'Remove folder', 'Remove')
@@ -1242,8 +1267,9 @@ function Test-TaskModeOn($nodes) {
     $taskBtn = Find-Named $nodes @('任务', 'Tasks', 'Task') $types::Button
     if (!$taskBtn) { return $null }
     try {
-        $toggleState = $taskBtn.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern).Current.ToggleState
-        return ($toggleState -eq [System.Windows.Automation.ToggleState]::On)
+        $toggle = Try-GetPattern $taskBtn ([System.Windows.Automation.TogglePattern]::Pattern)
+        if (!$toggle) { return $null }
+        return ($toggle.Current.ToggleState -eq [System.Windows.Automation.ToggleState]::On)
     } catch {
         return $null
     }
@@ -1256,7 +1282,8 @@ function Ensure-TaskModeOn {
         $taskBtn = Find-Named $nodes @('任务', 'Tasks', 'Task') $types::Button
         if (!$taskBtn) { continue }
         try {
-            $toggle = $taskBtn.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern)
+            $toggle = Try-GetPattern $taskBtn ([System.Windows.Automation.TogglePattern]::Pattern)
+            if (!$toggle) { continue }
             if ($toggle.Current.ToggleState -eq [System.Windows.Automation.ToggleState]::On) {
                 return $true
             }
@@ -1541,7 +1568,8 @@ function Submit-Prompt([string]$prompt, [string]$mode, [string]$requestedModel, 
         if (!(Get-Busy $nodes) -and !(Get-Confirmation $nodes)) {
             try {
                 [GeminiNative]::AssertIsolated()
-                $existing.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue('')
+                $existingValue = Try-GetPattern $existing ([System.Windows.Automation.ValuePattern]::Pattern)
+                if ($existingValue) { $existingValue.SetValue('') }
                 for ($i = 0; $i -lt 8; $i++) {
                     Start-Sleep -Milliseconds 150
                     $nodes = @(Get-Nodes)
@@ -1687,7 +1715,8 @@ function Submit-Prompt([string]$prompt, [string]$mode, [string]$requestedModel, 
             $toggleButton=Find-Named $nodes $buttonNames $types::Button
             if ($toggleButton -and $toggleButton.Current.IsEnabled) {
                 try {
-                    $toggle=$toggleButton.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern)
+                    $toggle = Try-GetPattern $toggleButton ([System.Windows.Automation.TogglePattern]::Pattern)
+                    if (!$toggle) { continue }
                     if ($toggle.Current.ToggleState -eq [System.Windows.Automation.ToggleState]::On) {
                         $modeVerified=$true
                         break
@@ -1705,7 +1734,7 @@ function Submit-Prompt([string]$prompt, [string]$mode, [string]$requestedModel, 
         if (!$modeVerified) {
             $nodes=@(Get-Nodes)
             $toggleButton=Find-Named $nodes $buttonNames $types::Button
-            if (!$toggleButton -or $toggleButton.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern).Current.ToggleState -ne [System.Windows.Automation.ToggleState]::On) {
+            if (!$toggleButton -or !(Test-ToggleOn $toggleButton)) {
                 throw "Could not switch Gemini to the requested $mode mode. No prompt was sent."
             }
         }
@@ -1715,7 +1744,7 @@ function Submit-Prompt([string]$prompt, [string]$mode, [string]$requestedModel, 
             if (Get-Confirmation $nodes) { throw 'Gemini is awaiting confirmation.' }
             if (Get-LatestQuery $nodes) { throw 'The previous Gemini conversation is still selected. No prompt was sent.' }
             $toggleButton = Find-Named $nodes $buttonNames $types::Button
-            if (!$toggleButton -or $toggleButton.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern).Current.ToggleState -ne [System.Windows.Automation.ToggleState]::On) {
+            if (!$toggleButton -or !(Test-ToggleOn $toggleButton)) {
                 throw 'Could not verify the selected Gemini mode.'
             }
         }
@@ -1769,7 +1798,9 @@ function Submit-Prompt([string]$prompt, [string]$mode, [string]$requestedModel, 
             }
             [GeminiNative]::AssertIsolated()
             try { $edit.SetFocus() } catch {}
-            $edit.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue($prompt)
+            $valuePattern = Try-GetPattern $edit ([System.Windows.Automation.ValuePattern]::Pattern)
+            if (!$valuePattern) { $lastSetError = 'The Gemini input does not expose the Value pattern.'; continue }
+            $valuePattern.SetValue($prompt)
             $valueSet = $true
         } catch {
             $lastSetError = $_.Exception.Message
@@ -1804,7 +1835,8 @@ function Submit-Prompt([string]$prompt, [string]$mode, [string]$requestedModel, 
             [GeminiNative]::AssertIsolated()
             try { $edit.SetFocus() } catch {}
             if (!$lastMatched -and ((Is-Blank $edit) -or $lastValLen -eq 0)) {
-                try { $edit.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue($prompt) } catch {}
+                $retryValue = Try-GetPattern $edit ([System.Windows.Automation.ValuePattern]::Pattern)
+                if ($retryValue) { try { $retryValue.SetValue($prompt) } catch {} }
             }
         }
     }
@@ -1812,7 +1844,8 @@ function Submit-Prompt([string]$prompt, [string]$mode, [string]$requestedModel, 
         if ($edit) {
             try {
                 [GeminiNative]::AssertIsolated()
-                $edit.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue('')
+                $clearValue = Try-GetPattern $edit ([System.Windows.Automation.ValuePattern]::Pattern)
+                if ($clearValue) { $clearValue.SetValue('') }
             } catch {}
         }
         throw "The exact prompt could not be verified in Gemini (edit=$([bool]$edit) matched=$lastMatched valLen=$lastValLen promptLen=$($prompt.Length) sendFound=$lastSendFound sendEnabled=$lastSendEnabled). No send was attempted."

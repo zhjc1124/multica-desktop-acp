@@ -202,7 +202,7 @@ test("gemini driver passes --folder, retries transient poll error, and delivers 
     workDir: dir,
     runBridge: async (args) => {
       calls.push(args)
-      if (args[0] === "task") {
+      if (args[0] === "chat") {
         return { job_id: "gd-1234", status: "running" }
       }
       if (args[0] === "get") {
@@ -226,7 +226,8 @@ test("gemini driver passes --folder, retries transient poll error, and delivers 
   })
   assert.equal(result.finalText, "folder-ok")
   assert.deepEqual(chunks, [{ sessionUpdate: "agent_message_chunk", text: "folder-ok" }])
-  assert.equal(calls[0][calls[0].indexOf("--folder") + 1], dir)
+  assert.equal(calls[0][0], "chat")
+  assert.equal(calls[0].includes("--folder"), false)
   assert.equal(calls[0][calls[0].indexOf("--model") + 1], "neon")
   assert.equal(polls, 2)
 })
@@ -385,9 +386,9 @@ test("resolveGeminiFolder defaults to multica root and keeps subfolder taskCwd w
   const root = "C:\\Users\\alice\\Documents\\multica"
   const sub = "C:\\Users\\alice\\Documents\\multica\\worktrees\\demo"
   const ext = "C:\\Temp\\external-repo"
-  assert.deepEqual(resolveGeminiFolder("", root), { attachFolder: path.resolve(root), taskCwd: "" })
-  assert.deepEqual(resolveGeminiFolder(sub, root), { attachFolder: path.resolve(root), taskCwd: path.resolve(sub) })
-  assert.deepEqual(resolveGeminiFolder(ext, root), { attachFolder: path.resolve(ext), taskCwd: path.resolve(ext) })
+  assert.deepEqual(resolveGeminiFolder("", root), { attachFolder: "", taskCwd: "" })
+  assert.deepEqual(resolveGeminiFolder(sub, root), { attachFolder: "", taskCwd: path.resolve(sub) })
+  assert.deepEqual(resolveGeminiFolder(ext, root), { attachFolder: "", taskCwd: path.resolve(ext) })
 })
 
 test("gemini driver attaches defaultFolder without leaking subfolder or ephemeral task workdir headers", async (t) => {
@@ -403,7 +404,7 @@ test("gemini driver attaches defaultFolder without leaking subfolder or ephemera
     pollIntervalMs: 5,
     workDir: root,
     runBridge: async (args) => {
-      if (args[0] === "task") {
+      if (args[0] === "chat") {
         capturedArgs = args
         capturedPrompt = fs.readFileSync(args[args.indexOf("--prompt-file") + 1], "utf8")
         return { job_id: "gd-sub", status: "completed", answer: "ok" }
@@ -421,9 +422,10 @@ test("gemini driver attaches defaultFolder without leaking subfolder or ephemera
     signal: new AbortController().signal,
   })
   assert.equal(res.finalText, "ok")
-  assert.equal(capturedArgs[capturedArgs.indexOf("--folder") + 1], root)
+  assert.equal(capturedArgs.includes("--folder"), false)
   assert.equal(capturedArgs[capturedArgs.indexOf("--scope") + 1], "a1:issue:01a2")
-  assert.equal(capturedPrompt, "inspect")
+  assert.match(capturedPrompt, /Do not run PowerShell/)
+  assert.match(capturedPrompt, /inspect/)
 
   const ephRes = await driver.runTurn({
     sessionId: "s-eph",
@@ -433,8 +435,9 @@ test("gemini driver attaches defaultFolder without leaking subfolder or ephemera
     signal: new AbortController().signal,
   })
   assert.equal(ephRes.finalText, "ok")
-  assert.equal(capturedArgs[capturedArgs.indexOf("--folder") + 1], root)
-  assert.equal(capturedPrompt, "你是谁")
+  assert.equal(capturedArgs.includes("--folder"), false)
+  assert.match(capturedPrompt, /Do not run PowerShell/)
+  assert.match(capturedPrompt, /你是谁/)
 
   const scrubbed = scrubMulticaEnv({
     PATH: "C:\\Windows",
@@ -894,7 +897,7 @@ test("gemini driver enriches quota errors missing reset time via best-effort quo
     workDir: dir,
     runBridge: async (args) => {
       calls.push(args)
-      if (args[0] === "task") return { job_id: "gd-q1", status: "running" }
+      if (args[0] === "chat") return { job_id: "gd-q1", status: "running" }
       if (args[0] === "get") return { job_id: "gd-q1", status: "failed", message: "Usage limit reached" }
       if (args[0] === "quota") {
         return {
@@ -1146,7 +1149,7 @@ test("gemini driver persistent MCP bridge reuses one server.py process, respawns
           const { name, arguments: args } = msg.params
           calls.push({ method: name, args, spawnCount })
           let payload
-          if (name === "start_task") {
+          if (name === "chat") {
             payload = { job_id: "gd-persist", status: "running" }
           } else if (name === "get_job") {
             if (crashNextGet) {
@@ -1196,9 +1199,9 @@ test("gemini driver persistent MCP bridge reuses one server.py process, respawns
   })
   assert.equal(res.finalText, "fast-reply")
   assert.equal(spawnCount, 1)
-  const startCall = calls.find((c) => c.method === "start_task")
-  assert.equal(startCall.args.folder, dir)
-  assert.equal(startCall.args.scope, "agent-a:chat:c1")
+  const startCall = calls.find((c) => c.method === "chat")
+  assert.equal(startCall.args.folder, undefined)
+  assert.equal(startCall.args.scope, undefined)
   assert.equal(startCall.args.prompt.includes("hello persistent"), true)
 
   const quota = await driver.getQuota()
@@ -1229,14 +1232,14 @@ test("gemini driver quota guard is disabled by default with zero quota polling",
     pollIntervalMs: 5,
     runBridge: async (args) => {
       calls.push(args[0])
-      if (args[0] === "task") return { job_id: "gd-open", status: "completed", answer: "ok" }
+      if (args[0] === "chat") return { job_id: "gd-open", status: "completed", answer: "ok" }
       throw new Error(`unexpected bridge call: ${args.join(" ")}`)
     },
   })
   const session = await driver.createSession()
   const res = await driver.runTurn({ sessionId: "s-open", session, prompt: "hi", cwd: dir, signal: new AbortController().signal })
   assert.equal(res.finalText, "ok")
-  assert.deepEqual(calls, ["task"])
+  assert.deepEqual(calls, ["chat"])
   assert.equal(driver.inspectQuotaGuard().configured, false)
   assert.equal(driver.inspectQuotaGuard().allowed, true)
 })
@@ -1263,7 +1266,7 @@ test("gemini quota guard blocks at 5h cap, short-circuits until reset, and recov
           weekly: { used_percent: 20, reset_raw: "12月31日15:00", raw: "每周限额重置时间：12月31日15:00已使用 20%" },
         }
       }
-      if (args[0] === "task") {
+      if (args[0] === "chat") {
         taskCalls += 1
         return { job_id: `gd-${taskCalls}`, status: "completed", answer: "after-reset" }
       }
@@ -1327,7 +1330,7 @@ test("gemini quota guard applies adaptive safe vs warn cache TTL", async (t) => 
           weekly: { used_percent: 10, reset_raw: "12月31日15:00", raw: "每周限额重置时间：12月31日15:00已使用 10%" },
         }
       }
-      if (args[0] === "task") return { job_id: "gd-ttl", status: "completed", answer: "ok" }
+      if (args[0] === "chat") return { job_id: "gd-ttl", status: "completed", answer: "ok" }
       throw new Error(`unexpected call: ${args.join(" ")}`)
     },
   })
@@ -1440,7 +1443,7 @@ test("pauseFile blocks immediately with zero quota calls and resumes when remove
     quotaGuard: { pauseFile },
     runBridge: async (args) => {
       calls += 1
-      if (args[0] === "task") return { job_id: "gd-resumed", status: "completed", answer: "resumed" }
+      if (args[0] === "chat") return { job_id: "gd-resumed", status: "completed", answer: "resumed" }
       throw new Error(`unexpected call: ${args.join(" ")}`)
     },
   })
@@ -1471,7 +1474,7 @@ test("gemini quota guard respects failClosed=false (default) vs failClosed=true 
     quotaGuard: { maxFiveHourPercent: 70, failClosed: false },
     runBridge: async (args) => {
       if (args[0] === "quota") return { status: "busy" }
-      if (args[0] === "task") return { job_id: "gd-fo", status: "completed", answer: "open-ok" }
+      if (args[0] === "chat") return { job_id: "gd-fo", status: "completed", answer: "open-ok" }
       throw new Error(`unexpected: ${args.join(" ")}`)
     },
   })
@@ -1847,7 +1850,7 @@ test("gemini driver uses 150000ms default submitTimeoutMs and respects custom ov
   const dir = makeTempDir(t)
   const seenTimeouts = []
   const runBridge = async (args, opts) => {
-    if (args[0] === "task") {
+    if (args[0] === "chat") {
       seenTimeouts.push(opts?.timeoutMs)
       return { job_id: "gd-timeout-check", status: "completed", answer: "ok" }
     }

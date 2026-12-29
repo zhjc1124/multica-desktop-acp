@@ -10,7 +10,7 @@ if ($errors) { throw $errors[0] }
 $functions = @('Get-NodeProps', 'Get-DescendantCount', 'Get-LatestQuery', 'Normalize-Query', 'Clean-QueryPatternText', 'Query-Matches', 'Conversation-Url',
                'Find-Named', 'Find-AllNamed', 'Get-Confirmation', 'Get-Login', 'Get-LoginPending', 'Get-Busy', 'Get-JobView',
                'Get-FinalBody', 'Detach-JobView', 'Stop-JobView', 'Read-BridgeRequest',
-               'Test-MessageElement', 'Get-LatestBodyIndex', 'Save-SendCheckpoint')
+               'Test-MessageElement', 'Get-LatestBodyIndex', 'Save-SendCheckpoint', 'Try-GetPattern', 'Test-ToggleOn', 'Get-Value', 'Is-Blank')
 $functions += @('Get-FolderNames', 'Find-FolderRemoveButtons', 'Test-FolderAttached',
                 'Test-TaskModeOn', 'Get-FolderAttachDiagnostics', 'Find-RecentFolderMenuItem')
 $functions += @('Get-ElementChildren', 'Get-ElementValue', 'Get-ElementFontWeight', 'Get-ElementHeadingLevel',
@@ -301,9 +301,16 @@ if ($script:findAllCalls -ne 1) {
 # Verify Task-mode detection, diagnostics, and safe recent-folder menu matching.
 function New-ToggleButton([string]$name, $state) {
     $btn = New-TestNode $types::Button '' $name
-    $btn | Add-Member -MemberType ScriptMethod -Name GetCurrentPattern -Value {
+    $toggle = [pscustomobject]@{ Current = @{ ToggleState = $state } }
+    $fallback = {
         param($pattern)
-        return [pscustomobject]@{ Current = @{ ToggleState = $state } }
+        return $toggle
+    }
+    $btn | Add-Member -MemberType ScriptMethod -Name GetCurrentPattern -Value $fallback.GetNewClosure()
+    $btn | Add-Member -MemberType ScriptMethod -Name TryGetCurrentPattern -Value {
+        param($pattern, [ref]$resolved)
+        $resolved.Value = $toggle
+        return $true
     }.GetNewClosure()
     return $btn
 }
