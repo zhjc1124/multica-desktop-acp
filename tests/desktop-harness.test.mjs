@@ -2248,3 +2248,68 @@ test("issue bridge handles delegated-run-failed resume, $env:MULTICA_CLI_PATH te
   const prepPrompt = await bridgePromptFallback.prepare({ cwd: dir, rawPrompt: goldenPrompt, driverName: "doubao" })
   assert.equal(prepPrompt.parentCommentId, promptParentId)
 })
+
+test("issue bridge adds anti-ping-pong guidance and defangs failed agent mentions on delegated-failure resume", async (t) => {
+  const dir = makeTempDir(t)
+  const issueId = "01a2bc64-b0fb-7915-b77e-094a9d8e20b2"
+  const threadId = "01a2bf95-5795-74d6-b5ce-4191fd5ebe19"
+  fs.mkdirSync(path.join(dir, ".multica"), { recursive: true })
+  fs.writeFileSync(
+    path.join(dir, ".multica", "daemon_task_context.json"),
+    JSON.stringify({ issue_id: issueId, agent_id: "a1", trigger_comment_id: threadId }),
+  )
+
+  const postedBodies = []
+  const logs = []
+  const bridge = createMulticaIssueBridge({
+    bridgeConfig: { defaultIssueSkills: [] },
+    log: (m) => logs.push(m),
+    cliRunner: async (args) => {
+      if (args[0] === "issue" && args[1] === "get") {
+        return JSON.stringify({ identifier: "ZHAN-87", title: "Anti ping-pong", status: "started", description: "desc" })
+      }
+      if (args[0] === "issue" && args[1] === "comment" && args[2] === "list" && args.includes("--roots-only")) {
+        return JSON.stringify([{ id: threadId, author_type: "agent", content: "root", created_at: "2026-12-29T02:00:00Z" }])
+      }
+      if (args[0] === "issue" && args[1] === "comment" && args[2] === "list" && args.includes("--thread")) {
+        return JSON.stringify([
+          { id: "c1", author_type: "system", content: "Router's delegated run failed; Doubao-KimiFast was notified to resume.", created_at: "2026-12-29T02:16:05Z" },
+        ])
+      }
+      if (args[0] === "issue" && args[1] === "comment" && args[2] === "add") {
+        const file = args[args.indexOf("--content-file") + 1]
+        postedBodies.push(fs.readFileSync(file, "utf8"))
+        return JSON.stringify({ id: "comment-posted" })
+      }
+      throw new Error(`unexpected cli call: ${args.join(" ")}`)
+    },
+  })
+
+  const prep = await bridge.prepare({
+    cwd: dir,
+    rawPrompt: "Router's delegated run failed; Doubao-KimiFast was notified to resume.",
+    driverName: "doubao",
+  })
+  assert.equal(prep.failedDelegatedAgent, "Router")
+  assert.match(prep.prompt, /请勿再次 @Router/)
+
+  await bridge.deliver({
+    issueId,
+    parentCommentId: threadId,
+    answer: "已交付 [@Router](mention://agent/abc) 请查看 @Router",
+    cwd: dir,
+    taskId: "t-pingpong-1",
+    failedDelegatedAgent: prep.failedDelegatedAgent,
+  })
+  assert.equal(postedBodies[0], "已交付 `Router` 请查看 `Router`")
+  assert.equal(logs.some((l) => l.includes("defanged @Router mention")), true)
+
+  await bridge.deliver({
+    issueId,
+    parentCommentId: threadId,
+    answer: "正常派单 @Router 请跟进",
+    cwd: dir,
+    taskId: "t-pingpong-2",
+  })
+  assert.equal(postedBodies[1], "正常派单 @Router 请跟进")
+})

@@ -510,6 +510,7 @@ export function createDesktopHarness({
               answer: delivered.text,
               cwd: session.cwd,
               taskId: task.id,
+              failedDelegatedAgent: issueCtx.failedDelegatedAgent || "",
             })
           }
           log(`task done id=${task.id} stop=end_turn bytes=${delivered.text.length}`)

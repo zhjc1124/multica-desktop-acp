@@ -11,4 +11,4 @@
 2. **`Uderwood-TZ/gemini-desktop-bridge` (via `components/gemini-desktop-bridge`)**
    - License: MIT License (`Copyright (c) 2026 Gemini Desktop Bridge contributors`)
    - See `components/gemini-desktop-bridge/LICENSE`.
-   - Enhancements in this repository: Windows `app-1.29.3` isolated desktop support (`CodexGeminiIsolated`), pure Win32 `#32770` folder picker selection/switching, structured UIA-to-Markdown response extraction (`Convert-BodyToMarkdown`), UTF-8 safe direct Python invocation, cross-process scope dialog reuse, and 5-hour/weekly quota window parsing.
+   - Enhancements in this repository: Windows `app-1.29.3` isolated desktop support (`MulticaGemini`), pure Win32 `#32770` folder picker selection/switching, structured UIA-to-Markdown response extraction (`Convert-BodyToMarkdown`), UTF-8 safe direct Python invocation, cross-process scope dialog reuse, and 5-hour/weekly quota window parsing.

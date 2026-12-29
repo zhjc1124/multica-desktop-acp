@@ -67,7 +67,7 @@ The Multica-specific protocol logic is cleanly isolated in `adapters/multica/` s
 
 ### 2. Gemini Desktop (`--driver gemini`)
 - **Transport**: Windows UI Automation (UIA) via `components/gemini-desktop-bridge`.
-- **Desktop isolation**: launches on an invisible non-input Win32 desktop (`CodexGeminiIsolated`) via `isolation.py`.
+- **Desktop isolation**: launches on an invisible non-input Win32 desktop (`MulticaGemini`) via `isolation.py`.
 - **Windows folder picker (`#32770`)**: deterministic folder attach/switch using pure Win32 messages (`WM_SETTEXT` / `BM_CLICK`, no `SendKeys` / `SendInput`), defaulting to `%USERPROFILE%\Documents\multica` without leaking subfolder prefixes.
 - **Structured UIA-to-Markdown**: `Convert-BodyToMarkdown` preserves headings, bold text, ordered/unordered lists, nested lists, code blocks, tables, and hyperlinks while stripping inline citation chip noise (`U+FFFC`) — zero clipboard interference.
 - **UTF-8 safe & fast**: direct `py.exe -3 -X utf8 server.py` invocation with UTF-8 buffer decoding and same-process fast-completion polling.

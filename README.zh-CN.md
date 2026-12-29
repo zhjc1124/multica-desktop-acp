@@ -67,7 +67,7 @@ flowchart TD
 
 ### 2. Gemini Desktop（`--driver gemini`）
 - **通信方式**：Windows UI Automation（UIA），代码位于 `components/gemini-desktop-bridge`。
-- **桌面隔离**：通过 `isolation.py` 在不可见的 Win32 桌面（`CodexGeminiIsolated`）运行。
+- **桌面隔离**：通过 `isolation.py` 在不可见的 Win32 桌面（`MulticaGemini`）运行。
 - **Windows 文件夹选择器（`#32770`）**：纯 Win32 消息驱动目录添加与切换（`WM_SETTEXT` / `BM_CLICK`，零 `SendKeys` / `SendInput`），默认挂载 `%USERPROFILE%\Documents\multica` 且不泄露子目录前缀。
 - **UIA → Markdown 结构化提取**：`Convert-BodyToMarkdown` 直接遍历 UIA 树还原标题、粗体、无序/有序/嵌套列表、代码块、表格和超链接，自动过滤引用角标与 `U+FFFC` 占位符，不干扰剪贴板。
 - **UTF-8 安全与性能优化**：直接以 `py.exe -3 -X utf8 server.py` 启动并做 UTF-8 解码，支持同进程快速完成轮询。

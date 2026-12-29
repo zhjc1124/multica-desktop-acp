@@ -25,7 +25,7 @@ using System.Diagnostics;
 using System.Text;
 using System.Runtime.InteropServices;
 public static class GeminiNative {
-    private const string IsolatedName = "CodexGeminiIsolated";
+    private const string IsolatedName = "MulticaGemini";
     private delegate bool WindowCallback(IntPtr window, IntPtr parameter);
     [DllImport("kernel32.dll")] private static extern uint GetCurrentThreadId();
     [DllImport("user32.dll")] private static extern IntPtr GetThreadDesktop(uint threadId);
@@ -2003,7 +2003,7 @@ function Invoke-DesktopAction($request) {
         switch ($request.action) {
             'status' {
                 $availability = if (Get-Login $nodes) { 'needs_login' } elseif (Get-LoginPending $nodes) { 'authorization_pending' } elseif (Get-Confirmation $nodes) { 'needs_confirmation' } elseif (Find-Composer $nodes) { 'ready' } else { 'not_ready' }
-                return @{status=$availability; application='Gemini Desktop'; busy=[bool](Get-Busy $nodes); confirmation=[bool](Get-Confirmation $nodes); accessible=$true; isolated=$true; desktop='CodexGeminiIsolated'; inputDesktop=[GeminiNative]::ActiveInputDesktop()}
+                return @{status=$availability; application='Gemini Desktop'; busy=[bool](Get-Busy $nodes); confirmation=[bool](Get-Confirmation $nodes); accessible=$true; isolated=$true; desktop='MulticaGemini'; inputDesktop=[GeminiNative]::ActiveInputDesktop()}
             }
             'authorize' {
                 $login=Get-Login $nodes

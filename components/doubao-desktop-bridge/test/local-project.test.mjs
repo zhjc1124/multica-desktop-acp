@@ -78,7 +78,7 @@ test("manual waits without clicks and logs each card once", async (t) => {
 // test's control: `attach` answers each ATTACH_PROJECT read, `states` the
 // successive STATE reads (a cold window answers signedIn without its editor
 // first).
-function flowFixture(t, { attach = () => "", states = [{ signedIn: true, input: true }] } = {}) {
+function flowFixture(t, { attach = () => "", selectAny = () => "no project row multica", states = [{ signedIn: true, input: true }] } = {}) {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "local-project-test-"))
   t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }))
   const calls = []
@@ -96,7 +96,7 @@ function flowFixture(t, { attach = () => "", states = [{ signedIn: true, input: 
       if (source === NEW_TASK) return ""
       if (source === LOCAL) return ""
       if (source === ATTACH_PROJECT("multica", false) || source === ATTACH_PROJECT("multica", true)) return attach()
-      if (source === SELECT_PROJECT_ANY("multica")) return "no project row multica"
+      if (source === SELECT_PROJECT_ANY("multica")) return selectAny()
       if (source === pickModel("自动")) return ""
       if (source === READ_AUTH) return { uiPermit: "full", storedPermit: "full" }
       if (source === PERMIT(PERMIT_LABELS.full)) return { ok: true }
@@ -142,6 +142,40 @@ test("a composer whose 项目 button hasn't rendered yet is retried after one re
   assert.equal((await askLocalProject(db, prompt, { project: "multica", permit: "full", poll: 1, total: 5000 })).text, "done")
   assert.equal(reloads(), 1)
   assert.equal(attempt, 2)
+})
+
+test("fallback SELECT_PROJECT_ANY success clears primary attachProject error and sends", async (t) => {
+  const { calls, db, reloads } = flowFixture(t, {
+    attach: () => "no project multica（可选：、、、、）",
+    selectAny: () => "",
+  })
+  assert.equal((await askLocalProject(db, prompt, { project: "multica", permit: "full", poll: 1, total: 5000 })).text, "done")
+  assert.equal(reloads(), 0)
+  assert.equal(calls.includes(SEND), true)
+})
+
+test("empty project menu options trigger one reload and recover on retry", async (t) => {
+  let attempt = 0
+  const { db, reloads } = flowFixture(t, {
+    attach: () => (++attempt === 1 ? "no project multica（可选：、、、、）" : ""),
+    selectAny: () => "no project row multica",
+  })
+  assert.equal((await askLocalProject(db, prompt, { project: "multica", permit: "full", poll: 1, total: 5000 })).text, "done")
+  assert.equal(reloads(), 1)
+  assert.equal(attempt, 2)
+})
+
+test("persistent empty project menu options fail as doubao_ui after reload without sending", async (t) => {
+  const { calls, db, reloads } = flowFixture(t, {
+    attach: () => "no project multica（可选：、、、、）",
+    selectAny: () => "no project row multica",
+  })
+  await assert.rejects(
+    askLocalProject(db, prompt, { project: "multica", permit: "full", poll: 1, total: 5000 }),
+    { code: "doubao_ui" },
+  )
+  assert.equal(reloads(), 1)
+  assert.equal(calls.includes(SEND), false)
 })
 
 test("a cold window is waited for until signedIn && input", async (t) => {
@@ -300,5 +334,94 @@ test("AC-4: a queued local turn aborted by its caller never takes the primary le
   assert.equal((await pa).text, "done")
   assert.equal(pool.held, 0, "the aborted waiter is gone and the first turn's lease is released")
   assert.deepEqual(pool.queue, [])
+})
+
+test("retries SEND when first click does not increment sends and recovers", async (t) => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "local-project-test-"))
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }))
+  let sendCalls = 0
+  let sentOk = false
+  const page = {
+    async call() { throw new Error("unexpected cdp call") },
+    async key() {},
+    async eval(source) {
+      if (source === STATE) return { signedIn: true, input: true }
+      if (source === NEW_TASK) return ""
+      if (source === LOCAL) return ""
+      if (source === ATTACH_PROJECT("multica", false)) return ""
+      if (source === pickModel("自动")) return ""
+      if (source === READ_AUTH) return { uiPermit: "full", storedPermit: "full" }
+      if (source === PERMIT(PERMIT_LABELS.full)) return { ok: true }
+      if (source === fill(prompt)) return prompt.length
+      if (source === SEND_COUNT) return 0
+      if (source === SEND) {
+        sendCalls += 1
+        if (sendCalls >= 2) sentOk = true
+        return sendCalls >= 2
+      }
+      if (source === READ_CONFIRM) return null
+      if (source === STOP) return ""
+      if (source === READ || source === readAfter()) {
+        return sentOk
+          ? { sends: 1, reply: true, finished: true, text: "done", mode: "本地运行" }
+          : { sends: 0, busy: false, reply: false, finished: false, text: "" }
+      }
+      throw new Error("unexpected page expression")
+    },
+  }
+  const db = {
+    app: { dataDir },
+    table: { auto: { label: "自动" } },
+    modelList() { return this.table },
+    connect: async () => page,
+  }
+  const out = await askLocalProject(db, prompt, { project: "multica", permit: "full", poll: 10, sendTimeout: 1000, total: 5000 })
+  assert.equal(out.text, "done")
+  assert.ok(sendCalls >= 2, `expected SEND retry, got ${sendCalls}`)
+})
+
+test("does not retry SEND when page is already busy before sends increments", async (t) => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "local-project-test-"))
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }))
+  let sendCalls = 0
+  let sendAt = 0
+  const page = {
+    async call() { throw new Error("unexpected cdp call") },
+    async key() {},
+    async eval(source) {
+      if (source === STATE) return { signedIn: true, input: true }
+      if (source === NEW_TASK) return ""
+      if (source === LOCAL) return ""
+      if (source === ATTACH_PROJECT("multica", false)) return ""
+      if (source === pickModel("自动")) return ""
+      if (source === READ_AUTH) return { uiPermit: "full", storedPermit: "full" }
+      if (source === PERMIT(PERMIT_LABELS.full)) return { ok: true }
+      if (source === fill(prompt)) return prompt.length
+      if (source === SEND_COUNT) return 0
+      if (source === SEND) {
+        sendCalls += 1
+        sendAt = Date.now()
+        return true
+      }
+      if (source === READ_CONFIRM) return null
+      if (source === STOP) return ""
+      if (source === READ || source === readAfter()) {
+        const elapsed = Date.now() - sendAt
+        return elapsed >= 250
+          ? { sends: 1, reply: true, finished: true, text: "done", mode: "本地运行" }
+          : { sends: 0, busy: true, reply: false, finished: false, text: "" }
+      }
+      throw new Error("unexpected page expression")
+    },
+  }
+  const db = {
+    app: { dataDir },
+    table: { auto: { label: "自动" } },
+    modelList() { return this.table },
+    connect: async () => page,
+  }
+  const out = await askLocalProject(db, prompt, { project: "multica", permit: "full", poll: 10, sendTimeout: 1000, total: 5000 })
+  assert.equal(out.text, "done")
+  assert.equal(sendCalls, 1)
 })
 

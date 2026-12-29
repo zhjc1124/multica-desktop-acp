@@ -40,6 +40,9 @@ const DEFAULT_RESTRICTED_DOC_CONTENT_RE =
 const TRANSIENT_ERROR_COMMENT_RE =
   /(?:AGY_ERROR:|delegated run failed;\s*[^\n.;]+?\s+was notified|These mentions did not start when the parent comment was submitted|(?:opencode|hermes)\s+session\/prompt\s+failed:|API Error:\s*Request rejected\s*\(\d+\)|claude stderr:)/i
 
+const DELEGATED_FAILURE_WAKEUP_RE =
+  /([A-Za-z0-9_.-]+)'s\s+delegated run failed;\s*[^\n.;]+?\s+was notified/i
+
 const NUDGE_ONLY_COMMENT_RE =
   /^(?:@[A-Za-z0-9_.-]+\s*)*(?:继续推进|推进|继续|ping|重试|催一下)?[\s。！!？?]*$/i
 
@@ -797,6 +800,17 @@ function isNudgeOnlyComment(c) {
   return NUDGE_ONLY_COMMENT_RE.test(cleaned)
 }
 
+function defangAgentMention(text, agentName) {
+  const name = String(agentName ?? "").trim()
+  if (!name) return String(text ?? "")
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+  const mdMentionRe = new RegExp(`\\[@${escaped}\\]\\(mention://agent/[^)]+\\)`, "gi")
+  const bareMentionRe = new RegExp(`(?<![A-Za-z0-9_.-])@${escaped}(?![A-Za-z0-9_.-])`, "gi")
+  return String(text ?? "")
+    .replace(mdMentionRe, `\`${name}\``)
+    .replace(bareMentionRe, `\`${name}\``)
+}
+
 function extractTriggerCommentBody(cleanedTrigger) {
   let text = String(cleanedTrigger ?? "").replace(/\r\n/g, "\n").trim()
   if (!text) return ""
@@ -1375,7 +1389,18 @@ export function createMulticaIssueBridge({
           const normComment = normalizeForComparison(stripPlatformNoise(c?.content || ""))
           return normComment && (normComment === normTriggerBody || normComment.includes(normTriggerBody) || normTriggerBody.includes(normComment))
         })
-      const triggerContent = [cleanedTrigger && !isDupOfThread ? cleanedTrigger : "", ISSUE_DIRECT_REPLY_GUIDANCE]
+      const delegatedFailMatch =
+        String(rawPrompt ?? "").match(DELEGATED_FAILURE_WAKEUP_RE) ||
+        String(rawThreadComments.at(-1)?.content ?? "").match(DELEGATED_FAILURE_WAKEUP_RE)
+      const failedDelegatedAgent = delegatedFailMatch?.[1] || ""
+      const antiPingPongGuidance = failedDelegatedAgent
+        ? `注意：本轮由上游 ${failedDelegatedAgent} 委派执行失败触发恢复。请勿再次 @${failedDelegatedAgent}（避免反复唤醒死循环）；若前序交付已完成，仅简短说明已交付结论与当前阻塞点并等待人类介入即可。`
+        : ""
+      const triggerContent = [
+        cleanedTrigger && !isDupOfThread ? cleanedTrigger : "",
+        ISSUE_DIRECT_REPLY_GUIDANCE,
+        antiPingPongGuidance,
+      ]
         .filter(Boolean)
         .join("\n\n")
 
@@ -1434,13 +1459,21 @@ export function createMulticaIssueBridge({
         issueId,
         parentCommentId: resolvedParentCommentId,
         prompt: prompt || cleanedTrigger || "请根据当前工作目录和任务上下文完成本轮任务。",
+        ...(failedDelegatedAgent ? { failedDelegatedAgent } : {}),
       }
     },
 
-    async deliver({ issueId, parentCommentId, answer, cwd, taskId }) {
+    async deliver({ issueId, parentCommentId, answer, cwd, taskId, failedDelegatedAgent = "" }) {
       if (!issueId) throw new Error("Missing issueId for comment delivery.")
-      const body = String(answer ?? "").trim()
+      let body = String(answer ?? "").trim()
       if (!body) throw new Error("Refusing to deliver an empty issue comment.")
+      if (failedDelegatedAgent) {
+        const defanged = defangAgentMention(body, failedDelegatedAgent)
+        if (defanged !== body) {
+          log(`issue-bridge warn: defanged @${failedDelegatedAgent} mention on delegated-failure resume reply`)
+          body = defanged
+        }
+      }
       const targetDir = cwd && fs.existsSync(cwd) ? cwd : process.cwd()
       const safeTaskId = String(taskId || "reply").replace(/[^A-Za-z0-9_-]/g, "")
       const replyFile = path.join(targetDir, `.multica-reply-${safeTaskId}.md`)

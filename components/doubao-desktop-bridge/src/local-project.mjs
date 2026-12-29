@@ -40,7 +40,25 @@ export const ATTACH_PROJECT = (name, exact = false) =>
   const name = ${JSON.stringify(name)};
   const box = $("[data-testid=chat_input]");
   if (!box) return "no chat_input";
-  const first = (e) => ((e.innerText || "").split("\\n")[0] || "").trim();
+  const esc = () => document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+  const first = (e) => ((e.innerText || e.textContent || "").split("\\n")[0] || "").trim();
+  const isVisible = (el) => {
+    if (!el || typeof el.getBoundingClientRect !== "function") return false;
+    const style = window.getComputedStyle ? window.getComputedStyle(el) : null;
+    if (style && (style.display === "none" || style.visibility === "hidden" || Number(style.opacity) === 0)) return false;
+    const rect = el.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
+  };
+  const findMenu = (requireText = true) => {
+    const menus = $$('[role=listbox],[role=menu]').filter((m) => $$('[role=menuitem],[role=option]', m).length);
+    if (!menus.length) return null;
+    const visible = menus.filter(isVisible);
+    if (!requireText) return visible[visible.length - 1] || menus[menus.length - 1] || null;
+    const withText = menus.filter((m) => $$('[role=menuitem],[role=option]', m).some((it) => first(it).length > 0));
+    if (!withText.length) return null;
+    const visibleWithText = withText.filter(isVisible);
+    return visibleWithText[visibleWithText.length - 1] || withText[withText.length - 1] || null;
+  };
   const labelled = (e, label) => [e.getAttribute("title"), e.getAttribute("aria-label"), first(e)].includes(label);
   const inComposer = () => [...box.querySelectorAll("button,[role=button]")].find((e) => labelled(e, "项目"));
   const inToolbar = () => {
@@ -55,18 +73,22 @@ export const ATTACH_PROJECT = (name, exact = false) =>
   }
   if (!btn) return "no 项目 button in composer";
   // 已经是目标项目时按钮就写着项目名，不必再点一次
-  if (first(btn) === name || (btn.innerText || "").trim() === name) return "";
+  if (first(btn) === name || (btn.innerText || btn.textContent || "").trim() === name) return "";
   let list;
   for (let attempt = 0; attempt < 3 && !list; attempt++) {
     press(btn);
-    for (let i = 0; i < 20 && !list; i++) { await wait(100); list = $$('[role=listbox],[role=menu]').find((m) => $$('[role=menuitem],[role=option]', m).length); }
+    for (let i = 0; i < 20 && !list; i++) { await wait(100); list = findMenu(true); }
     if (!list) await wait(300);
   }
+  if (!list) list = findMenu(false);
   if (!list) return "no project list opened";
   await wait(80);
   const items = $$('[role=menuitem],[role=option]', list);
-  const it = items.find((e) => first(e) === name) || (!${exact} && items.find((e) => (e.innerText || "").trim().startsWith(name)));
-  if (!it) return "no project " + name + "（可选：" + items.map(first).join("、") + "）";
+  const it = items.find((e) => first(e) === name) || (!${exact} && items.find((e) => (e.innerText || e.textContent || "").trim().startsWith(name)));
+  if (!it) {
+    esc();
+    return "no project " + name + "（可选：" + items.map(first).join("、") + "）";
+  }
   press(it);
   await wait(250);
   return "";
@@ -83,12 +105,26 @@ export const SELECT_PROJECT_ANY = (name) => pageJs(`
   const name = ${JSON.stringify(name)};
   const box = $("[data-testid=chat_input]");
   if (!box) return "no chat_input";
-  if ((box.innerText || "").includes(name)) return "";
+  if ((box.innerText || box.textContent || "").includes(name)) return "";
   const esc = () => document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
-  const first = (e) => (e.innerText || "").split("\\n")[0].trim();
+  const first = (e) => ((e.innerText || e.textContent || "").split("\\n")[0] || "").trim();
+  const isVisible = (el) => {
+    if (!el || typeof el.getBoundingClientRect !== "function") return false;
+    const style = window.getComputedStyle ? window.getComputedStyle(el) : null;
+    if (style && (style.display === "none" || style.visibility === "hidden" || Number(style.opacity) === 0)) return false;
+    const rect = el.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
+  };
   const openMenu = async (el) => {
     press(el);
-    for (let i = 0; i < 15; i++) { await wait(100); const list = $$("[role=menu],[role=listbox]").find((m) => $$("[role=menuitem],[role=option]", m).length); if (list) return list; }
+    for (let i = 0; i < 15; i++) {
+      await wait(100);
+      const menus = $$("[role=menu],[role=listbox]").filter((m) => $$("[role=menuitem],[role=option]", m).some((it) => first(it).length > 0));
+      if (menus.length) {
+        const visible = menus.filter(isVisible);
+        return visible[visible.length - 1] || menus[menus.length - 1] || null;
+      }
+    }
     return null;
   };
   const pickIn = async (list) => {
@@ -278,19 +314,23 @@ async function runOnPage(db, page, borrowed, prompt, {
       } catch (e) {
         primary = String(e?.message ?? e)
         lastErr = primary
-        if (!exactProject) try {
-          const why = await page.eval(SELECT_PROJECT_ANY(project))
-          if (why) lastErr = why
-        } catch (e2) {
-          lastErr = String(e2?.message ?? e2)
+        if (!exactProject) {
+          try {
+            const why = await page.eval(SELECT_PROJECT_ANY(project))
+            lastErr = why ? why : ""
+          } catch (e2) {
+            lastErr = String(e2?.message ?? e2)
+          }
         }
-        if (!lastErr) lastErr = "绑定失败"
       }
       if (lastErr) {
         // 精确模式是硬门禁：绑不上就绝不发送。lenient（显式或环境变量开启）
         // 不能绕过它——本地模式会真改文件，绑错项目就是写错文件夹。
         if (!lenient || exactProject) {
-          if (/^(no chat_input|no 项目 button in composer|no project list opened)$/.test(primary)) {
+          const isTransientProjectUi =
+            /^(?:no chat_input|no 项目 button in composer|no project list opened)$/.test(primary) ||
+            /^no project .*（可选：[、\s]*）$/.test(primary)
+          if (isTransientProjectUi) {
             const state = await page.eval(STATE).catch(() => null)
             const read = await page.eval(READ).catch(() => null)
             throw new DoubaoError(`绑定豆包项目「${project}」失败：${lastErr}（页面控件尚未就绪；url=${state?.url || "?"} mode=${read?.mode || "?"}）`, "doubao_ui")
@@ -344,6 +384,9 @@ async function runOnPage(db, page, borrowed, prompt, {
   let changed = Date.now()
   let sawBusy = false
   const start = Date.now()
+  let lastSendAttempt = start
+  let sendRetries = 0
+  const sendRetryIntervalMs = Math.max(200, Math.min(2500, Math.floor(sendTimeout / 5)))
   const waitingCards = new Set()
   try {
     for (let sent = false; ; ) {
@@ -352,9 +395,21 @@ async function runOnPage(db, page, borrowed, prompt, {
       const r = await page.eval(previous ? readAfter(previous) : READ)
       for (const a of r.acts || []) acts.add(a)
       if (!sent) {
-        if (r.sends > sentBaseline) sent = true
-        else if (Date.now() - start > sendTimeout) throw new Error("消息没有发出")
-        else continue
+        if (r.sends > sentBaseline) {
+          sent = true
+        } else if (Date.now() - start > sendTimeout) {
+          throw new Error("消息没有发出")
+        } else {
+          if (!r.busy && sendRetries < 3 && Date.now() - lastSendAttempt >= sendRetryIntervalMs) {
+            lastSendAttempt = Date.now()
+            sendRetries += 1
+            const clicked = await page.eval(SEND).catch(() => false)
+            if (!clicked && typeof page.key === "function") {
+              await page.key("Enter", { keyCode: 13, text: "\r" }).catch(() => {})
+            }
+          }
+          continue
+        }
       }
       const card = await page.eval(READ_CONFIRM)
       const decision = evaluateConfirmCard(card, confirmPolicy)

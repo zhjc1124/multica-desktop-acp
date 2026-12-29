@@ -6,7 +6,7 @@ from pathlib import Path
 import subprocess
 
 
-DESKTOP_NAME = "CodexGeminiIsolated"
+DESKTOP_NAME = "MulticaGemini"
 DESKTOP_READOBJECTS = 0x0001
 DESKTOP_CREATEWINDOW = 0x0002
 DESKTOP_CREATEMENU = 0x0004
@@ -165,7 +165,7 @@ def terminate_isolated_gemini(expected_pid):
 
 class IsolatedDesktop:
     def __init__(self, name=DESKTOP_NAME):
-        if not name.startswith("CodexGemini"):
+        if not name.startswith("MulticaGemini"):
             raise ValueError("Invalid isolated desktop name.")
         self.name = name
         self.handle = user32.OpenDesktopW(name, 0, False, DESKTOP_ACCESS)
