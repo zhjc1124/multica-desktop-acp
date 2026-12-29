@@ -418,7 +418,8 @@ async function runOnPage(db, page, borrowed, prompt, {
       for (const a of r.acts || []) acts.add(a)
       if (!sent) {
         if (r.busy) sawBusy = true
-        if (r.sends > sentBaseline) {
+        const newReply = Boolean(r.reply && (!previous || (r.id && r.id !== previous)))
+        if (r.sends > sentBaseline || r.busy || newReply) {
           sent = true
         } else if (Date.now() - start > sendTimeout) {
           const diag = await page.eval(SEND_DIAG).catch(() => null)

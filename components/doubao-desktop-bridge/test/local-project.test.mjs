@@ -526,3 +526,60 @@ test("fresh-task send timeout fails after exhausting the single reload retry", a
   assert.ok(logs.filter((line) => line.includes("send_timeout:")).length >= 2)
 })
 
+test("resumed turn accepts send when virtualized list shrinks sends count while busy is true", async (t) => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "local-project-test-"))
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }))
+  const scope = ["local", "ZHAN-88", "multica"]
+  const workDir = path.join(dataDir, "work-conversations")
+  fs.mkdirSync(workDir, { recursive: true, mode: 0o700 })
+  const { createHash } = await import("node:crypto")
+  const key = createHash("sha256").update(JSON.stringify(scope)).digest("hex")
+  fs.writeFileSync(
+    path.join(workDir, key),
+    JSON.stringify({ v: 2, conversationId: "38461700298575106", url: "chrome://doubaowork-chat/chat/38461700298575106" }),
+  )
+  let sendCalls = 0
+  let stopCalls = 0
+  let readCalls = 0
+  const page = {
+    async call() { throw new Error("unexpected cdp call") },
+    async key() {},
+    async eval(source) {
+      if (source === STATE) return { url: "chrome://doubaowork-chat/chat/38461700298575106", signedIn: true, input: true }
+      if (source === pickModel("自动")) return ""
+      if (source === READ_AUTH) return { uiPermit: "full", storedPermit: "full" }
+      if (source === PERMIT(PERMIT_LABELS.full)) return { ok: true }
+      if (source === fill(prompt)) return prompt.length
+      if (source === SEND_COUNT) return 4
+      if (source === SEND) { sendCalls += 1; return true }
+      if (source === READ_CONFIRM) return null
+      if (source === STOP) { stopCalls += 1; return "" }
+      if (source === READ) return { sends: 4, reply: true, finished: true, busy: false, id: "msg-4" }
+      if (source === readAfter("msg-4")) {
+        readCalls += 1
+        return readCalls < 3
+          ? { sends: 3, busy: true, reply: false, finished: false, text: "" }
+          : { sends: 3, busy: false, reply: true, finished: true, id: "msg-5", text: "v2.4 done", mode: "本地运行" }
+      }
+      throw new Error("unexpected page expression")
+    },
+  }
+  const db = {
+    app: { dataDir },
+    table: { auto: { label: "自动" } },
+    modelList() { return this.table },
+    connect: async () => page,
+  }
+  const out = await askLocalProject(db, prompt, {
+    project: "multica",
+    workScope: scope,
+    permit: "full",
+    poll: 10,
+    sendTimeout: 1000,
+    total: 5000,
+  })
+  assert.equal(out.text, "v2.4 done")
+  assert.equal(sendCalls, 1)
+  assert.equal(stopCalls, 0)
+})
+

@@ -408,4 +408,77 @@ test("AC-5: a resumed work on a pooled page starts no new task and releases the 
 
 function expectRoute(n) { return `doubaowork://doubaowork-chat/chat/${n}` }
 
+test("cloud: resumed turn accepts send when virtualized list shrinks sends count while busy is true", async (t) => {
+  const scope = ["cloud", "DEMO-VIRT"]
+  const { db } = mappingFixture(t, scope, JSON.stringify({
+    v: 2,
+    conversationId: "12345",
+    url: "chrome://doubaowork-chat/chat/12345",
+  }))
+  let reads = 0
+  let stops = 0
+  const page = {
+    async call() { throw new Error("unexpected cdp call") },
+    async eval(source) {
+      if (source === STATE) return { url: "chrome://doubaowork-chat/chat/12345", signedIn: true, input: true }
+      if (source === READ) return { sends: 4, reply: true, finished: true, busy: false, id: "msg-4" }
+      if (source === pickModel("自动")) return ""
+      if (source === fill("third")) return 5
+      if (source === SEND_COUNT) return 4
+      if (source === SEND) return true
+      if (source === readAfter("msg-4")) {
+        reads += 1
+        return reads < 3
+          ? { sends: 3, busy: true, reply: false, finished: false, text: "" }
+          : { sends: 3, busy: false, reply: true, finished: true, id: "msg-5", text: "ok-virt", reason: "succeed" }
+      }
+      throw new Error("unexpected page expression")
+    },
+  }
+  db.connect = async () => page
+  db.modelList = () => ({ auto: { label: "自动" } })
+  db.stale = () => false
+  const out = await db.ask("third", { workScope: scope, poll: 5, total: 5000, sendTimeout: 300 })
+  assert.equal(out.text, "ok-virt")
+  assert.equal(stops, 0)
+})
+
+test("readAfter falls back to numeric BigInt comparison when previous message is virtualized out of DOM", () => {
+  const expr = readAfter("1000")
+  const runWithReplies = (ids) => {
+    const elements = ids.map((id) => ({
+      __reactFiber$test: {
+        memoizedProps: {
+          message: {
+            message_id: id,
+            content_blocks_v2: [{ block_type: 10000, content: { text_block: { text: `m${id}` } } }],
+            ext: { is_finish: "1" },
+          },
+        },
+      },
+    }))
+    const fakeDocument = {
+      querySelector: () => null,
+      querySelectorAll: (sel) => {
+        if (sel === "[data-testid=send_message]") return [{}, {}, {}]
+        if (sel === "[data-testid=receive_message]") return elements
+        return []
+      },
+    }
+    const fn = new Function("document", `return (${expr})`)
+    return fn(fakeDocument)
+  }
+  // When "1000" is scrolled out of DOM, only numeric IDs > 1000 are kept.
+  return Promise.all([
+    runWithReplies(["999", "1001"]).then((res) => {
+      assert.equal(res.reply, true)
+      assert.equal(res.id, "1001")
+      assert.equal(res.text, "m1001")
+    }),
+    runWithReplies(["998", "999"]).then((res) => {
+      assert.equal(res.reply, false)
+    }),
+  ])
+})
+
 

@@ -1014,7 +1014,18 @@ export const readAfter = (previousId = "") => js(`
   const previous = ${JSON.stringify(previousId)};
   const idOf = (m) => String(m?.message_id || m?.unique_id || "");
   const boundary = previous ? replies.findIndex((el) => idOf(message(el)) === previous) : -1;
-  const turnReplies = previous && boundary < 0 ? [] : replies.slice(boundary + 1);
+  const isNum = (s) => /^\\d+$/.test(s);
+  const prevNum = isNum(previous) ? BigInt(previous) : null;
+  const turnReplies = !previous
+    ? replies
+    : boundary >= 0
+      ? replies.slice(boundary + 1)
+      : prevNum !== null
+        ? replies.filter((el) => {
+            const id = idOf(message(el));
+            return isNum(id) && BigInt(id) > prevNum;
+          })
+        : [];
   const ACTS = ${JSON.stringify(ACTS)};
   // every reply of the task: each request opens a task of its own, and an
   // agent's steps can come as messages before the one that answers
@@ -2060,7 +2071,8 @@ export class Doubao {
       // 护栏已关闭：智能体执行动作（r.acts）或模式漂移不再强杀任务，照常等待
       // 回复完成；acts 仍会出现在读取结果里供上层记录。
       if (!sent) {
-        if (r.sends > sentBaseline) sent = true
+        const newReply = Boolean(r.reply && (!previous || (r.id && r.id !== previous)))
+        if (r.sends > sentBaseline || r.busy || newReply) sent = true
         else if (Date.now() - start > sendTimeout) throw new DoubaoError("豆包没有发出这条消息。", "doubao_ui")
         else continue
       }
