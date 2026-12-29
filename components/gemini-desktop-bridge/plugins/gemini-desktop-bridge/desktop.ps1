@@ -1537,8 +1537,8 @@ function Submit-Prompt([string]$prompt, [string]$mode, [string]$requestedModel, 
     }
     if ($existing -and !(Is-Blank $existing)) {
         # Recover cleanly from a stale unsent draft left by a crashed/timed-out submit
-        # only when the view has no conversation and is not busy.
-        if (!(Get-LatestQuery $nodes) -and !(Get-Busy $nodes)) {
+        # whenever the isolated window is idle and not awaiting confirmation.
+        if (!(Get-Busy $nodes) -and !(Get-Confirmation $nodes)) {
             try {
                 [GeminiNative]::AssertIsolated()
                 $existing.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue('')
@@ -1777,16 +1777,46 @@ function Submit-Prompt([string]$prompt, [string]$mode, [string]$requestedModel, 
     }
     if (!$valueSet) { throw "Could not write prompt into Gemini composer after retrying: $lastSetError" }
     $send = $null
+    $expectedNorm = Normalize-Query $prompt
+    $lastValLen = -1
+    $lastMatched = $false
+    $lastSendFound = $false
+    $lastSendEnabled = $false
     for ($i = 0; $i -lt 40 -and !$send; $i++) {
         Start-Sleep -Milliseconds 150
         $nodes = @(Get-Nodes)
         $edit = Find-Composer $nodes
-        if ($edit -and (Normalize-Query (Get-Value $edit)) -ceq (Normalize-Query $prompt)) {
-            $candidate = Find-Named $nodes @('发送', 'Send', 'Send message') $types::Button
-            if ($candidate -and $candidate.Current.IsEnabled) { $send = $candidate }
+        $lastMatched = $false
+        $lastValLen = -1
+        if ($edit) {
+            $val = Get-Value $edit
+            $lastValLen = $val.Length
+            $lastMatched = ((Normalize-Query $val) -ceq $expectedNorm)
+        }
+        $candidate = Find-Named $nodes @('发送', 'Send', 'Send message') $types::Button
+        $lastSendFound = [bool]$candidate
+        $lastSendEnabled = [bool]($candidate -and $candidate.Current.IsEnabled)
+        if ($edit -and $lastMatched -and $lastSendEnabled) {
+            $send = $candidate
+            break
+        }
+        if (($i -eq 10 -or $i -eq 22) -and $edit) {
+            [GeminiNative]::AssertIsolated()
+            try { $edit.SetFocus() } catch {}
+            if (!$lastMatched -and ((Is-Blank $edit) -or $lastValLen -eq 0)) {
+                try { $edit.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue($prompt) } catch {}
+            }
         }
     }
-    if (!$send) { throw 'The exact prompt could not be verified in Gemini. A draft may remain visible; no send was attempted.' }
+    if (!$send) {
+        if ($edit) {
+            try {
+                [GeminiNative]::AssertIsolated()
+                $edit.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue('')
+            } catch {}
+        }
+        throw "The exact prompt could not be verified in Gemini (edit=$([bool]$edit) matched=$lastMatched valLen=$lastValLen promptLen=$($prompt.Length) sendFound=$lastSendFound sendEnabled=$lastSendEnabled). No send was attempted."
+    }
     if ((Get-Confirmation $nodes) -or (!$reusing -and (Get-LatestQuery $nodes))) {
         throw 'Gemini changed views while preparing the message. No send was attempted.'
     }
