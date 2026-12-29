@@ -280,13 +280,7 @@ def desktop(action, **arguments):
             # The user's Gemini may have started while the probe was running.
             if gemini_windows("Default") or input_desktop_name() == DESKTOP_NAME:
                 return {"status": "error", "message": "Desktop isolation changed during startup. No isolated launch attempted."}
-            process = desk.launch([
-                app,
-                "--force-renderer-accessibility",
-                "--disable-backgrounding-occluded-windows",
-                "--disable-renderer-backgrounding",
-                "--disable-background-timer-throttling",
-            ], app.parent, breakaway=True)
+            process = desk.launch([app, "--force-renderer-accessibility"], app.parent, breakaway=True)
             process.close()
             time.sleep(1)
             reply = worker(desk, action, arguments)

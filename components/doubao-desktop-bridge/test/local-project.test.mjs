@@ -3,7 +3,7 @@ import assert from "node:assert/strict"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
-import { askLocalProject, LOCAL, ATTACH_PROJECT, SELECT_PROJECT_ANY } from "../src/local-project.mjs"
+import { askLocalProject, LOCAL, ATTACH_PROJECT, SELECT_PROJECT_ANY, SEND_DIAG } from "../src/local-project.mjs"
 import { STATE, NEW_TASK, READ, readAfter, SEND_COUNT, STOP, READ_AUTH, READ_CONFIRM, CLICK_CONFIRM, PERMIT, PERMIT_LABELS, fill, SEND, pickModel, Doubao } from "../src/doubao.mjs"
 import { workKeyOf } from "../src/page-pool.mjs"
 import { DEFAULT_LOCAL_PARALLEL } from "../src/concurrency.mjs"
@@ -423,5 +423,106 @@ test("does not retry SEND when page is already busy before sends increments", as
   const out = await askLocalProject(db, prompt, { project: "multica", permit: "full", poll: 10, sendTimeout: 1000, total: 5000 })
   assert.equal(out.text, "done")
   assert.equal(sendCalls, 1)
+})
+
+function sendTimeoutFixture(t, { diag, recoverOnReload = false } = {}) {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "local-project-test-"))
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }))
+  let reloads = 0
+  let recovered = false
+  const logs = []
+  const page = {
+    async call(method) {
+      if (method !== "Page.reload") throw new Error("unexpected cdp " + method)
+      reloads += 1
+      if (recoverOnReload) recovered = true
+    },
+    async key() {},
+    async eval(source) {
+      if (source === STATE) return { signedIn: true, input: true }
+      if (source === NEW_TASK) return ""
+      if (source === LOCAL) return ""
+      if (source === ATTACH_PROJECT("multica", false)) return ""
+      if (source === pickModel("自动")) return ""
+      if (source === READ_AUTH) return { uiPermit: "full", storedPermit: "full" }
+      if (source === PERMIT(PERMIT_LABELS.full)) return { ok: true }
+      if (source === fill(prompt)) return prompt.length
+      if (source === SEND_COUNT) return 0
+      if (source === SEND) return true
+      if (source === SEND_DIAG) return diag
+      if (source === READ_CONFIRM) return null
+      if (source === STOP) return ""
+      if (source === READ || source === readAfter()) {
+        return recovered
+          ? { sends: 1, reply: true, finished: true, text: "done", mode: "本地运行" }
+          : { sends: 0, busy: false, reply: false, finished: false, text: "" }
+      }
+      throw new Error("unexpected page expression")
+    },
+  }
+  const db = {
+    app: { dataDir },
+    table: { auto: { label: "自动" } },
+    modelList() { return this.table },
+    connect: async () => page,
+  }
+  const run = () => askLocalProject(db, prompt, {
+    project: "multica",
+    permit: "full",
+    poll: 10,
+    sendTimeout: 120,
+    total: 5000,
+    log: (msg) => logs.push(msg),
+  })
+  return { run, logs, reloads: () => reloads }
+}
+
+test("fresh-task send timeout reloads once with diagnostics and recovers", async (t) => {
+  const { run, logs, reloads } = sendTimeoutFixture(t, {
+    diag: {
+      url: "chrome://doubaowork-chat/chat",
+      editorLen: 11,
+      sendBtn: { disabled: false, ariaDisabled: "", hidden: false },
+      sends: 0,
+      toasts: [],
+    },
+    recoverOnReload: true,
+  })
+  const out = await run()
+  assert.equal(out.text, "done")
+  assert.equal(reloads(), 1)
+  assert.ok(logs.some((line) => line.includes("send_timeout:") && line.includes('"editorLen":11')))
+})
+
+test("fresh-task send timeout does not reload when SEND_DIAG indicates message may have been dispatched", async (t) => {
+  const { run, logs, reloads } = sendTimeoutFixture(t, {
+    diag: {
+      url: "chrome://doubaowork-chat/chat/999",
+      editorLen: 0,
+      sendBtn: { disabled: false, ariaDisabled: "", hidden: false },
+      sends: 0,
+      toasts: [],
+    },
+    recoverOnReload: true,
+  })
+  await assert.rejects(run(), /消息没有发出/)
+  assert.equal(reloads(), 0)
+  assert.ok(logs.some((line) => line.includes("send_timeout:") && line.includes("chat/999")))
+})
+
+test("fresh-task send timeout fails after exhausting the single reload retry", async (t) => {
+  const { run, logs, reloads } = sendTimeoutFixture(t, {
+    diag: {
+      url: "chrome://doubaowork-chat/chat",
+      editorLen: 11,
+      sendBtn: { disabled: true, ariaDisabled: "true", hidden: false },
+      sends: 0,
+      toasts: ["发送失败"],
+    },
+    recoverOnReload: false,
+  })
+  await assert.rejects(run(), /消息没有发出/)
+  assert.equal(reloads(), 1)
+  assert.ok(logs.filter((line) => line.includes("send_timeout:")).length >= 2)
 })
 

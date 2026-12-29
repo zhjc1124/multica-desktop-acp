@@ -1,7 +1,9 @@
+import ctypes
 import json
 import os
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -10,7 +12,11 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from desktop_isolation.win32 import (
     ERROR_ACCESS_DENIED,
+    EXTENDED_STARTUPINFO_PRESENT,
     IsolatedDesktop,
+    PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+    STARTF_USESTDHANDLES,
+    StartupInfoEx,
     WAIT_OBJECT_0,
     WAIT_TIMEOUT,
     input_desktop_name,
@@ -138,6 +144,81 @@ class DesktopIsolationTests(unittest.TestCase):
         self.assertEqual(res["terminated_pids"], [201])
         self.assertEqual(res["failed_pids"], [])
         fake_kernel32.TerminateProcess.assert_called_once_with(999, 1)
+
+    def test_launch_clears_inherited_standard_handles(self):
+        captured = {}
+        fake_k32 = mock.MagicMock()
+        fake_k32.CreateFileW.return_value = 777
+
+        def fake_init_attr(buf, count, flags, size_ptr):
+            if buf is None:
+                size_ptr._obj.value = 64
+                return False
+            return True
+
+        fake_k32.InitializeProcThreadAttributeList.side_effect = fake_init_attr
+        fake_k32.UpdateProcThreadAttribute.return_value = True
+
+        def fake_create_process(*args):
+            captured["inherit_handles"] = args[4]
+            captured["creation_flags"] = args[5]
+            captured["startup_ex"] = args[8]._obj
+            args[9]._obj.hProcess = 111
+            args[9]._obj.hThread = 222
+            args[9]._obj.dwProcessId = 333
+            return True
+
+        fake_k32.CreateProcessW.side_effect = fake_create_process
+        desk = object.__new__(IsolatedDesktop)
+        desk.name = "MulticaGemini"
+        desk.handle = 42
+        with mock.patch("desktop_isolation.win32.input_desktop_name", return_value="Default"), \
+             mock.patch("desktop_isolation.win32._apis", return_value=(mock.MagicMock(), fake_k32)):
+            proc = desk.launch(["C:\\app\\Gemini.exe"])
+        self.assertEqual(proc.pid, 333)
+        create_file_args = fake_k32.CreateFileW.call_args[0]
+        self.assertEqual(create_file_args[0], "NUL")
+        self.assertTrue(create_file_args[3]._obj.bInheritHandle)
+        update_args = fake_k32.UpdateProcThreadAttribute.call_args[0]
+        self.assertEqual(update_args[2], PROC_THREAD_ATTRIBUTE_HANDLE_LIST)
+        self.assertTrue(captured["inherit_handles"])
+        self.assertTrue(captured["creation_flags"] & EXTENDED_STARTUPINFO_PRESENT)
+        startup_ex = captured["startup_ex"]
+        self.assertEqual(startup_ex.StartupInfo.cb, ctypes.sizeof(StartupInfoEx))
+        self.assertTrue(startup_ex.StartupInfo.dwFlags & STARTF_USESTDHANDLES)
+        self.assertEqual(startup_ex.StartupInfo.hStdInput, 777)
+        self.assertEqual(startup_ex.StartupInfo.hStdOutput, 777)
+        self.assertEqual(startup_ex.StartupInfo.hStdError, 777)
+        fake_k32.DeleteProcThreadAttributeList.assert_called_once()
+        closed_handles = [call[0][0] for call in fake_k32.CloseHandle.call_args_list]
+        self.assertIn(777, closed_handles)
+        self.assertIn(222, closed_handles)
+
+    @unittest.skipUnless(_has_interactive_desktop(), "requires an unlocked interactive Windows desktop")
+    def test_launched_process_gets_nul_stdio_handles_not_parent_pipes(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out_path = Path(tmpdir) / "stdio.json"
+            probe_code = (
+                "import ctypes, json, sys; "
+                "k32 = ctypes.WinDLL('kernel32'); "
+                "k32.GetStdHandle.argtypes = [ctypes.c_int]; "
+                "k32.GetStdHandle.restype = ctypes.c_void_p; "
+                "k32.GetFileType.argtypes = [ctypes.c_void_p]; "
+                "k32.GetFileType.restype = ctypes.c_uint; "
+                "types = {str(n): k32.GetFileType(k32.GetStdHandle(n)) for n in (-10, -11, -12)}; "
+                "sys.stdout.write('probe-out\\n'); sys.stdout.flush(); "
+                "sys.stderr.write('probe-err\\n'); sys.stderr.flush(); "
+                f"open({str(out_path)!r}, 'w', encoding='utf-8').write(json.dumps(types))"
+            )
+            with IsolatedDesktop("CodexAgentTest") as desktop:
+                proc = desktop.launch([sys.executable, "-c", probe_code])
+                try:
+                    self.assertEqual(proc.wait(20), 0)
+                finally:
+                    proc.close()
+            types = json.loads(out_path.read_text(encoding="utf-8"))
+            self.assertEqual(types["-11"], 2)  # FILE_TYPE_CHAR (NUL), not FILE_TYPE_PIPE (3)
+            self.assertEqual(types["-12"], 2)
 
 
 if __name__ == "__main__":

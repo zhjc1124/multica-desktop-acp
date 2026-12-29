@@ -38,6 +38,8 @@ public static class GeminiNative {
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] private static extern int GetWindowText(IntPtr window, StringBuilder text, int capacity);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] private static extern int GetClassName(IntPtr window, StringBuilder className, int capacity);
     [DllImport("user32.dll")] private static extern int GetDlgCtrlID(IntPtr window);
+    [StructLayout(LayoutKind.Sequential)] private struct RECT { public int Left, Top, Right, Bottom; }
+    [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr window, out RECT rect);
     [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr window);
     [DllImport("user32.dll")] private static extern bool PostMessage(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] private static extern IntPtr SendMessage(IntPtr window, uint message, IntPtr wParam, string lParam);
@@ -67,7 +69,10 @@ public static class GeminiNative {
     }
     public static IntPtr FindGeminiWindow() {
         AssertIsolated();
-        IntPtr result = IntPtr.Zero;
+        IntPtr bestWindow = IntPtr.Zero;
+        bool bestIsMainSize = false;
+        bool bestIsExactGemini = false;
+        long bestArea = -1;
         EnumDesktopWindows(GetThreadDesktop(GetCurrentThreadId()), (window, unused) => {
             if (!IsWindowVisible(window)) return true;
             uint pid; GetWindowThreadProcessId(window, out pid);
@@ -76,12 +81,32 @@ public static class GeminiNative {
             if (normalized != "Gemini" && normalized != "Google Gemini") return true;
             try {
                 using (var process = Process.GetProcessById((int)pid)) {
-                    if (process.ProcessName == "Gemini") { result = window; return false; }
+                    if (process.ProcessName != "Gemini") return true;
                 }
-            } catch (ArgumentException) { }
+            } catch (ArgumentException) { return true; }
+            RECT rect;
+            long area = 0;
+            bool isMainSize = false;
+            if (GetWindowRect(window, out rect)) {
+                int width = Math.Max(0, rect.Right - rect.Left);
+                int height = Math.Max(0, rect.Bottom - rect.Top);
+                area = (long)width * height;
+                isMainSize = width >= 700 && height >= 600;
+            }
+            bool isExactGemini = normalized == "Gemini";
+            bool better = bestWindow == IntPtr.Zero
+                || (isMainSize && !bestIsMainSize)
+                || (isMainSize == bestIsMainSize && isExactGemini && !bestIsExactGemini)
+                || (isMainSize == bestIsMainSize && isExactGemini == bestIsExactGemini && area > bestArea);
+            if (better) {
+                bestWindow = window;
+                bestIsMainSize = isMainSize;
+                bestIsExactGemini = isExactGemini;
+                bestArea = area;
+            }
             return true;
         }, IntPtr.Zero);
-        return result;
+        return bestWindow;
     }
     public static IntPtr FindFolderPickerWindow() {
         AssertIsolated();
@@ -377,7 +402,7 @@ function Get-Confirmation($nodes) {
 }
 
 function Get-Login($nodes) {
-    return Find-Named $nodes @('登录', 'Sign in', 'Sign In') $types::Button
+    return Find-Named $nodes @('登录', 'Sign in', 'Sign In') $types::Button -OutsideMessages
 }
 
 function Get-LoginPending($nodes) {
@@ -1596,40 +1621,60 @@ function Submit-Prompt([string]$prompt, [string]$mode, [string]$requestedModel, 
             }
         }
         if (!$toggleButton) {
-            $newChat = Find-Named $nodes $newNames $types::Hyperlink
-            if (!$newChat) { throw 'New chat control not found. Open the main Gemini window.' }
-            $previousUrl = (Get-Conversation $nodes).conversation
-            Invoke-Control $newChat
-            $lastToggle = $null
-            $lastEdit = $null
-            $lastBlank = $false
-            $lastOldQuery = $null
-            for ($i = 0; $i -lt 40; $i++) {
-                Start-Sleep -Milliseconds 250
-                $nodes = @(Get-Nodes)
-                if (Get-Confirmation $nodes) { throw 'Gemini is awaiting confirmation.' }
-                $lastToggle = Find-Named $nodes $buttonNames $types::Button
-                $lastEdit = Find-Composer $nodes
-                $lastBlank = [bool]($lastEdit -and (Is-Blank $lastEdit))
-                $lastOldQuery = Get-LatestQuery $nodes
-                if ($lastToggle -and $lastEdit -and $lastBlank -and !$lastOldQuery) {
-                    $toggleButton = $lastToggle
-                    break
-                }
-                if ($i -eq 12) {
-                    $retryNew = Find-Named $nodes $newNames $types::Hyperlink
-                    if ($retryNew) {
-                        try {
-                            [GeminiNative]::AssertIsolated()
-                            Invoke-Control $retryNew
-                        } catch {}
+            $newChat = $null
+            for ($waitIdx = 0; $waitIdx -lt 20; $waitIdx++) {
+                $latestWin = [GeminiNative]::FindGeminiWindow()
+                if ($latestWin -ne [IntPtr]::Zero) { $script:window = $latestWin }
+                if (!(Get-Busy $nodes)) {
+                    $curToggle = Find-Named $nodes $buttonNames $types::Button
+                    $curEdit = Find-Composer $nodes
+                    $curOldQuery = Get-LatestQuery $nodes
+                    if ($curToggle -and $curEdit -and (Is-Blank $curEdit) -and !$curOldQuery) {
+                        $toggleButton = $curToggle
+                        break
                     }
                 }
+                $newChat = Find-Named $nodes $newNames $types::Hyperlink
+                if (!$newChat) { $newChat = Find-Named $nodes $newNames $types::Button }
+                if ($newChat) { break }
+                Start-Sleep -Milliseconds 500
+                $nodes = @(Get-Nodes)
             }
             if (!$toggleButton) {
-                $inDesk = 'unknown'
-                try { $inDesk = [GeminiNative]::ActiveInputDesktop() } catch {}
-                throw "A fresh Gemini $mode conversation could not be verified (nodes=$($nodes.Count) toggle=$([bool]$lastToggle) edit=$([bool]$lastEdit) blank=$lastBlank oldQuery=$([bool]$lastOldQuery) input=$inDesk). No prompt was sent."
+                if (!$newChat) { throw 'New chat control not found. Open the main Gemini window.' }
+                $previousUrl = (Get-Conversation $nodes).conversation
+                Invoke-Control $newChat
+                $lastToggle = $null
+                $lastEdit = $null
+                $lastBlank = $false
+                $lastOldQuery = $null
+                for ($i = 0; $i -lt 40; $i++) {
+                    Start-Sleep -Milliseconds 250
+                    $nodes = @(Get-Nodes)
+                    if (Get-Confirmation $nodes) { throw 'Gemini is awaiting confirmation.' }
+                    $lastToggle = Find-Named $nodes $buttonNames $types::Button
+                    $lastEdit = Find-Composer $nodes
+                    $lastBlank = [bool]($lastEdit -and (Is-Blank $lastEdit))
+                    $lastOldQuery = Get-LatestQuery $nodes
+                    if ($lastToggle -and $lastEdit -and $lastBlank -and !$lastOldQuery) {
+                        $toggleButton = $lastToggle
+                        break
+                    }
+                    if ($i -eq 12) {
+                        $retryNew = Find-Named $nodes $newNames $types::Hyperlink
+                        if ($retryNew) {
+                            try {
+                                [GeminiNative]::AssertIsolated()
+                                Invoke-Control $retryNew
+                            } catch {}
+                        }
+                    }
+                }
+                if (!$toggleButton) {
+                    $inDesk = 'unknown'
+                    try { $inDesk = [GeminiNative]::ActiveInputDesktop() } catch {}
+                    throw "A fresh Gemini $mode conversation could not be verified (nodes=$($nodes.Count) toggle=$([bool]$lastToggle) edit=$([bool]$lastEdit) blank=$lastBlank oldQuery=$([bool]$lastOldQuery) input=$inDesk). No prompt was sent."
+                }
             }
         }
         # Fresh views may expose the mode control before its toggle is usable.
@@ -2002,6 +2047,15 @@ function Invoke-DesktopAction($request) {
         $nodes = @(Connect-Desktop)
         switch ($request.action) {
             'status' {
+                if (!(Get-Confirmation $nodes) -and !(Get-LoginPending $nodes) -and ((Get-Login $nodes) -or !(Find-Composer $nodes))) {
+                    for ($waitIdx = 0; $waitIdx -lt 16; $waitIdx++) {
+                        Start-Sleep -Milliseconds 500
+                        $latestWin = [GeminiNative]::FindGeminiWindow()
+                        if ($latestWin -ne [IntPtr]::Zero) { $script:window = $latestWin }
+                        $nodes = @(Get-Nodes)
+                        if ((Get-Confirmation $nodes) -or (Get-LoginPending $nodes) -or (!(Get-Login $nodes) -and (Find-Composer $nodes))) { break }
+                    }
+                }
                 $availability = if (Get-Login $nodes) { 'needs_login' } elseif (Get-LoginPending $nodes) { 'authorization_pending' } elseif (Get-Confirmation $nodes) { 'needs_confirmation' } elseif (Find-Composer $nodes) { 'ready' } else { 'not_ready' }
                 return @{status=$availability; application='Gemini Desktop'; busy=[bool](Get-Busy $nodes); confirmation=[bool](Get-Confirmation $nodes); accessible=$true; isolated=$true; desktop='MulticaGemini'; inputDesktop=[GeminiNative]::ActiveInputDesktop()}
             }

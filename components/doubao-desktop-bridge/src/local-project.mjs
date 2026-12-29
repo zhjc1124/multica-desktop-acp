@@ -19,6 +19,25 @@ import { sleep } from "./cdp.mjs"
 // 把模式切成 label（已是则不动）。与 doubao.mjs 的 CLOUD 同一实现。
 export const LOCAL = MODE_SWITCH("本地电脑")
 
+// 发送超时时的只读 DOM 诊断快照（不含正文内容），用于区分冷启动未发出与已创建会话。
+export const SEND_DIAG = pageJs(`
+  const ed = $(".ProseMirror") && $(".ProseMirror").editor;
+  const btn = $("[data-testid=chat_input_send_button]");
+  const toasts = $$("[role=alert],[class*=toast],[class*=Toast],[class*=notice]")
+    .map((e) => (e.innerText || "").trim())
+    .filter(Boolean)
+    .slice(0, 3);
+  return {
+    url: location.href,
+    editorLen: ed ? ed.getText({ blockSeparator: "\\n" }).length : -1,
+    sendBtn: btn
+      ? { disabled: !!btn.disabled, ariaDisabled: btn.getAttribute("aria-disabled") || "", hidden: btn.offsetParent === null }
+      : null,
+    sends: $$("[data-testid=send_message]").length,
+    toasts,
+  };
+`)
+
 export async function ensurePermit(page, requested, log = console.error) {
   const label = Object.hasOwn(PERMIT_LABELS, requested) ? PERMIT_LABELS[requested] : null
   if (label) await page.eval(PERMIT(label)).catch(() => null)
@@ -175,7 +194,7 @@ export async function askLocalProject(db, prompt, {
   signal,
   onUpdate = () => {},
   poll = 150,
-  // 不传时用 runLocked 的默认值（idle 10 分钟 / total 30 分钟 / sendTimeout 15 秒）。
+  // 不传时用 runLocked 的默认值（idle 10 分钟 / total 30 分钟 / sendTimeout 30 秒）。
   idle,
   total,
   sendTimeout,
@@ -277,7 +296,7 @@ async function runOnPage(db, page, borrowed, prompt, {
   poll = 150,
   idle = 600000,   // 10 分钟无新文本才判停（豆包内部限流下 Kimi/GLM 思考几分钟很正常）
   total = 1800000, // 30 分钟总上限（重任务 + 限流排队）
-  sendTimeout = 15000, // 发送后 15 秒仍未见条数上涨 = 消息没有发出
+  sendTimeout = 30000, // 发送后 30 秒仍未见条数上涨 = 消息没有发出
   lenient = false,
 } = {}) {
   const s = await waitSignedInPage(page, signal)
@@ -287,7 +306,7 @@ async function runOnPage(db, page, borrowed, prompt, {
   }
   const conversation = workConversation(db, workScope, {
     onResumeMissing,
-    resumeTimeoutMs: Math.min(20000, Math.max(1000, (sendTimeout ?? 15000) * 2)),
+    resumeTimeoutMs: Math.min(20000, Math.max(1000, (sendTimeout ?? 30000) * 2)),
   })
   const previous = await conversation?.resume(page, signal)
 
@@ -366,11 +385,13 @@ async function runOnPage(db, page, borrowed, prompt, {
     sentBaseline = await page.eval(SEND_COUNT)
     if (!(await page.eval(SEND))) await page.key("Enter", { keyCode: 13, text: "\r" })
   }
+  let preparedReloaded = false
   try {
     await prepare()
   } catch (e) {
     // 重试一次：reload 页面后完整重走准备阶段（仅瞬时 UI 错误值得重试）。
     if (!previous && e instanceof DoubaoError && e.code === "doubao_ui") {
+      preparedReloaded = true
       await reloadPage(page, signal)
       await prepare()
     } else {
@@ -383,10 +404,11 @@ async function runOnPage(db, page, borrowed, prompt, {
   let last = null
   let changed = Date.now()
   let sawBusy = false
-  const start = Date.now()
+  let start = Date.now()
   let lastSendAttempt = start
   let sendRetries = 0
-  const sendRetryIntervalMs = Math.max(200, Math.min(2500, Math.floor(sendTimeout / 5)))
+  let reloadedForSend = false
+  const sendRetryIntervalMs = Math.max(200, Math.min(3000, Math.floor(sendTimeout / 5)))
   const waitingCards = new Set()
   try {
     for (let sent = false; ; ) {
@@ -395,9 +417,24 @@ async function runOnPage(db, page, borrowed, prompt, {
       const r = await page.eval(previous ? readAfter(previous) : READ)
       for (const a of r.acts || []) acts.add(a)
       if (!sent) {
+        if (r.busy) sawBusy = true
         if (r.sends > sentBaseline) {
           sent = true
         } else if (Date.now() - start > sendTimeout) {
+          const diag = await page.eval(SEND_DIAG).catch(() => null)
+          log(`send_timeout: sends=${r.sends}/${sentBaseline} busy=${Boolean(r.busy)} sawBusy=${sawBusy} retries=${sendRetries} diag=${diag ? JSON.stringify(diag) : "unavailable"}`)
+          const maybeDispatched = Boolean(diag && conversationIdOf(diag.url) && diag.editorLen === 0)
+          if (!previous && !preparedReloaded && !reloadedForSend && !sawBusy && !r.busy && !maybeDispatched && typeof page.call === "function") {
+            reloadedForSend = true
+            log("send_timeout: reloading fresh page to retry send once")
+            await reloadPage(page, signal)
+            await prepare()
+            start = Date.now()
+            changed = start
+            lastSendAttempt = start
+            sendRetries = 0
+            continue
+          }
           throw new Error("消息没有发出")
         } else {
           if (!r.busy && sendRetries < 3 && Date.now() - lastSendAttempt >= sendRetryIntervalMs) {

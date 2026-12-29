@@ -15,6 +15,17 @@ DESKTOP_READ_ENUMERATE = 0x0001 | 0x0040
 CREATE_NO_WINDOW = 0x08000000
 CREATE_NEW_PROCESS_GROUP = 0x00000200
 CREATE_BREAKAWAY_FROM_JOB = 0x01000000
+STARTF_USESTDHANDLES = 0x00000100
+EXTENDED_STARTUPINFO_PRESENT = 0x00080000
+PROC_THREAD_ATTRIBUTE_HANDLE_LIST = 0x00020002
+GENERIC_READ = 0x80000000
+GENERIC_WRITE = 0x40000000
+FILE_SHARE_READ = 0x00000001
+FILE_SHARE_WRITE = 0x00000002
+OPEN_EXISTING = 3
+FILE_ATTRIBUTE_NORMAL = 0x80
+INVALID_HANDLE_VALUE = wintypes.HANDLE(-1).value
+SIZE_T = ctypes.c_size_t
 ERROR_ACCESS_DENIED = 5
 UOI_NAME = 2
 WAIT_OBJECT_0 = 0
@@ -22,6 +33,14 @@ WAIT_TIMEOUT = 258
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 PROCESS_TERMINATE = 0x0001
 SYNCHRONIZE = 0x00100000
+
+
+class SecurityAttributes(ctypes.Structure):
+    _fields_ = [
+        ("nLength", wintypes.DWORD),
+        ("lpSecurityDescriptor", ctypes.c_void_p),
+        ("bInheritHandle", wintypes.BOOL),
+    ]
 
 
 class StartupInfo(ctypes.Structure):
@@ -35,6 +54,13 @@ class StartupInfo(ctypes.Structure):
         ("wShowWindow", wintypes.WORD), ("cbReserved2", wintypes.WORD),
         ("lpReserved2", ctypes.c_void_p), ("hStdInput", wintypes.HANDLE),
         ("hStdOutput", wintypes.HANDLE), ("hStdError", wintypes.HANDLE),
+    ]
+
+
+class StartupInfoEx(ctypes.Structure):
+    _fields_ = [
+        ("StartupInfo", StartupInfo),
+        ("lpAttributeList", ctypes.c_void_p),
     ]
 
 
@@ -66,8 +92,16 @@ def _apis():
     user32.GetWindowTextW.restype = ctypes.c_int
     user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
     user32.GetWindowThreadProcessId.restype = wintypes.DWORD
-    kernel32.CreateProcessW.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, ctypes.c_void_p, ctypes.c_void_p, wintypes.BOOL, wintypes.DWORD, ctypes.c_void_p, wintypes.LPCWSTR, ctypes.POINTER(StartupInfo), ctypes.POINTER(ProcessInformation)]
+    kernel32.CreateProcessW.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, ctypes.c_void_p, ctypes.c_void_p, wintypes.BOOL, wintypes.DWORD, ctypes.c_void_p, wintypes.LPCWSTR, ctypes.POINTER(StartupInfoEx), ctypes.POINTER(ProcessInformation)]
     kernel32.CreateProcessW.restype = wintypes.BOOL
+    kernel32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(SecurityAttributes), wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    kernel32.CreateFileW.restype = wintypes.HANDLE
+    kernel32.InitializeProcThreadAttributeList.argtypes = [ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(SIZE_T)]
+    kernel32.InitializeProcThreadAttributeList.restype = wintypes.BOOL
+    kernel32.UpdateProcThreadAttribute.argtypes = [ctypes.c_void_p, wintypes.DWORD, SIZE_T, ctypes.c_void_p, SIZE_T, ctypes.c_void_p, ctypes.c_void_p]
+    kernel32.UpdateProcThreadAttribute.restype = wintypes.BOOL
+    kernel32.DeleteProcThreadAttributeList.argtypes = [ctypes.c_void_p]
+    kernel32.DeleteProcThreadAttributeList.restype = None
     kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
     kernel32.CloseHandle.restype = wintypes.BOOL
     kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
@@ -178,27 +212,74 @@ class IsolatedDesktop:
         if not isinstance(command, (list, tuple)) or not command:
             raise ValueError("Command must contain an executable and optional arguments.")
         command = [str(item) for item in command]
-        startup = StartupInfo()
-        startup.cb = ctypes.sizeof(startup)
-        startup.lpDesktop = "WinSta0\\" + self.name
-        info = ProcessInformation()
-        line = ctypes.create_unicode_buffer(subprocess.list2cmdline(command))
-        workdir = str(Path(cwd).resolve()) if cwd else None
         _, kernel32 = _apis()
-        flags = CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB
+        sa = SecurityAttributes()
+        sa.nLength = ctypes.sizeof(sa)
+        sa.lpSecurityDescriptor = None
+        sa.bInheritHandle = True
+        nul_handle = kernel32.CreateFileW(
+            "NUL",
+            GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            ctypes.byref(sa),
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            None,
+        )
+        if not nul_handle or nul_handle == INVALID_HANDLE_VALUE:
+            raise ctypes.WinError(ctypes.get_last_error())
+        attr_buf = None
+        attr_initialized = False
+        handle_list = None
+        info = ProcessInformation()
+        workdir = str(Path(cwd).resolve()) if cwd else None
         launch_method = "breakaway"
-        if not kernel32.CreateProcessW(command[0], line, None, None, False, flags, None, workdir, ctypes.byref(startup), ctypes.byref(info)):
-            err = ctypes.get_last_error()
-            if err != ERROR_ACCESS_DENIED:
-                raise ctypes.WinError(err)
-            # Parent Job Object may forbid breakaway; retry strictly on the SAME isolated desktop.
-            if input_desktop_name() == self.name:
-                raise RuntimeError("Refusing to launch on the visible input desktop.")
-            retry_flags = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
-            line = ctypes.create_unicode_buffer(subprocess.list2cmdline(command))
-            if not kernel32.CreateProcessW(command[0], line, None, None, False, retry_flags, None, workdir, ctypes.byref(startup), ctypes.byref(info)):
+        try:
+            attr_size = SIZE_T(0)
+            kernel32.InitializeProcThreadAttributeList(None, 1, 0, ctypes.byref(attr_size))
+            if attr_size.value == 0:
                 raise ctypes.WinError(ctypes.get_last_error())
-            launch_method = "isolated_no_breakaway"
+            attr_buf = ctypes.create_string_buffer(attr_size.value)
+            if not kernel32.InitializeProcThreadAttributeList(attr_buf, 1, 0, ctypes.byref(attr_size)):
+                raise ctypes.WinError(ctypes.get_last_error())
+            attr_initialized = True
+            handle_list = (wintypes.HANDLE * 1)(nul_handle)
+            if not kernel32.UpdateProcThreadAttribute(
+                attr_buf,
+                0,
+                PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                handle_list,
+                ctypes.sizeof(handle_list),
+                None,
+                None,
+            ):
+                raise ctypes.WinError(ctypes.get_last_error())
+            startup_ex = StartupInfoEx()
+            startup_ex.StartupInfo.cb = ctypes.sizeof(StartupInfoEx)
+            startup_ex.StartupInfo.lpDesktop = "WinSta0\\" + self.name
+            startup_ex.StartupInfo.dwFlags = STARTF_USESTDHANDLES
+            startup_ex.StartupInfo.hStdInput = nul_handle
+            startup_ex.StartupInfo.hStdOutput = nul_handle
+            startup_ex.StartupInfo.hStdError = nul_handle
+            startup_ex.lpAttributeList = ctypes.cast(attr_buf, ctypes.c_void_p)
+            line = ctypes.create_unicode_buffer(subprocess.list2cmdline(command))
+            flags = CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB | EXTENDED_STARTUPINFO_PRESENT
+            if not kernel32.CreateProcessW(command[0], line, None, None, True, flags, None, workdir, ctypes.byref(startup_ex), ctypes.byref(info)):
+                err = ctypes.get_last_error()
+                if err != ERROR_ACCESS_DENIED:
+                    raise ctypes.WinError(err)
+                # Parent Job Object may forbid breakaway; retry strictly on the SAME isolated desktop.
+                if input_desktop_name() == self.name:
+                    raise RuntimeError("Refusing to launch on the visible input desktop.")
+                retry_flags = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | EXTENDED_STARTUPINFO_PRESENT
+                line = ctypes.create_unicode_buffer(subprocess.list2cmdline(command))
+                if not kernel32.CreateProcessW(command[0], line, None, None, True, retry_flags, None, workdir, ctypes.byref(startup_ex), ctypes.byref(info)):
+                    raise ctypes.WinError(ctypes.get_last_error())
+                launch_method = "isolated_no_breakaway"
+        finally:
+            if attr_initialized:
+                kernel32.DeleteProcThreadAttributeList(attr_buf)
+            kernel32.CloseHandle(nul_handle)
         kernel32.CloseHandle(info.hThread)
         return IsolatedProcess(kernel32, info.hProcess, info.dwProcessId, launch_method=launch_method)
 
