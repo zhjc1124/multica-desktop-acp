@@ -72,7 +72,11 @@ flowchart TD
 - **UIA → Markdown 结构化提取**：`Convert-BodyToMarkdown` 直接遍历 UIA 树还原标题、粗体、无序/有序/嵌套列表、代码块、表格和超链接，自动过滤引用角标与 `U+FFFC` 占位符，不干扰剪贴板。
 - **UTF-8 安全与性能优化**：直接以 `py.exe -3 -X utf8 server.py` 启动并做 UTF-8 解码，支持同进程快速完成轮询。
 - **模型预设**：支持 `helium`、`neon`、`carbon` 与 `auto`。
-- **能力边界**：仅限已附加的本地文件夹内读写分析（请勿将需要 SSH 或本机终端的实施/QA 派给 Gemini Desktop）。
+- **Gemini Assist（本地仓库增强，默认开启，`--no-gemini-assist` 可禁用）**：
+  - **前置 Git 快照**：命中本地 Git 仓库时自动预取分支、HEAD、`git status`、近期 log、`git diff`（洁净审查单自动附 `git show HEAD`）。
+  - **白名单命令代理（`[[HARNESS_EXEC]]`）**：支持 `git_status`、`git_diff`、`git_show`、`git_log`、`rg_search`、`list_files`、`run_verify`（严禁任意 shell，最多 3 轮，回复前自动剥离协议标签）。
+  - **后置校验与自动自修闭环**：仅当本轮实际改动了文件时触发 `git diff --stat` 与自动识别/配置的本地测试；失败自动回喂同一 `scopeKey` 会话自修（最多 2 轮），并在最终回复附带 `[Harness 本地校验回执]`。
+- **能力边界**：仅限本地文件读写与上述 Harness 白名单代理（请勿将需要 SSH、远端门禁或 Git 推送/提 MR 的任务派给 Gemini Desktop）。
 
 ## 环境要求
 

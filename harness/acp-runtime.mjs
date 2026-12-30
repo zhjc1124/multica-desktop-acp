@@ -10,6 +10,7 @@ import { createDesktopHarness } from "./desktop-harness.mjs"
 import { createDoubaoDriver } from "./drivers/doubao-driver.mjs"
 import { createGeminiDriver } from "./drivers/gemini-driver.mjs"
 import { createGeminiQuotaGuardLoader } from "./gemini-quota-guard.mjs"
+import { createGeminiAssistConfigLoader } from "./gemini-assist.mjs"
 import { createMulticaAdapter } from "../adapters/multica/index.mjs"
 
 export function parseRuntimeArgs(argv = []) {
@@ -28,6 +29,7 @@ export function parseRuntimeArgs(argv = []) {
   let maxFiveHourPercent = null
   let maxWeeklyPercent = null
   let quotaPauseFile = ""
+  let geminiAssistEnabled = null
   const passthrough = []
 
   for (let i = 0; i < argv.length; i++) {
@@ -49,6 +51,8 @@ export function parseRuntimeArgs(argv = []) {
       if (Number.isFinite(n) && n > 0 && n <= 100) maxWeeklyPercent = n
     } else if (token === "--quota-pause-file") {
       quotaPauseFile = next() || ""
+    } else if (token === "--no-gemini-assist") {
+      geminiAssistEnabled = false
     } else if (token === "--timeout-ms") {
       const n = Number(next())
       if (Number.isFinite(n) && n >= 0) timeoutMs = n
@@ -76,6 +80,7 @@ export function parseRuntimeArgs(argv = []) {
     maxFiveHourPercent,
     maxWeeklyPercent,
     quotaPauseFile,
+    geminiAssistEnabled,
     passthrough,
   }
 }
@@ -119,11 +124,17 @@ function buildDriver(options, log) {
       },
       log,
     })
+    const assistConfig = createGeminiAssistConfigLoader({
+      env: process.env,
+      cliOverrides: options.geminiAssistEnabled === false ? { enabled: false } : {},
+      log,
+    })
     return createGeminiDriver({
       defaultFolder,
       defaultModel: options.model || "auto",
       defaultEffort: options.effort || "auto",
       quotaGuard,
+      assistConfig,
       log,
     })
   }

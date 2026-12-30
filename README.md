@@ -72,7 +72,11 @@ The Multica-specific protocol logic is cleanly isolated in `adapters/multica/` s
 - **Structured UIA-to-Markdown**: `Convert-BodyToMarkdown` preserves headings, bold text, ordered/unordered lists, nested lists, code blocks, tables, and hyperlinks while stripping inline citation chip noise (`U+FFFC`) — zero clipboard interference.
 - **UTF-8 safe & fast**: direct `py.exe -3 -X utf8 server.py` invocation with UTF-8 buffer decoding and same-process fast-completion polling.
 - **Model presets**: supports `helium`, `neon`, `carbon`, and `auto`.
-- **Capability boundary**: strictly limited to files inside the attached local folder (do not route SSH or local-terminal implementation/QA tasks to Gemini Desktop).
+- **Gemini Assist (local-repo augmentation, enabled by default; pass `--no-gemini-assist` to disable)**:
+  - **Pre-turn Git snapshot**: when a local Git repo is resolved, automatically injects branch, HEAD, `git status`, recent log, and `git diff` (plus `git show HEAD` for clean review turns).
+  - **Whitelisted command proxy (`[[HARNESS_EXEC]]`)**: supports `git_status`, `git_diff`, `git_show`, `git_log`, `rg_search`, `list_files`, and `run_verify` (no arbitrary shell; up to 3 rounds; protocol tags are stripped before delivery).
+  - **Post-turn verification & auto self-heal**: only when files were actually modified during the turn, runs `git diff --stat` plus auto-detected/configured local tests, feeds failures back to the same `scopeKey` session (up to 2 rounds), and appends a factual `[Harness 本地校验回执]` footer.
+- **Capability boundary**: limited to local file read/write and the Harness whitelisted proxy above (do not route SSH, remote gates, or Git push/MR creation tasks to Gemini Desktop).
 
 ## Requirements
 

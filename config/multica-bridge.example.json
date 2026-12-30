@@ -59,5 +59,21 @@
     "warnCacheTtlMs": 180000,
     "warnMarginPercent": 15,
     "failClosed": false
+  },
+  "geminiAssist": {
+    "enabled": true,
+    "preSnapshot": true,
+    "maxSnapshotChars": 12000,
+    "maxDiffChars": 8000,
+    "commandProxy": true,
+    "maxProxyRounds": 3,
+    "maxCommandsPerRound": 3,
+    "commandTimeoutMs": 60000,
+    "maxCommandOutputChars": 8000,
+    "postVerify": true,
+    "autoSelfHeal": true,
+    "maxSelfHealRounds": 2,
+    "appendSummaryFooter": true,
+    "verifyCommands": {}
   }
 }

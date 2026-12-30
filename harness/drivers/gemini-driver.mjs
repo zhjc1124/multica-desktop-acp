@@ -11,6 +11,24 @@ import {
   loadGeminiQuotaGuardConfig,
   normalizeQuotaGuardConfig,
 } from "../gemini-quota-guard.mjs"
+import {
+  buildCommandProxyInstructions,
+  captureRepoFingerprint,
+  collectDiffSummary,
+  collectGitSnapshot,
+  computeTurnTouchedFiles,
+  executeProxyRequests,
+  formatVerificationFooter,
+  hasRepoChanged,
+  isDocOnlyTouchList,
+  loadGeminiAssistConfig,
+  normalizeGeminiAssistConfig,
+  parseProxyRequests,
+  resolveAssistRepoDir,
+  resolveVerifyCommands,
+  runVerificationSuite,
+  stripProxyBlocks,
+} from "../gemini-assist.mjs"
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..")
 const DEFAULT_BRIDGE_DIR = path.join(REPO_ROOT, "components", "gemini-desktop-bridge", "plugins", "gemini-desktop-bridge")
@@ -543,6 +561,8 @@ export function createGeminiDriver({
   persistentBridge = true,
   quotaGuard = null,
   quotaCacheFile = undefined,
+  assistConfig = null,
+  assistExecImpl = undefined,
   nowImpl = () => new Date(),
   spawnImpl = spawn,
   runBridge,
@@ -584,6 +604,116 @@ export function createGeminiDriver({
     nowImpl,
     log,
   })
+  const assistConfigLoader = typeof assistConfig === "function" ? assistConfig : null
+  const staticAssistConfig = assistConfigLoader
+    ? null
+    : assistConfig && typeof assistConfig === "object"
+      ? normalizeGeminiAssistConfig(assistConfig)
+      : runBridge
+        ? normalizeGeminiAssistConfig({})
+        : loadGeminiAssistConfig({ env: process.env, log })
+
+  function getAssistConfig() {
+    if (assistConfigLoader) return assistConfigLoader()
+    return staticAssistConfig || normalizeGeminiAssistConfig({})
+  }
+
+  async function executeSingleBridgeTurn({ effectivePrompt, attachFolder, taskCwd, scopeKey, session, sessionId, signal }) {
+    await mkdir(workDir, { recursive: true })
+    const promptFile = path.join(workDir, `gemini-${randomUUID().replace(/-/g, "")}.txt`)
+    await writeFile(promptFile, effectivePrompt, "utf8")
+
+    let state
+    try {
+      const args = ["task", "--prompt-file", promptFile]
+      if (attachFolder) args.push("--folder", attachFolder)
+      if (scopeKey) args.push("--scope", scopeKey)
+      if (session.model && session.model !== "auto") args.push("--model", session.model)
+      if (session.effort && session.effort !== "auto") args.push("--reasoning-effort", session.effort)
+      log(`gemini submit folder=${attachFolder || "(none)"} scope=${scopeKey || "(none)"} taskCwd=${taskCwd || "(none)"} model=${session.model} effort=${session.effort}`)
+      state = await callBridge(args, { timeoutMs: submitTimeoutMs })
+    } finally {
+      await unlink(promptFile).catch(() => {})
+    }
+
+    const jobId = state?.job_id
+    if (!jobId) {
+      throw new Error(`Gemini task did not return a job ID: ${JSON.stringify(state)}`)
+    }
+    activeJobs.set(sessionId, jobId)
+    let transientErrors = 0
+    let pollCount = 0
+
+    try {
+      if (signal?.aborted) {
+        state = await callBridge(["stop", jobId], { timeoutMs: 60000 }).catch(() => ({ status: "cancelled" }))
+      }
+      while (!TERMINAL_STATES.has(state?.status)) {
+        if (state?.status === "needs_confirmation") {
+          throw new Error(
+            `Gemini Task ${jobId} requires confirmation. Review the request in Gemini. ` +
+            `For first-use onboarding only, run 'gemini-desktop.cmd confirm-task-onboarding ${jobId}'.`,
+          )
+        }
+        if (signal?.aborted) {
+          state = await callBridge(["stop", jobId], { timeoutMs: 60000 }).catch(() => ({ status: "cancelled" }))
+          if (TERMINAL_STATES.has(state?.status)) break
+        }
+        pollCount += 1
+        const delay = pollIntervalMs >= 500
+          ? (pollCount <= 5 ? Math.min(pollIntervalMs, 1000) : pollCount <= 20 ? Math.max(pollIntervalMs, 1500) : Math.max(pollIntervalMs, 2500))
+          : pollIntervalMs
+        await sleep(delay, signal)
+        try {
+          state = await callBridge(["get", jobId], { timeoutMs: 60000 })
+          transientErrors = 0
+        } catch (err) {
+          transientErrors += 1
+          log(`gemini poll retry ${transientErrors}/${maxTransientErrors} job=${jobId}: ${err?.message ?? err}`)
+          if (transientErrors >= maxTransientErrors) throw err
+        }
+      }
+
+      if (state?.status === "cancelled") {
+        return { stopReason: "cancelled", answer: "" }
+      }
+      if (state?.status !== "completed") {
+        const detail = state?.quota_notice || state?.message || state?.reason || state?.status || "unknown"
+        let parsed = parseGeminiQuotaNotice(String(detail))
+        if (parsed && (parsed.resetUtc8 === "unknown" || parsed.window === "unknown")) {
+          const quotaRes = await callBridge(["quota"], { timeoutMs: 25000 }).catch(() => null)
+          if (quotaRes?.status === "ready") {
+            const summary = buildQuotaSummary(quotaRes, nowImpl())
+            guard.recordSummary(summary)
+            const candidate =
+              summary.weekly?.exhausted ? { window: "weekly", cycle: summary.weekly }
+                : summary.five_hour?.exhausted ? { window: "5h", cycle: summary.five_hour }
+                  : summary.weekly?.reset_utc8 && summary.weekly.reset_utc8 !== "unknown" ? { window: "weekly", cycle: summary.weekly }
+                    : summary.five_hour?.reset_utc8 && summary.five_hour.reset_utc8 !== "unknown" ? { window: "5h", cycle: summary.five_hour }
+                      : null
+            if (candidate) {
+              parsed = {
+                window: parsed.window !== "unknown" ? parsed.window : candidate.window,
+                usedPercent: candidate.cycle.used_percent ?? parsed.usedPercent,
+                resetUtc8: candidate.cycle.reset_utc8 !== "unknown" ? candidate.cycle.reset_utc8 : parsed.resetUtc8,
+                raw: candidate.cycle.raw || parsed.raw,
+              }
+            }
+          }
+        }
+        const suffix = parsed ? ` ${formatQuotaTag(parsed)}` : ""
+        if (parsed) log(formatQuotaTag(parsed))
+        throw new Error(`Gemini task ended without a completed answer: ${detail}${suffix}`)
+      }
+      const answer = state.answer
+      if (typeof answer !== "string" || !answer.trim()) {
+        throw new Error("Gemini completed without a text answer.")
+      }
+      return { stopReason: "end_turn", answer }
+    } finally {
+      activeJobs.delete(sessionId)
+    }
+  }
 
   return {
     name: "gemini",
@@ -623,115 +753,196 @@ export function createGeminiDriver({
     },
     async runTurn({ sessionId, session, prompt, cwd, scopeKey, signal, onChunk }) {
       await guard.checkBeforeTurn()
-      await mkdir(workDir, { recursive: true })
-      const promptFile = path.join(workDir, `gemini-${randomUUID().replace(/-/g, "")}.txt`)
       const { attachFolder, taskCwd } = resolveGeminiFolder(cwd, defaultFolder)
       const isDefaultRoot =
         defaultFolder &&
         attachFolder &&
         path.resolve(attachFolder).toLowerCase() === path.resolve(defaultFolder).toLowerCase()
-      const effectivePrompt = [
-        "Never run PowerShell, shell commands, tests, builds, or any other local execution. You may read and write files inside the attached folder only; executing commands is forbidden, and execution-dependent results must be reported as unverified.",
-        isDefaultRoot
-          ? ""
-          : attachFolder
-            ? `Use this local workspace folder for file operations: ${attachFolder}`
-            : "",
-        prompt,
-      ].filter(Boolean).join("\n\n")
-      await writeFile(promptFile, effectivePrompt, "utf8")
+      const baseGuard = "Never run PowerShell, shell commands, tests, builds, or any other local execution. You may read and write files inside the attached folder only; executing commands is forbidden, and execution-dependent results must be reported as unverified."
+      const folderHeader = isDefaultRoot
+        ? ""
+        : attachFolder
+          ? `Use this local workspace folder for file operations: ${attachFolder}`
+          : ""
 
-      let state
-      try {
-        const args = ["task", "--prompt-file", promptFile]
-        if (attachFolder) args.push("--folder", attachFolder)
-        if (scopeKey) args.push("--scope", scopeKey)
-        if (session.model && session.model !== "auto") args.push("--model", session.model)
-        if (session.effort && session.effort !== "auto") args.push("--reasoning-effort", session.effort)
-        log(`gemini submit folder=${attachFolder || "(none)"} scope=${scopeKey || "(none)"} taskCwd=${taskCwd || "(none)"} model=${session.model} effort=${session.effort}`)
-        state = await callBridge(args, { timeoutMs: submitTimeoutMs })
-      } finally {
-        await unlink(promptFile).catch(() => {})
-      }
+      const assistCfg = getAssistConfig()
+      const repoDir = assistCfg.enabled
+        ? resolveAssistRepoDir({ cwd, prompt, attachFolder, env: process.env })
+        : ""
 
-      const jobId = state?.job_id
-      if (!jobId) {
-        throw new Error(`Gemini task did not return a job ID: ${JSON.stringify(state)}`)
-      }
-      activeJobs.set(sessionId, jobId)
-      let transientErrors = 0
-      let pollCount = 0
-
-      try {
-        if (signal?.aborted) {
-          state = await callBridge(["stop", jobId], { timeoutMs: 60000 }).catch(() => ({ status: "cancelled" }))
-        }
-        while (!TERMINAL_STATES.has(state?.status)) {
-          if (state?.status === "needs_confirmation") {
-            throw new Error(
-              `Gemini Task ${jobId} requires confirmation. Review the request in Gemini. ` +
-              `For first-use onboarding only, run 'gemini-desktop.cmd confirm-task-onboarding ${jobId}'.`,
-            )
-          }
-          if (signal?.aborted) {
-            state = await callBridge(["stop", jobId], { timeoutMs: 60000 }).catch(() => ({ status: "cancelled" }))
-            if (TERMINAL_STATES.has(state?.status)) break
-          }
-          pollCount += 1
-          const delay = pollIntervalMs >= 500
-            ? (pollCount <= 5 ? Math.min(pollIntervalMs, 1000) : pollCount <= 20 ? Math.max(pollIntervalMs, 1500) : Math.max(pollIntervalMs, 2500))
-            : pollIntervalMs
-          await sleep(delay, signal)
-          try {
-            state = await callBridge(["get", jobId], { timeoutMs: 60000 })
-            transientErrors = 0
-          } catch (err) {
-            transientErrors += 1
-            log(`gemini poll retry ${transientErrors}/${maxTransientErrors} job=${jobId}: ${err?.message ?? err}`)
-            if (transientErrors >= maxTransientErrors) throw err
-          }
-        }
-
-        if (state?.status === "cancelled") {
+      // Zero extra prompt lines or subprocesses for casual chat / non-git directories.
+      if (!repoDir) {
+        const effectivePrompt = [baseGuard, folderHeader, prompt].filter(Boolean).join("\n\n")
+        const single = await executeSingleBridgeTurn({
+          effectivePrompt,
+          attachFolder,
+          taskCwd,
+          scopeKey,
+          session,
+          sessionId,
+          signal,
+        })
+        if (single.stopReason === "cancelled") {
           return { stopReason: "cancelled", finalText: "" }
         }
-        if (state?.status !== "completed") {
-          const detail = state?.quota_notice || state?.message || state?.reason || state?.status || "unknown"
-          let parsed = parseGeminiQuotaNotice(String(detail))
-          if (parsed && (parsed.resetUtc8 === "unknown" || parsed.window === "unknown")) {
-            const quotaRes = await callBridge(["quota"], { timeoutMs: 25000 }).catch(() => null)
-            if (quotaRes?.status === "ready") {
-              const summary = buildQuotaSummary(quotaRes, nowImpl())
-              guard.recordSummary(summary)
-              const candidate =
-                summary.weekly?.exhausted ? { window: "weekly", cycle: summary.weekly }
-                  : summary.five_hour?.exhausted ? { window: "5h", cycle: summary.five_hour }
-                    : summary.weekly?.reset_utc8 && summary.weekly.reset_utc8 !== "unknown" ? { window: "weekly", cycle: summary.weekly }
-                      : summary.five_hour?.reset_utc8 && summary.five_hour.reset_utc8 !== "unknown" ? { window: "5h", cycle: summary.five_hour }
-                        : null
-              if (candidate) {
-                parsed = {
-                  window: parsed.window !== "unknown" ? parsed.window : candidate.window,
-                  usedPercent: candidate.cycle.used_percent ?? parsed.usedPercent,
-                  resetUtc8: candidate.cycle.reset_utc8 !== "unknown" ? candidate.cycle.reset_utc8 : parsed.resetUtc8,
-                  raw: candidate.cycle.raw || parsed.raw,
-                }
+        onChunk?.({ sessionUpdate: "agent_message_chunk", text: single.answer })
+        return { stopReason: "end_turn", finalText: single.answer }
+      }
+
+      const beforeFp = await captureRepoFingerprint(repoDir, { execImpl: assistExecImpl, signal })
+      const snapshotText = assistCfg.preSnapshot
+        ? await collectGitSnapshot(repoDir, { prompt, config: assistCfg, execImpl: assistExecImpl, signal })
+        : ""
+      const verifyTargets = resolveVerifyCommands(repoDir, assistCfg).map((c) => c.name)
+      const proxyGuide = assistCfg.commandProxy && assistCfg.maxProxyRounds > 0
+        ? buildCommandProxyInstructions({
+          repoDir,
+          verifyTargets,
+          maxProxyRounds: assistCfg.maxProxyRounds,
+          maxCommandsPerRound: assistCfg.maxCommandsPerRound,
+        })
+        : ""
+
+      let currentPrompt = [baseGuard, folderHeader, snapshotText, proxyGuide, prompt].filter(Boolean).join("\n\n")
+      let proxyRounds = 0
+      let selfHealRounds = 0
+      let proxyRanVerify = false
+      let lastVerifyResult = null
+      let touched = false
+      let touchedFiles = []
+      let diffStat = ""
+      let docOnlySkipped = false
+      let finalAnswer = ""
+      const maxTotalSubTurns = 1 + (assistCfg.commandProxy ? assistCfg.maxProxyRounds : 0) + (assistCfg.postVerify && assistCfg.autoSelfHeal ? assistCfg.maxSelfHealRounds : 0)
+
+      for (let subTurn = 0; subTurn < maxTotalSubTurns; subTurn++) {
+        if (signal?.aborted) {
+          return { stopReason: "cancelled", finalText: "" }
+        }
+        const turnResult = await executeSingleBridgeTurn({
+          effectivePrompt: currentPrompt,
+          attachFolder,
+          taskCwd,
+          scopeKey,
+          session,
+          sessionId,
+          signal,
+        })
+        if (turnResult.stopReason === "cancelled") {
+          return { stopReason: "cancelled", finalText: "" }
+        }
+        finalAnswer = turnResult.answer
+
+        // Direction 3: Whitelisted command proxy loop.
+        if (assistCfg.commandProxy && proxyRounds < assistCfg.maxProxyRounds) {
+          const parsedProxy = parseProxyRequests(finalAnswer, assistCfg.maxCommandsPerRound)
+          if (parsedProxy.found) {
+            if (parsedProxy.error && parsedProxy.requests.length === 0) {
+              proxyRounds += 1
+              await guard.checkBeforeTurn()
+              const isLast = proxyRounds >= assistCfg.maxProxyRounds
+              currentPrompt = [
+                baseGuard,
+                `[Harness 代理错误]\n${parsedProxy.error}`,
+                isLast
+                  ? "本轮代理次数已达上限，请直接输出最终答复（不要再包含 [[HARNESS_EXEC]]）。"
+                  : "请修正 JSON 格式后重试，或直接输出最终答复（不要包含 [[HARNESS_EXEC]]）。",
+              ].join("\n\n")
+              continue
+            }
+            if (parsedProxy.requests.length > 0) {
+              log(`gemini-assist proxy round=${proxyRounds + 1}/${assistCfg.maxProxyRounds} repo=${repoDir} count=${parsedProxy.requests.length}`)
+              const execOut = await executeProxyRequests(parsedProxy.requests, {
+                repoDir,
+                config: assistCfg,
+                execImpl: assistExecImpl,
+                signal,
+              })
+              if (signal?.aborted) {
+                return { stopReason: "cancelled", finalText: "" }
               }
+              if (execOut.ranVerify) {
+                proxyRanVerify = true
+                lastVerifyResult = execOut.verifyResult
+              }
+              proxyRounds += 1
+              await guard.checkBeforeTurn()
+              const isLast = proxyRounds >= assistCfg.maxProxyRounds
+              currentPrompt = [
+                baseGuard,
+                `[Harness 代理执行结果（第 ${proxyRounds}/${assistCfg.maxProxyRounds} 轮，仓库 ${repoDir}）]\n${execOut.outputText}`,
+                isLast
+                  ? "已达本轮命令代理上限。请基于以上结果与现有文件直接输出最终完整答复，不要再包含 [[HARNESS_EXEC]]。"
+                  : "请基于以上真实输出继续完成任务；如仍缺必要证据可继续发出 [[HARNESS_EXEC]]，否则直接输出最终完整答复（不要包含 [[HARNESS_EXEC]]）。",
+              ].join("\n\n")
+              continue
             }
           }
-          const suffix = parsed ? ` ${formatQuotaTag(parsed)}` : ""
-          if (parsed) log(formatQuotaTag(parsed))
-          throw new Error(`Gemini task ended without a completed answer: ${detail}${suffix}`)
         }
-        const answer = state.answer
-        if (typeof answer !== "string" || !answer.trim()) {
-          throw new Error("Gemini completed without a text answer.")
+
+        // Direction 2b: Post-turn diff check & auto self-heal loop (only if files changed this turn).
+        if (assistCfg.postVerify) {
+          const afterFp = await captureRepoFingerprint(repoDir, { execImpl: assistExecImpl, signal })
+          if (signal?.aborted) {
+            return { stopReason: "cancelled", finalText: "" }
+          }
+          touched = hasRepoChanged(beforeFp, afterFp)
+          if (touched) {
+            touchedFiles = computeTurnTouchedFiles(beforeFp, afterFp)
+            docOnlySkipped = isDocOnlyTouchList(touchedFiles)
+            const verifyResult = await runVerificationSuite({
+              repoDir,
+              config: assistCfg,
+              touchedFiles,
+              execImpl: assistExecImpl,
+              signal,
+            })
+            if (signal?.aborted) {
+              return { stopReason: "cancelled", finalText: "" }
+            }
+            lastVerifyResult = verifyResult
+            if (
+              verifyResult.ran &&
+              !verifyResult.allPassed &&
+              assistCfg.autoSelfHeal &&
+              selfHealRounds < assistCfg.maxSelfHealRounds
+            ) {
+              selfHealRounds += 1
+              log(`gemini-assist self-heal round=${selfHealRounds}/${assistCfg.maxSelfHealRounds} repo=${repoDir}`)
+              await guard.checkBeforeTurn()
+              const failureDetails = verifyResult.results
+                .filter((r) => !r.ok)
+                .map((r) => `### ${r.name} (\`${r.displayCmd}\`) — exit=${r.code}${r.timedOut ? " (timeout)" : ""}\n\`\`\`\n${r.outputTail || "(no output)"}\n\`\`\``)
+                .join("\n\n")
+              currentPrompt = [
+                baseGuard,
+                folderHeader,
+                `[Harness 自动校验未通过（第 ${selfHealRounds}/${assistCfg.maxSelfHealRounds} 轮自修）]\n你刚才修改了仓库 ${repoDir} 中的文件，但本地校验失败：\n\n${failureDetails}`,
+                "请直接分析以上真实报错并修正本地文件（不要在客户端内执行 PowerShell）；改好后简述修改内容与原因，Harness 会自动重新校验。",
+              ].filter(Boolean).join("\n\n")
+              continue
+            }
+            diffStat = await collectDiffSummary(repoDir, { execImpl: assistExecImpl, signal })
+          }
         }
-        onChunk?.({ sessionUpdate: "agent_message_chunk", text: answer })
-        return { stopReason: "end_turn", finalText: answer }
-      } finally {
-        activeJobs.delete(sessionId)
+        break
       }
+
+      let cleanedAnswer = stripProxyBlocks(finalAnswer)
+      if (!cleanedAnswer) cleanedAnswer = finalAnswer.trim()
+      if (assistCfg.appendSummaryFooter && (touched || proxyRanVerify)) {
+        cleanedAnswer += formatVerificationFooter({
+          repoDir,
+          diffStat,
+          touchedFiles,
+          verifyResult: lastVerifyResult,
+          proxyRounds,
+          selfHealRounds,
+          docOnlySkipped,
+        })
+      }
+      onChunk?.({ sessionUpdate: "agent_message_chunk", text: cleanedAnswer })
+      return { stopReason: "end_turn", finalText: cleanedAnswer }
     },
     async getQuota() {
       const summary = await fetchQuotaRaw()
