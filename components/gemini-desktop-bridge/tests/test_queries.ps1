@@ -8,13 +8,13 @@ $errors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$tokens, [ref]$errors)
 if ($errors) { throw $errors[0] }
 $functions = @('Get-NodeProps', 'Get-DescendantCount', 'Get-LatestQuery', 'Normalize-Query', 'Clean-QueryPatternText', 'Query-Matches', 'Conversation-Url',
-               'Find-Named', 'Find-AllNamed', 'Get-Confirmation', 'Get-Login', 'Get-LoginPending', 'Get-Busy', 'Get-JobView',
+               'Find-Named', 'Find-AllNamed', 'Get-Confirmation', 'Get-Login', 'Get-LoginPending', 'Wait-AuthSettled', 'Get-Busy', 'Get-JobView',
                'Get-FinalBody', 'Detach-JobView', 'Stop-JobView', 'Read-BridgeRequest',
                'Test-MessageElement', 'Get-LatestBodyIndex', 'Save-SendCheckpoint', 'Try-GetPattern', 'Test-ToggleOn', 'Get-Value', 'Is-Blank')
 $functions += @('Get-FolderNames', 'Find-FolderRemoveButtons', 'Test-FolderAttached',
                 'Test-TaskModeOn', 'Get-FolderAttachDiagnostics', 'Find-RecentFolderMenuItem')
 $functions += @('Get-ElementChildren', 'Get-ElementValue', 'Get-ElementFontWeight', 'Get-ElementHeadingLevel',
-                'Clean-InlineMarkdown', 'Format-InlineNode', 'Format-CodeBlock', 'Format-Table',
+                'Clean-InlineMarkdown', 'Wrap-InlineCode', 'Format-InlineNode', 'Format-CodeBlock', 'Format-Table',
                 'Format-List', 'Convert-BodyToMarkdown', 'Get-Response')
 $script:folderRemoveNames = @('移除附加的文件夹', '移除', 'Remove attached folder', 'Remove folder', 'Remove')
 foreach ($statement in $ast.EndBlock.Statements) {
@@ -231,6 +231,69 @@ if ($complexMd -cne $expectedComplex) {
     throw "Complex Markdown mismatch.`nGot:`n$complexMd`nExpected:`n$expectedComplex"
 }
 
+# 5. Live Gemini Desktop structures: inline code Text(loc='代码', name='') with child Text,
+#    double-wrapped table-block-component, DataItem cells with inline code/bold, and blockquotes.
+$inlineCodeNode = { param($text, $loc = '代码') New-RichNode $types::Text '' '' @((New-RichNode $types::Text '' $text)) @{ LocalizedControlType = $loc } }
+$geminiRichBody = New-RichNode $types::Group 'markdown' '' @(
+    (New-RichNode $types::Text '' '4.1 阶段 1a：kvcache.py' @(
+        (New-RichNode $types::Text '' '4.1 阶段 1a：' @() @{ FontWeight = 700 })
+        (& $inlineCodeNode 'kvcache.py')
+    ) @{ HeadingLevel = 3; LocalizedControlType = '标题' })
+    (New-RichNode $types::Group '' '' @(
+        (New-RichNode $types::Text '' '任务 ')
+        (& $inlineCodeNode '01a2c4e5')
+        (New-RichNode $types::Text '' ' 使用 ')
+        (& $inlineCodeNode 'a`b' 'code')
+    ))
+    (New-RichNode $types::List '' '' @(
+        (New-RichNode $types::ListItem '' '身份：GeminiApp-Neon' @(
+            (New-RichNode $types::Group '' '' @(
+                (New-RichNode $types::Text '' '身份' @() @{ FontWeight = 700 })
+                (New-RichNode $types::Text '' '：')
+                (& $inlineCodeNode 'GeminiApp-Neon')
+            ))
+        ))
+    ))
+    (New-RichNode $types::Group 'table-block-component' '' @(
+        (New-RichNode $types::Group 'table-content md-content' '' @(
+            (New-RichNode $types::Table '' '' @(
+                (New-RichNode $types::DataItem '' '' @(
+                    (New-RichNode $types::DataItem '' '里程碑' @((New-RichNode $types::Text '' '里程碑' @() @{ FontWeight = 700 })))
+                    (New-RichNode $types::DataItem '' '交付物' @((New-RichNode $types::Text '' '交付物' @() @{ FontWeight = 700 })))
+                ))
+                (New-RichNode $types::DataItem '' '' @(
+                    (New-RichNode $types::DataItem '' 'M1' @((New-RichNode $types::Text '' 'M1' @() @{ FontWeight = 700 })))
+                    (New-RichNode $types::DataItem '' 'rise.kvcache SDK' @(
+                        (& $inlineCodeNode 'rise.kvcache')
+                        (New-RichNode $types::Text '' ' SDK')
+                    ))
+                ))
+            ))
+        ))
+        (New-RichNode $types::Group 'overflow-menu-button' '' @((New-RichNode $types::Button '' '更多选项')))
+    ))
+    (New-RichNode $types::Group '' '' @(
+        (New-RichNode $types::Group '' '' @(
+            (New-RichNode $types::Text '' '建议' @() @{ FontWeight = 700 })
+            (New-RichNode $types::Text '' '：优先打通 ')
+            (& $inlineCodeNode 'D2D')
+        ))
+    ) @{ LocalizedControlType = '引用标记' })
+)
+$geminiRichMd = Convert-BodyToMarkdown $geminiRichBody $null
+$bt = '`'
+$bt2 = '``'
+$expectedGeminiRich = @(
+    "### 4.1 阶段 1a：${bt}kvcache.py${bt}"
+    "任务 ${bt}01a2c4e5${bt} 使用 ${bt2}a${bt}b${bt2}"
+    "- **身份**：${bt}GeminiApp-Neon${bt}"
+    "| 里程碑 | 交付物 |`n| --- | --- |`n| **M1** | ${bt}rise.kvcache${bt} SDK |"
+    "> **建议**：优先打通 ${bt}D2D${bt}"
+) -join "`n`n"
+if ($geminiRichMd -cne $expectedGeminiRich) {
+    throw "Live Gemini UIA structure Markdown mismatch.`nGot:`n$geminiRichMd`nExpected:`n$expectedGeminiRich"
+}
+
 # During navigation the first snapshot can be empty, or show the same text under another ID.
 $script:reads = 0
 $url = 'https://gemini.google.com/app/test'
@@ -377,4 +440,59 @@ if ((Clean-QueryPatternText $zhLeadRaw $zhLeadLabel) -cne $zhLeadExpected) {
 $rootProps = Get-NodeProps ([System.Windows.Automation.AutomationElement]::RootElement)
 if ($null -eq $rootProps.ControlType) {
     throw 'Get-NodeProps failed to fall back to Current on an uncached AutomationElement.'
+}
+
+# Regression: Wait-AuthSettled waits out transient cold-start login buttons and hydration.
+$inputNames = @('为 Gemini 输入提示', 'Enter a prompt for Gemini', 'Enter prompt for Gemini', 'Ask Gemini')
+foreach ($statement in $ast.EndBlock.Statements) {
+    if ($statement -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $statement.Name -eq 'Find-Composer') {
+        . ([scriptblock]::Create($statement.Extent.Text))
+    }
+}
+$loginBtn = New-TestNode $types::Button '' '登录'
+$composerNode = New-TestNode $types::Edit 'ql-editor' ''
+$script:refreshCalls = 0
+$script:authPollIdx = 0
+$script:authSnapshots = @()
+function Refresh-GeminiWindow { $script:refreshCalls++ }
+function Get-Nodes {
+    $snap = $script:authSnapshots[$script:authPollIdx]
+    $script:authPollIdx++
+    return $snap
+}
+
+# a. Transient login during cold start (without -RequireComposer).
+$script:refreshCalls = 0
+$script:authPollIdx = 0
+$script:authSnapshots = @(@($loginBtn), @(), @($composerNode))
+$res = @(Wait-AuthSettled @($loginBtn) -MaxAttempts 5 -SleepMs 1)
+if ($script:authPollIdx -ne 3 -or $script:refreshCalls -ne 3 -or (Get-Login $res) -or !(Find-Composer $res)) {
+    throw "Wait-AuthSettled failed transient login recovery (polls=$script:authPollIdx refreshes=$script:refreshCalls)."
+}
+
+# b. Persistent login (genuinely signed out).
+$script:refreshCalls = 0
+$script:authPollIdx = 0
+$script:authSnapshots = @(@($loginBtn), @($loginBtn), @($loginBtn))
+$res = @(Wait-AuthSettled @($loginBtn) -MaxAttempts 3 -SleepMs 1)
+if ($script:authPollIdx -ne 3 -or $script:refreshCalls -ne 3 -or !(Get-Login $res)) {
+    throw "Wait-AuthSettled failed persistent login check (polls=$script:authPollIdx refreshes=$script:refreshCalls)."
+}
+
+# c. Hot path without -RequireComposer (no login, no composer).
+$script:refreshCalls = 0
+$script:authPollIdx = 0
+$script:authSnapshots = @()
+$res = @(Wait-AuthSettled @((New-TestNode $types::Text '' 'Usage limits')) -MaxAttempts 3 -SleepMs 1)
+if ($script:authPollIdx -ne 0 -or $script:refreshCalls -ne 0) {
+    throw "Wait-AuthSettled should not poll on hot path without -RequireComposer (polls=$script:authPollIdx refreshes=$script:refreshCalls)."
+}
+
+# d. -RequireComposer waits for hydration even when no login button is shown.
+$script:refreshCalls = 0
+$script:authPollIdx = 0
+$script:authSnapshots = @(@($composerNode))
+$res = @(Wait-AuthSettled @() -MaxAttempts 3 -SleepMs 1 -RequireComposer)
+if ($script:authPollIdx -ne 1 -or $script:refreshCalls -ne 1 -or !(Find-Composer $res)) {
+    throw "Wait-AuthSettled failed -RequireComposer hydration check (polls=$script:authPollIdx refreshes=$script:refreshCalls)."
 }

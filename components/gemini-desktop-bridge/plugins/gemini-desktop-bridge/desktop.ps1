@@ -358,6 +358,11 @@ function Find-Composer($nodes) {
     return $null
 }
 
+function Refresh-GeminiWindow {
+    $latestWin = [GeminiNative]::FindGeminiWindow()
+    if ($latestWin -ne [IntPtr]::Zero) { $script:window = $latestWin }
+}
+
 function Connect-Desktop {
     [GeminiNative]::AssertIsolated()
     for ($i = 0; $i -lt 28; $i++) {
@@ -370,7 +375,9 @@ function Connect-Desktop {
     if ($nodes.Count -lt 25 -and !(Get-Login $nodes) -and !(Get-LoginPending $nodes)) {
         for ($i = 0; $i -lt 12 -and $nodes.Count -lt 25; $i++) {
             Start-Sleep -Milliseconds 500
+            Refresh-GeminiWindow
             $nodes = @(Get-Nodes)
+            if ((Get-Login $nodes) -or (Get-LoginPending $nodes)) { break }
         }
     }
     if ($nodes.Count -lt 25 -and !(Get-Login $nodes) -and !(Get-LoginPending $nodes)) { throw 'Gemini chat accessibility tree is unavailable on the isolated desktop.' }
@@ -427,6 +434,22 @@ function Get-Login($nodes) {
 
 function Get-LoginPending($nodes) {
     return Find-Named $nodes @('正在登录…', '正在登录...', '请在浏览器中完成登录以继续。', 'Signing in…', 'Signing in...', 'Complete sign-in in your browser to continue.') $types::Text -OutsideMessages
+}
+
+function Wait-AuthSettled($nodes, [int]$maxAttempts = 20, [int]$sleepMs = 500, [switch]$RequireComposer) {
+    if ((Get-Confirmation $nodes) -or (Get-LoginPending $nodes)) { return $nodes }
+    $sawLogin = [bool](Get-Login $nodes)
+    if (!$sawLogin -and (!$RequireComposer -or (Find-Composer $nodes))) { return $nodes }
+    for ($waitIdx = 0; $waitIdx -lt $maxAttempts; $waitIdx++) {
+        Start-Sleep -Milliseconds $sleepMs
+        Refresh-GeminiWindow
+        $nodes = @(Get-Nodes)
+        if ((Get-Confirmation $nodes) -or (Get-LoginPending $nodes)) { break }
+        if (!(Get-Login $nodes)) {
+            if ((Find-Composer $nodes) -or (!$RequireComposer -and (Get-Busy $nodes))) { break }
+        }
+    }
+    return $nodes
 }
 
 function Get-Busy($nodes) {
@@ -741,7 +764,17 @@ function Clean-InlineMarkdown([string]$text) {
     return $s.Trim()
 }
 
-function Format-InlineNode($el, $tp) {
+function Wrap-InlineCode([string]$text) {
+    $t = ([string]$text -replace '[\uFFFC\u200B]', '').Trim()
+    if (!$t) { return '' }
+    if ($t.Contains('`')) {
+        if ($t.StartsWith('`') -or $t.EndsWith('`')) { return '`` ' + $t + ' ``' }
+        return '``' + $t + '``'
+    }
+    return '`' + $t + '`'
+}
+
+function Format-InlineNode($el, $tp, [switch]$NoBold) {
     if (!$el) { return '' }
     try {
         $item = Get-NodeProps $el
@@ -752,7 +785,7 @@ function Format-InlineNode($el, $tp) {
     if ($ct -eq $types::Button) { return '' }
     if ($ct -eq $types::Hyperlink) {
         $kids = @(Get-ElementChildren $el)
-        $label = (@(foreach ($k in $kids) { Format-InlineNode $k $tp }) -join '') -replace '[\uFFFC\u200B]', ''
+        $label = (@(foreach ($k in $kids) { Format-InlineNode $k $tp -NoBold:$NoBold }) -join '') -replace '[\uFFFC\u200B]', ''
         $label = $label.Trim()
         if (!$label) { $label = ([string]$item.Name -replace '[\uFFFC\u200B]', '').Trim() }
         $url = (Get-ElementValue $el).Trim()
@@ -763,28 +796,39 @@ function Format-InlineNode($el, $tp) {
         return $label
     }
     if ($ct -eq $types::Text) {
+        $isCode = ([string]$item.LocalizedControlType -match '(?i)^(代码|code)$' -or $cls -match '\bcode\b')
+        $kids = @(Get-ElementChildren $el)
+        if ($kids.Count -gt 0) {
+            $inner = (@(foreach ($k in $kids) { Format-InlineNode $k $tp -NoBold:($NoBold -or $isCode) })) -join ''
+            if ($isCode) { return (Wrap-InlineCode $inner) }
+            if ($inner) { return $inner }
+        }
         $raw = ([string]$item.Name) -replace '[\uFFFC\u200B]', ''
         if (!$raw) { return '' }
         $trimmed = $raw.Trim()
         if (!$trimmed) { return $raw }
-        $fw = Get-ElementFontWeight $el $tp
-        if ($fw -ge 600 -and $trimmed -match '[\p{L}\p{N}]') {
-            $lead = if ($raw -match '^(\s+)') { $matches[1] } else { '' }
-            $trail = if ($raw -match '(\s+)$') { $matches[1] } else { '' }
-            return "${lead}**${trimmed}**${trail}"
+        if ($isCode) { return (Wrap-InlineCode $raw) }
+        if (!$NoBold) {
+            $fw = Get-ElementFontWeight $el $tp
+            if ($fw -ge 600 -and $trimmed -match '[\p{L}\p{N}]') {
+                $lead = if ($raw -match '^(\s+)') { $matches[1] } else { '' }
+                $trail = if ($raw -match '(\s+)$') { $matches[1] } else { '' }
+                return "${lead}**${trimmed}**${trail}"
+            }
         }
         return $raw
     }
-    if ($ct -in @($types::Group, $types::Custom, $types::Pane, $types::Document)) {
+    if ($ct -in @($types::Group, $types::Custom, $types::Pane, $types::Document, $types::DataItem, $types::HeaderItem)) {
+        $isCode = ([string]$item.LocalizedControlType -match '(?i)^(代码|code)$' -or $cls -match '\bcode\b')
         $kids = @(Get-ElementChildren $el)
         if ($kids.Count -eq 0) {
             $t = ([string]$item.Name) -replace '[\uFFFC\u200B]', ''
-            if ($cls -match '\bcode\b' -and $t.Trim()) { return '`' + $t.Trim() + '`' }
+            if ($isCode -and $t.Trim()) { return (Wrap-InlineCode $t) }
             return $t
         }
-        $inner = (@(foreach ($k in $kids) { Format-InlineNode $k $tp })) -join ''
-        if ($cls -match '\bcode\b' -and $inner.Trim() -and $inner -notmatch '`') {
-            return '`' + $inner.Trim() + '`'
+        $inner = (@(foreach ($k in $kids) { Format-InlineNode $k $tp -NoBold:($NoBold -or $isCode) })) -join ''
+        if ($isCode -and $inner.Trim() -and $inner -notmatch '`') {
+            return (Wrap-InlineCode $inner)
         }
         return $inner
     }
@@ -885,7 +929,7 @@ function Format-Table($el, $tp) {
     if ($rows.Count -eq 0) { return '' }
     $lines = New-Object System.Collections.Generic.List[string]
     $headerCells = @($rows[0] | ForEach-Object {
-        $c = Clean-InlineMarkdown (Format-InlineNode $_ $tp)
+        $c = Clean-InlineMarkdown (Format-InlineNode $_ $tp -NoBold)
         if (!$c) { $c = ([string](Get-NodeProps $_).Name -replace '[\uFFFC\u200B]', '').Trim() }
         ($c -replace "`r?`n", ' ') -replace '\|', '\|'
     })
@@ -989,28 +1033,45 @@ function Convert-BodyToMarkdown($body, $tp) {
             }
             $headingLevel = Get-ElementHeadingLevel $child $tp
             if ($headingLevel -gt 0) {
-                $htext = Clean-InlineMarkdown (Format-InlineNode $child $tp)
+                $htext = Clean-InlineMarkdown (Format-InlineNode $child $tp -NoBold)
                 if ($htext) { $blocks.Add(('#' * $headingLevel) + ' ' + $htext) }
                 continue
             }
-            if ($ct -in @($types::Group, $types::Pane, $types::Custom)) {
-                $kids = @(Get-ElementChildren $child)
-                $hasBlockChild = $false
-                foreach ($k in $kids) {
-                    $kProps = Get-NodeProps $k
-                    $kct = $kProps.ControlType
-                    $kcls = [string]$kProps.ClassName
-                    if ($kct -in @($types::List, $types::Table, $types::DataGrid, $types::Separator) -or
-                        $kcls -match '\b(code-block|formatted-code-block)\b' -or
-                        (Get-ElementHeadingLevel $k $tp) -gt 0 -or
-                        ($kct -in @($types::Group, $types::Pane) -and @(Get-ElementChildren $k).Count -gt 0 -and
-                         $kcls -notmatch '\bng-star-inserted\b' -and
-                         ($kProps.AutomationId -like 'p-*'))) {
-                        $hasBlockChild = $true
-                        break
-                    }
+            $loc = [string]$item.LocalizedControlType
+            if ($ct -in @($types::Group, $types::Pane, $types::Custom) -and $loc -match '(?i)^(引用标记|blockquote|quote)$') {
+                $innerMd = Convert-BodyToMarkdown $child $tp
+                if ($innerMd) {
+                    $quoted = ($innerMd -split "`n" | ForEach-Object { if ($_.Trim()) { "> $_" } else { '>' } }) -join "`n"
+                    $blocks.Add($quoted)
                 }
-                if ($hasBlockChild) {
+                continue
+            }
+            if ($ct -in @($types::Group, $types::Pane, $types::Custom)) {
+                $hasBlockDescendant = {
+                    param($node, [int]$depth)
+                    if ($depth -gt 5) { return $false }
+                    foreach ($k in @(Get-ElementChildren $node)) {
+                        if (!$k) { continue }
+                        $kProps = Get-NodeProps $k
+                        $kct = $kProps.ControlType
+                        $kcls = [string]$kProps.ClassName
+                        $kloc = [string]$kProps.LocalizedControlType
+                        if ($kct -in @($types::List, $types::Table, $types::DataGrid, $types::Separator) -or
+                            $kcls -match '\b(code-block|formatted-code-block|table-block-component|table-content)\b' -or
+                            $kloc -match '(?i)^(引用标记|blockquote|quote)$' -or
+                            (Get-ElementHeadingLevel $k $tp) -gt 0 -or
+                            ($kct -in @($types::Group, $types::Pane) -and @(Get-ElementChildren $k).Count -gt 0 -and
+                             $kcls -notmatch '\bng-star-inserted\b' -and
+                             ($kProps.AutomationId -like 'p-*'))) {
+                            return $true
+                        }
+                        if ($kct -in @($types::Group, $types::Pane, $types::Custom) -and (& $hasBlockDescendant $k ($depth + 1))) {
+                            return $true
+                        }
+                    }
+                    return $false
+                }
+                if (& $hasBlockDescendant $child 0) {
                     & $visit $child
                     continue
                 }
@@ -1545,6 +1606,7 @@ function Get-QueryCount($nodes) {
 
 function Submit-Prompt([string]$prompt, [string]$mode, [string]$requestedModel, [string]$folder, [string]$continueUrl = '', [string]$jobId = '', $initialNodes = $null) {
     $nodes = if ($null -ne $initialNodes) { $initialNodes } else { @(Get-Nodes) }
+    $nodes = @(Wait-AuthSettled $nodes -MaxAttempts 24)
     if (Get-Login $nodes) { throw 'The isolated Gemini installation requires Google account sign-in.' }
     if (Get-LoginPending $nodes) { throw 'The isolated Gemini installation is waiting for its Google authorization callback.' }
     if (Get-Confirmation $nodes) { throw 'Gemini is awaiting a task onboarding confirmation.' }
@@ -1967,6 +2029,7 @@ function Confirm-TaskOnboarding {
 
 function Get-QuotaInfo($initialNodes = $null) {
     $nodes = if ($null -ne $initialNodes) { $initialNodes } else { @(Get-Nodes) }
+    $nodes = @(Wait-AuthSettled $nodes -MaxAttempts 20)
     if (Get-Login $nodes) { return @{status='needs_login'; message='Gemini requires Google sign-in.'} }
     if (Get-LoginPending $nodes) { return @{status='authorization_pending'; message='Gemini authorization is pending.'} }
     if (Get-Busy $nodes) { return @{status='busy'; reason='active_job'; message='Gemini is busy; cannot open Usage limits right now.'} }
@@ -2111,19 +2174,12 @@ function Invoke-DesktopAction($request) {
         $nodes = @(Connect-Desktop)
         switch ($request.action) {
             'status' {
-                if (!(Get-Confirmation $nodes) -and !(Get-LoginPending $nodes) -and ((Get-Login $nodes) -or !(Find-Composer $nodes))) {
-                    for ($waitIdx = 0; $waitIdx -lt 16; $waitIdx++) {
-                        Start-Sleep -Milliseconds 500
-                        $latestWin = [GeminiNative]::FindGeminiWindow()
-                        if ($latestWin -ne [IntPtr]::Zero) { $script:window = $latestWin }
-                        $nodes = @(Get-Nodes)
-                        if ((Get-Confirmation $nodes) -or (Get-LoginPending $nodes) -or (!(Get-Login $nodes) -and (Find-Composer $nodes))) { break }
-                    }
-                }
+                $nodes = @(Wait-AuthSettled $nodes -MaxAttempts 20 -RequireComposer)
                 $availability = if (Get-Login $nodes) { 'needs_login' } elseif (Get-LoginPending $nodes) { 'authorization_pending' } elseif (Get-Confirmation $nodes) { 'needs_confirmation' } elseif (Find-Composer $nodes) { 'ready' } else { 'not_ready' }
                 return @{status=$availability; application='Gemini Desktop'; busy=[bool](Get-Busy $nodes); confirmation=[bool](Get-Confirmation $nodes); accessible=$true; isolated=$true; desktop='MulticaGemini'; inputDesktop=[GeminiNative]::ActiveInputDesktop()}
             }
             'authorize' {
+                $nodes = @(Wait-AuthSettled $nodes -MaxAttempts 16 -RequireComposer)
                 $login=Get-Login $nodes
                 if (!$login) {
                     if (Get-LoginPending $nodes) { return @{status='authorization_pending';message='The official Google browser authorization is still waiting for its callback.';isolated=$true} }
@@ -2132,7 +2188,10 @@ function Invoke-DesktopAction($request) {
                 Invoke-Control $login
                 return @{status='authorization_started';message='Gemini has started its official Google sign-in. Complete any account or consent prompt in Chrome, then check status.';isolated=$true}
             }
-            'list_models' { return Get-ModelOptions '' $nodes }
+            'list_models' {
+                $nodes = @(Wait-AuthSettled $nodes -MaxAttempts 20 -RequireComposer)
+                return Get-ModelOptions '' $nodes
+            }
             'quota' { return Get-QuotaInfo $nodes }
             'submit' { return Submit-Prompt $request.prompt $request.mode $request.model $request.folder ([string]$request.continue_conversation) ([string]$request.job_id) $nodes }
             'poll' { return Get-JobView $request.prompt $request.mode $request.conversation $nodes }
