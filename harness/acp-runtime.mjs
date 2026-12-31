@@ -12,6 +12,7 @@ import { createGeminiDriver } from "./drivers/gemini-driver.mjs"
 import { createGeminiQuotaGuardLoader } from "./gemini-quota-guard.mjs"
 import { createGeminiAssistConfigLoader } from "./gemini-assist.mjs"
 import { createMulticaAdapter } from "../adapters/multica/index.mjs"
+import { MAX_CONCURRENCY } from "../components/doubao-desktop-bridge/src/concurrency.mjs"
 
 export function parseRuntimeArgs(argv = []) {
   let driver = ""
@@ -25,7 +26,11 @@ export function parseRuntimeArgs(argv = []) {
   // No fixed total deadline by default: long but progressing turns rely on the
   // driver idle watchdog and manual cancel. --timeout-ms > 0 opts into a cap.
   let timeoutMs = 0
-  let concurrency = 1
+  // Parallel by default: the queue admits up to 4 turns at once, and the
+  // same default is passed to the adapter (see buildDoubaoArgs). Clamped so
+  // the queue can never exceed the range createTaskManager accepts.
+  let concurrency = Math.min(4, MAX_CONCURRENCY)
+  let concurrencyExplicit = false
   let maxFiveHourPercent = null
   let maxWeeklyPercent = null
   let quotaPauseFile = ""
@@ -57,8 +62,15 @@ export function parseRuntimeArgs(argv = []) {
       const n = Number(next())
       if (Number.isFinite(n) && n >= 0) timeoutMs = n
     } else if (token === "--concurrency") {
-      const n = Number(next())
-      if (Number.isInteger(n) && n >= 1 && n <= 4) concurrency = n
+      // Reject an invalid value before anything starts, with the same range
+      // and wording the adapter uses for the same mistake.
+      const raw = next()
+      const n = Number(raw)
+      if (!Number.isInteger(n) || n < 1 || n > MAX_CONCURRENCY) {
+        throw new Error(`Invalid argument: --concurrency must be an integer 1..${MAX_CONCURRENCY}, received ${raw}`)
+      }
+      concurrency = n
+      concurrencyExplicit = true
     } else if (token === "acp") {
       // Multica's hermes protocol family appends positional `acp` on launch; ignore gracefully.
       continue
@@ -77,6 +89,7 @@ export function parseRuntimeArgs(argv = []) {
     defaultFolder,
     timeoutMs,
     concurrency,
+    concurrencyExplicit,
     maxFiveHourPercent,
     maxWeeklyPercent,
     quotaPauseFile,
@@ -96,7 +109,31 @@ export function buildDoubaoArgs(options = {}) {
   if (!extraArgs.includes("--on-resume-missing")) extraArgs.push("--on-resume-missing", "recreate")
   if (options.model) extraArgs.push("--model", options.model)
   if (options.effort) extraArgs.push("--effort", options.effort)
+  // Pass --concurrency to the adapter in two cases: an explicit value of 2 or
+  // more, and no flag at all (the default). An explicit 1 must not reach the
+  // adapter: it selects a lease-less serial path that a pooled adapter
+  // process cannot see (the page pool treats unleased pages as idle), so the
+  // two could drive one chat page at the same time. A caller that passes a
+  // number without saying whether the flag was given gets nothing passed on.
+  const explicit = options.concurrencyExplicit === true
+  const byDefault = options.concurrencyExplicit === false
+  const passedConcurrency = (explicit || byDefault) ? options.concurrency : 0
+  if (
+    Number.isInteger(passedConcurrency) &&
+    passedConcurrency >= 2 &&
+    passedConcurrency <= MAX_CONCURRENCY
+  ) {
+    extraArgs.push("--concurrency", String(passedConcurrency))
+  }
   return extraArgs
+}
+
+// Environment for the Doubao adapter child process. Local-mode turns may use
+// secondary chat pages by default; an explicit DOUBAO_LOCAL_PARALLEL=0 in the
+// environment keeps every local turn on the primary window (the rollback
+// switch). The adapter component itself is unchanged.
+export function buildDoubaoEnv(env = process.env) {
+  return { ...env, DOUBAO_LOCAL_PARALLEL: env.DOUBAO_LOCAL_PARALLEL === "0" ? "0" : "1" }
 }
 
 function resolveDefaultGeminiFolder(explicitFolder = "") {
@@ -111,7 +148,7 @@ function resolveDefaultGeminiFolder(explicitFolder = "") {
 
 function buildDriver(options, log) {
   if (options.driver === "doubao") {
-    return createDoubaoDriver({ args: buildDoubaoArgs(options), log })
+    return createDoubaoDriver({ args: buildDoubaoArgs(options), env: buildDoubaoEnv(process.env), log })
   }
   if (options.driver === "gemini") {
     const defaultFolder = resolveDefaultGeminiFolder(options.defaultFolder)
@@ -142,7 +179,14 @@ function buildDriver(options, log) {
 }
 
 async function main() {
-  const options = parseRuntimeArgs(process.argv.slice(2))
+  let options
+  try {
+    options = parseRuntimeArgs(process.argv.slice(2))
+  } catch (err) {
+    // Invalid command line: report and stop before any driver or adapter starts.
+    process.stderr.write(`${err?.message ?? err}\n`)
+    process.exit(2)
+  }
   const log = (...parts) =>
     process.stderr.write(`[acp-runtime:${options.driver || "unknown"} ${new Date().toISOString()}] ${parts.join(" ")}\n`)
 

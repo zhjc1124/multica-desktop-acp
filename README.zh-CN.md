@@ -23,7 +23,7 @@ flowchart TD
     P --> P2
 
     R --> H["通用 Desktop Agent Harness (harness/desktop-harness.mjs)"]
-    H --> H1["任务队列 (maxConcurrency=1)"]
+    H --> H1["任务队列 (最多同时 4 个回合，见 --concurrency)"]
     H --> H2["跨进程会话复用 (chat_session_id / issue_id)"]
     H --> H3["空闲检测、取消与恢复"]
     H --> H4["流式结果回传"]
@@ -63,6 +63,7 @@ flowchart TD
 - **桌面隔离**：通过 `desktop_isolation/win32.py` 在不可见的 Win32 桌面（`MulticaDoubao`）运行。
 - **默认参数**：`--mode local --project multica --permit full --on-resume-missing recreate`，支持按回合传入 `workId` 复用对话。
 - **多模型支持**：可配置 `kimi-k3.1-pro-fast`、`minimax-m4-fast`、`glm-5.4`、`qwen-4-max` 等模型。
+- **并行回合**：不同工作的回合可以同时运行，各占一个对话页。启动时加 `--concurrency N`（1 到 4 的整数）。不加该参数时，运行时与适配器都按 4 运行：运行时最多同时放行 4 个回合，适配器最多在 4 个对话页上同时运行。`local` 模式默认开启并行；在环境变量中设置 `DOUBAO_LOCAL_PARALLEL=0` 可让本地回合只使用主窗口。非法值会在启动任何进程之前使运行时以退出码 2 退出。
 - **能力边界**：`local` 模式下支持本机 Shell 与已授权服务器 SSH 操作。
 
 ### 2. Gemini Desktop（`--driver gemini`）
@@ -76,6 +77,7 @@ flowchart TD
   - **前置 Git 快照**：命中本地 Git 仓库时自动预取分支、HEAD、`git status`、近期 log、`git diff`（洁净审查单自动附 `git show HEAD`）。
   - **白名单命令代理（`[[HARNESS_EXEC]]`）**：支持 `git_status`、`git_diff`、`git_show`、`git_log`、`rg_search`、`list_files`、`run_verify`（严禁任意 shell，最多 3 轮，回复前自动剥离协议标签）。
   - **后置校验与自动自修闭环**：仅当本轮实际改动了文件时触发 `git diff --stat` 与自动识别/配置的本地测试；失败自动回喂同一 `scopeKey` 会话自修（最多 2 轮），并在最终回复附带 `[Harness 本地校验回执]`。
+- **并行回合**：不支持。桥接只驱动一个窗口、一次一个回合；下方注册示例中的 runtime concurrency 保持为 1。
 - **能力边界**：仅限本地文件读写与上述 Harness 白名单代理（请勿将需要 SSH、远端门禁或 Git 推送/提 MR 的任务派给 Gemini Desktop）。
 
 ## 环境要求
@@ -103,12 +105,13 @@ flowchart TD
    $multicaCli = "<path-to-multica.exe>"
    $repoRoot = "C:\path\to\multica-desktop-acp"
 
-   # 豆包工作（Win32 隔离桌面，共享并发 1）
+   # 豆包工作（Win32 隔离桌面；同时回合数随 --concurrency）
    & $multicaCli --profile <your-profile> runtime profile create --protocol-family hermes --command-name doubao-acp --display-name "豆包工作" --description "Doubao Work via multica-desktop-acp"
    & $multicaCli --profile <your-profile> runtime profile set-path <doubao-profile-id> --path "$repoRoot\scripts\doubao-isolated-acp.cmd"
-   & $multicaCli --profile <your-profile> runtime concurrency <doubao-runtime-id> 1
+   # N = 启动命令里 --concurrency 的值（默认 4；2..4 时不同工作的回合可同时运行）
+   & $multicaCli --profile <your-profile> runtime concurrency <doubao-runtime-id> 4
 
-   # Gemini Desktop（Win32 隔离桌面，共享并发 1）
+   # Gemini Desktop（Win32 隔离桌面；一次一个回合）
    & $multicaCli --profile <your-profile> runtime profile create --protocol-family hermes --command-name gemini-acp --display-name "Gemini Desktop" --description "Gemini Desktop via multica-desktop-acp"
    & $multicaCli --profile <your-profile> runtime profile set-path <gemini-profile-id> --path "$repoRoot\scripts\gemini-acp.cmd"
    & $multicaCli --profile <your-profile> runtime concurrency <gemini-runtime-id> 1
@@ -142,7 +145,7 @@ multica-desktop-acp/
 ├── adapters/multica/                 # Multica 协议适配层（清洗、知识库/Skill 预取、工单闭环）
 ├── harness/
 │   ├── acp-runtime.mjs               # ACP v1 stdio 入口（--driver, --adapter）
-│   ├── desktop-harness.mjs           # 通用单实例桌面 Harness（队列、空闲检测、回传）
+│   ├── desktop-harness.mjs           # 通用桌面 Agent Harness（回合队列、空闲检测、回传）
 │   └── drivers/                      # Doubao（CDP）与 Gemini（UIA）驱动
 ├── desktop_isolation/win32.py        # Win32 不可见隔离桌面启动与检查器
 ├── components/

@@ -1,12 +1,13 @@
 import test from "node:test"
 import assert from "node:assert/strict"
-import { execFileSync } from "node:child_process"
+import { execFileSync, spawnSync } from "node:child_process"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { EventEmitter } from "node:events"
 import { PassThrough } from "node:stream"
-import { createDesktopHarness, sanitizeDesktopPrompt, scrubMulticaEnv } from "../harness/desktop-harness.mjs"
+import { fileURLToPath } from "node:url"
+import { createDesktopHarness, createTaskManager, sanitizeDesktopPrompt, scrubMulticaEnv } from "../harness/desktop-harness.mjs"
 import { createGeminiDriver, parseGeminiQuotaNotice, formatQuotaTag, buildQuotaSummary, resolveGeminiFolder, isFolderSearchCardAnswer } from "../harness/drivers/gemini-driver.mjs"
 import {
   createDoubaoDriver,
@@ -14,7 +15,8 @@ import {
   formatDoubaoStatusTag,
 } from "../harness/drivers/doubao-driver.mjs"
 import { checkGeminiHealth, checkDoubaoHealth } from "../harness/desktop-health.mjs"
-import { parseRuntimeArgs, buildDoubaoArgs } from "../harness/acp-runtime.mjs"
+import { parseRuntimeArgs, buildDoubaoArgs, buildDoubaoEnv } from "../harness/acp-runtime.mjs"
+import { MAX_CONCURRENCY } from "../components/doubao-desktop-bridge/src/concurrency.mjs"
 import {
   computeDynamicWeeklyCap,
   createGeminiQuotaGuardLoader,
@@ -54,15 +56,272 @@ test("parseRuntimeArgs accepts hermes-style positional acp argument and flags", 
   assert.deepEqual(parsed.passthrough, [])
 })
 
-test("buildDoubaoArgs defaults to local/multica/full with recreate resume and omits project in cloud mode", () => {
+test("buildDoubaoArgs defaults to local/multica/full with recreate resume, passes the default concurrency and omits project in cloud mode", () => {
   const def = parseRuntimeArgs(["--driver", "doubao", "acp", "--model", "deepseek-v4-pro"])
-  assert.deepEqual(buildDoubaoArgs(def), ["--mode", "local", "--project", "multica", "--permit", "full", "--on-resume-missing", "recreate", "--model", "deepseek-v4-pro"])
+  assert.deepEqual(buildDoubaoArgs(def), ["--mode", "local", "--project", "multica", "--permit", "full", "--on-resume-missing", "recreate", "--model", "deepseek-v4-pro", "--concurrency", "4"])
 
   const customProj = parseRuntimeArgs(["--driver", "doubao", "--project", "demo-app", "--permit", "auto"])
-  assert.deepEqual(buildDoubaoArgs(customProj), ["--mode", "local", "--project", "demo-app", "--permit", "auto", "--on-resume-missing", "recreate"])
+  assert.deepEqual(buildDoubaoArgs(customProj), ["--mode", "local", "--project", "demo-app", "--permit", "auto", "--on-resume-missing", "recreate", "--concurrency", "4"])
 
   const cloud = parseRuntimeArgs(["--driver", "doubao", "--mode", "cloud"])
-  assert.deepEqual(buildDoubaoArgs(cloud), ["--mode", "cloud", "--permit", "full", "--on-resume-missing", "recreate"])
+  assert.deepEqual(buildDoubaoArgs(cloud), ["--mode", "cloud", "--permit", "full", "--on-resume-missing", "recreate", "--concurrency", "4"])
+})
+
+test("runtime concurrency contract: default 4, explicit marker, forwarding for the default and an explicit 2..4, never for an explicit 1", () => {
+  const def = parseRuntimeArgs(["--driver", "doubao"])
+  assert.equal(def.concurrency, 4)
+  assert.equal(def.concurrencyExplicit, false)
+
+  const one = parseRuntimeArgs(["--driver", "doubao", "--concurrency", "1"])
+  assert.equal(one.concurrency, 1)
+  assert.equal(one.concurrencyExplicit, true)
+
+  const three = parseRuntimeArgs(["--driver", "doubao", "acp", "--concurrency", "3"])
+  assert.equal(three.concurrency, 3)
+  assert.equal(three.concurrencyExplicit, true)
+
+  const base = { mode: "local", project: "p" }
+  assert.ok(!buildDoubaoArgs(base).includes("--concurrency"), "a number without the marker is not passed on")
+  assert.ok(!buildDoubaoArgs({ ...base, concurrency: 1, concurrencyExplicit: true }).includes("--concurrency"))
+  assert.ok(!buildDoubaoArgs({ ...base, concurrency: 3 }).includes("--concurrency"), "a number without the explicit flag is never passed on")
+  const byDefault = buildDoubaoArgs({ ...base, concurrency: def.concurrency, concurrencyExplicit: false })
+  assert.equal(byDefault[byDefault.indexOf("--concurrency") + 1], String(def.concurrency), "without the flag the default is passed on")
+  const forwarded = buildDoubaoArgs({ ...base, concurrency: 3, concurrencyExplicit: true })
+  const flagAt = forwarded.indexOf("--concurrency")
+  assert.ok(flagAt >= 0)
+  assert.equal(forwarded[flagAt + 1], "3")
+  for (const n of [2, MAX_CONCURRENCY]) {
+    const args = buildDoubaoArgs({ ...base, concurrency: n, concurrencyExplicit: true })
+    assert.equal(args[args.indexOf("--concurrency") + 1], String(n))
+  }
+
+  // An explicit 1 reaches the adapter as no flag, like a caller that passes
+  // neither a number nor the marker: the lease-less serial path stays out of
+  // reach from the runtime command line.
+  assert.deepEqual(buildDoubaoArgs(one), ["--mode", "local", "--project", "multica", "--permit", "full", "--on-resume-missing", "recreate"])
+  assert.deepEqual(buildDoubaoArgs(def).includes("--concurrency"), true)
+
+  // Every accepted command line yields a queue size createTaskManager accepts.
+  for (const argv of [[], ["--concurrency", "1"], ["--concurrency", "2"], ["--concurrency", String(MAX_CONCURRENCY)], ["acp", "--concurrency", "3"]]) {
+    const parsed = parseRuntimeArgs(["--driver", "doubao", ...argv])
+    assert.ok(Number.isInteger(parsed.concurrency) && parsed.concurrency >= 1 && parsed.concurrency <= MAX_CONCURRENCY)
+    assert.doesNotThrow(() => createTaskManager({ maxConcurrency: parsed.concurrency }))
+  }
+})
+
+test("invalid --concurrency values are rejected with the adapter's wording", () => {
+  for (const raw of ["0", "5", "2.5", "abc"]) {
+    assert.throws(
+      () => parseRuntimeArgs(["--driver", "doubao", "--concurrency", raw]),
+      { message: `Invalid argument: --concurrency must be an integer 1..${MAX_CONCURRENCY}, received ${raw}` },
+    )
+  }
+  assert.throws(
+    () => parseRuntimeArgs(["--driver", "doubao", "--concurrency"]),
+    { message: `Invalid argument: --concurrency must be an integer 1..${MAX_CONCURRENCY}, received undefined` },
+  )
+  assert.throws(
+    () => parseRuntimeArgs(["--driver", "doubao", "--concurrency", String(MAX_CONCURRENCY + 1)]),
+    { message: `Invalid argument: --concurrency must be an integer 1..${MAX_CONCURRENCY}, received ${MAX_CONCURRENCY + 1}` },
+  )
+})
+
+test("runtime process exits with code 2 on an invalid --concurrency and starts no driver", () => {
+  const entry = fileURLToPath(new URL("../harness/acp-runtime.mjs", import.meta.url))
+  const res = spawnSync(process.execPath, [entry, "--driver", "doubao", "--concurrency", "5", "acp"], { encoding: "utf8", timeout: 30000 })
+  assert.equal(res.status, 2)
+  assert.match(res.stderr, /Invalid argument: --concurrency must be an integer 1\.\.4, received 5/)
+  assert.ok(!res.stderr.includes("ready driver="), "no driver may start on an invalid command line")
+  assert.equal(res.stdout, "")
+})
+
+test("buildDoubaoEnv enables local parallel pages by default and keeps an explicit opt-out", () => {
+  assert.equal(buildDoubaoEnv({}).DOUBAO_LOCAL_PARALLEL, "1")
+  assert.equal(buildDoubaoEnv({ DOUBAO_LOCAL_PARALLEL: "1" }).DOUBAO_LOCAL_PARALLEL, "1")
+  assert.equal(buildDoubaoEnv({ DOUBAO_LOCAL_PARALLEL: "0" }).DOUBAO_LOCAL_PARALLEL, "0")
+  assert.equal(buildDoubaoEnv({ DOUBAO_LOCAL_PARALLEL: "unexpected" }).DOUBAO_LOCAL_PARALLEL, "1")
+  const source = { PATH: "C:\\Windows", DOUBAO_LOCAL_PARALLEL: "0" }
+  const built = buildDoubaoEnv(source)
+  assert.equal(built.PATH, "C:\\Windows")
+  assert.equal(source.DOUBAO_LOCAL_PARALLEL, "0", "the input environment is not mutated")
+})
+
+function fakeDoubaoChild() {
+  const child = new EventEmitter()
+  child.stdin = new PassThrough()
+  child.stdout = new PassThrough()
+  child.stderr = new PassThrough()
+  child.exitCode = null
+  child.kill = () => { child.exitCode = 0; child.emit("exit", 0) }
+  child.stdin.on("end", () => { if (child.exitCode === null) { child.exitCode = 0; child.emit("exit", 0) } })
+  child.stdin.on("data", (buf) => {
+    for (const line of buf.toString().split(/\r?\n/).filter(Boolean)) {
+      const msg = JSON.parse(line)
+      if (msg.method === "initialize") {
+        child.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { agentInfo: { name: "doubao-acp", version: "0.2.0" } } }) + "\n")
+      }
+    }
+  })
+  return child
+}
+
+test("doubao driver child env carries the local-parallel default and the opt-out", async () => {
+  let capturedEnv
+  const spawnImpl = (cmd, args, opts) => {
+    capturedEnv = opts.env
+    return fakeDoubaoChild()
+  }
+  const on = createDoubaoDriver({ env: buildDoubaoEnv({ PATH: "C:\\Windows" }), spawnImpl })
+  await on.initialize()
+  assert.equal(capturedEnv.DOUBAO_LOCAL_PARALLEL, "1")
+  await on.close()
+
+  const off = createDoubaoDriver({ env: buildDoubaoEnv({ PATH: "C:\\Windows", DOUBAO_LOCAL_PARALLEL: "0" }), spawnImpl })
+  await off.initialize()
+  assert.equal(capturedEnv.DOUBAO_LOCAL_PARALLEL, "0")
+  await off.close()
+})
+
+function writeIssueContext(dir, issueId) {
+  fs.mkdirSync(path.join(dir, ".multica"), { recursive: true })
+  fs.writeFileSync(path.join(dir, ".multica", "daemon_task_context.json"), JSON.stringify({ issue_id: issueId }))
+}
+
+test("two works run at once with distinct scopes when maxConcurrency is 2", async (t) => {
+  const dirA = makeTempDir(t)
+  const dirB = makeTempDir(t)
+  const idA = "01a2c000-0000-7000-8000-00000000000a"
+  const idB = "01a2c000-0000-7000-8000-00000000000b"
+  writeIssueContext(dirA, idA)
+  writeIssueContext(dirB, idB)
+  const sent = []
+  const logs = []
+  const scopes = []
+  let active = 0
+  let maxSeen = 0
+  let releaseBoth
+  const bothInFlight = new Promise((resolve) => { releaseBoth = resolve })
+  const harness = createDesktopHarness({
+    send: (msg) => sent.push(msg),
+    log: (...parts) => logs.push(parts.join(" ")),
+    maxConcurrency: 2,
+    driver: {
+      name: "doubao",
+      async createSession() { return { model: "auto", effort: "auto", configOptions: [] } },
+      async runTurn({ scopeKey }) {
+        scopes.push(scopeKey)
+        active += 1
+        maxSeen = Math.max(maxSeen, active)
+        if (active >= 2) releaseBoth()
+        await Promise.race([
+          bothInFlight,
+          new Promise((_, reject) => {
+            const timer = setTimeout(() => reject(new Error("turns did not overlap")), 3000)
+            timer.unref?.()
+          }),
+        ])
+        active -= 1
+        return { stopReason: "end_turn", finalText: `ok:${scopeKey}` }
+      },
+    },
+  })
+  await harness.handleMessage({ id: 1, method: "session/new", params: { cwd: dirA } })
+  await harness.handleMessage({ id: 2, method: "session/new", params: { cwd: dirB } })
+  const sessionA = sent.find((m) => m.id === 1).result.sessionId
+  const sessionB = sent.find((m) => m.id === 2).result.sessionId
+  const pA = harness.handleMessage({ id: 3, method: "session/prompt", params: { sessionId: sessionA, prompt: [{ type: "text", text: "work A" }] } })
+  const pB = harness.handleMessage({ id: 4, method: "session/prompt", params: { sessionId: sessionB, prompt: [{ type: "text", text: "work B" }] } })
+  await Promise.all([pA, pB])
+  assert.equal(maxSeen, 2, "both turns must be in flight at one moment")
+  assert.deepEqual([...scopes].sort(), [`doubao:issue:${idA}`, `doubao:issue:${idB}`].sort())
+  assert.equal(sent.find((m) => m.id === 3).result.stopReason, "end_turn")
+  assert.equal(sent.find((m) => m.id === 4).result.stopReason, "end_turn")
+  assert.ok(logs.some((line) => line.includes("task start") && line.includes(`scope=doubao:issue:${idA}`)))
+  assert.ok(logs.some((line) => line.includes("task start") && line.includes(`scope=doubao:issue:${idB}`)))
+})
+
+test("two sessions on the same work share one scope key", async (t) => {
+  const dirA = makeTempDir(t)
+  const dirB = makeTempDir(t)
+  const issueId = "01a2c000-0000-7000-8000-0000000000c1"
+  writeIssueContext(dirA, issueId)
+  writeIssueContext(dirB, issueId)
+  const sent = []
+  const scopes = []
+  const harness = createDesktopHarness({
+    send: (msg) => sent.push(msg),
+    maxConcurrency: 2,
+    driver: {
+      name: "doubao",
+      async createSession() { return { model: "auto", effort: "auto", configOptions: [] } },
+      async runTurn({ scopeKey }) {
+        scopes.push(scopeKey)
+        return { stopReason: "end_turn", finalText: "ok" }
+      },
+    },
+  })
+  await harness.handleMessage({ id: 1, method: "session/new", params: { cwd: dirA } })
+  await harness.handleMessage({ id: 2, method: "session/new", params: { cwd: dirB } })
+  const sessionA = sent.find((m) => m.id === 1).result.sessionId
+  const sessionB = sent.find((m) => m.id === 2).result.sessionId
+  await Promise.all([
+    harness.handleMessage({ id: 3, method: "session/prompt", params: { sessionId: sessionA, prompt: [{ type: "text", text: "first" }] } }),
+    harness.handleMessage({ id: 4, method: "session/prompt", params: { sessionId: sessionB, prompt: [{ type: "text", text: "second" }] } }),
+  ])
+  assert.equal(scopes.length, 2)
+  assert.ok(scopes.every((scope) => scope === `doubao:issue:${issueId}`), "the adapter's work lock serializes turns of one work")
+})
+
+test("cancelling one session answers cancelled and leaves the other turn running", async (t) => {
+  const dirA = makeTempDir(t)
+  const dirB = makeTempDir(t)
+  const idA = "01a2c000-0000-7000-8000-0000000000d1"
+  const idB = "01a2c000-0000-7000-8000-0000000000d2"
+  writeIssueContext(dirA, idA)
+  writeIssueContext(dirB, idB)
+  const sent = []
+  let started = 0
+  let notifyStarted
+  const bothStarted = new Promise((resolve) => { notifyStarted = resolve })
+  const harness = createDesktopHarness({
+    send: (msg) => sent.push(msg),
+    maxConcurrency: 2,
+    driver: {
+      name: "doubao",
+      async createSession() { return { model: "auto", effort: "auto", configOptions: [] } },
+      async runTurn({ scopeKey, signal }) {
+        started += 1
+        if (started >= 2) notifyStarted()
+        if (scopeKey === `doubao:issue:${idA}`) {
+          await new Promise((resolve) => {
+            if (signal?.aborted) return resolve()
+            signal?.addEventListener("abort", resolve, { once: true })
+          })
+          return { stopReason: "cancelled", finalText: "" }
+        }
+        await new Promise((resolve) => setTimeout(resolve, 40))
+        return { stopReason: "end_turn", finalText: "B-done" }
+      },
+    },
+  })
+  await harness.handleMessage({ id: 1, method: "session/new", params: { cwd: dirA } })
+  await harness.handleMessage({ id: 2, method: "session/new", params: { cwd: dirB } })
+  const sessionA = sent.find((m) => m.id === 1).result.sessionId
+  const sessionB = sent.find((m) => m.id === 2).result.sessionId
+  const pA = harness.handleMessage({ id: 3, method: "session/prompt", params: { sessionId: sessionA, prompt: [{ type: "text", text: "work A" }] } })
+  const pB = harness.handleMessage({ id: 4, method: "session/prompt", params: { sessionId: sessionB, prompt: [{ type: "text", text: "work B" }] } })
+  await Promise.race([
+    bothStarted,
+    new Promise((_, reject) => {
+      const timer = setTimeout(() => reject(new Error("turns did not start")), 3000)
+      timer.unref?.()
+    }),
+  ])
+  await harness.handleMessage({ id: 5, method: "session/cancel", params: { sessionId: sessionA } })
+  await Promise.all([pA, pB])
+  assert.equal(sent.find((m) => m.id === 3).result.stopReason, "cancelled")
+  assert.equal(sent.find((m) => m.id === 4).result.stopReason, "end_turn")
+  assert.equal(sent.find((m) => m.id === 4).result.finalText, "B-done")
 })
 
 test("harness serializes tasks, streams chunks, and updates session config", async (t) => {

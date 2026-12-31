@@ -21,6 +21,7 @@ if ($script:persistentMode -and !$RequestFile) {
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
 $nativeSource = @'
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Text;
 using System.Runtime.InteropServices;
@@ -107,6 +108,34 @@ public static class GeminiNative {
             return true;
         }, IntPtr.Zero);
         return bestWindow;
+    }
+    // Read-only inventory of every visible top-level Gemini window on this
+    // desktop, not only the one the bridge drives. Each row is
+    // { handle, title, pid, class, left, top, width, height }.
+    public static List<object[]> ListGeminiWindows() {
+        AssertIsolated();
+        var rows = new List<object[]>();
+        EnumDesktopWindows(GetThreadDesktop(GetCurrentThreadId()), (window, unused) => {
+            if (!IsWindowVisible(window)) return true;
+            uint pid; GetWindowThreadProcessId(window, out pid);
+            try {
+                using (var process = Process.GetProcessById((int)pid)) {
+                    if (process.ProcessName != "Gemini") return true;
+                }
+            } catch (ArgumentException) { return true; }
+            var title = new StringBuilder(256); GetWindowText(window, title, title.Capacity);
+            var className = new StringBuilder(128); GetClassName(window, className, className.Capacity);
+            int left = 0, top = 0, width = 0, height = 0;
+            RECT rect;
+            if (GetWindowRect(window, out rect)) {
+                left = rect.Left; top = rect.Top;
+                width = Math.Max(0, rect.Right - rect.Left);
+                height = Math.Max(0, rect.Bottom - rect.Top);
+            }
+            rows.Add(new object[] { window.ToInt64(), title.ToString(), (int)pid, className.ToString(), left, top, width, height });
+            return true;
+        }, IntPtr.Zero);
+        return rows;
     }
     public static IntPtr FindFolderPickerWindow() {
         AssertIsolated();
@@ -587,6 +616,31 @@ function Get-Conversation($nodes) {
         }
     }
     return @{}
+}
+
+function Get-WindowSummary($nodes) {
+    # Pure summary of one window's node list for the read-only window probe:
+    # node count, Document nodes whose value is a conversation URL, whether a
+    # composer the bridge accepts is present, and whether a turn is running.
+    # It only reads the given nodes; it never touches a window or the desktop.
+    $nodes = @($nodes)
+    $refs = @()
+    foreach ($node in $nodes) {
+        $item = Get-NodeProps $node
+        if ($item.ControlType -eq $types::Document) {
+            try {
+                $url = Conversation-Url (Get-Value $node)
+                if ($url) { $refs += $url }
+            } catch {}
+        }
+    }
+    return @{
+        node_count = $nodes.Count
+        conversation_documents = $refs.Count
+        conversation_refs = $refs
+        has_input_control = [bool](Find-Composer $nodes)
+        busy = [bool](Get-Busy $nodes)
+    }
 }
 
 function Find-ConversationLink($nodes, [string]$url) {
@@ -2172,11 +2226,64 @@ function Shutdown-Isolated($initialNodes = $null) {
     return @{status='shutdown_requested'}
 }
 
+function Get-WindowInventory {
+    # Read-only window inventory for the probe: every visible top-level Gemini
+    # window on the isolated desktop, one record per window. Main-size windows
+    # (the size rule of FindGeminiWindow) also get their control tree read and
+    # summarised; smaller windows are helper surfaces. No click, no focus
+    # change, no navigation happens here.
+    [GeminiNative]::AssertIsolated()
+    $bridgeWindow = [GeminiNative]::FindGeminiWindow()
+    $windows = @()
+    foreach ($row in [GeminiNative]::ListGeminiWindows()) {
+        $handle = [IntPtr][long]$row[0]
+        $width = [int]$row[6]
+        $height = [int]$row[7]
+        $entry = @{
+            handle = [long]$row[0]
+            title = [string]$row[1]
+            pid = [int]$row[2]
+            class = [string]$row[3]
+            rect = @{ left = [int]$row[4]; top = [int]$row[5]; width = $width; height = $height }
+            bridge_window = ($handle -eq $bridgeWindow)
+            tree_read = $false
+            node_count = 0
+            conversation_documents = 0
+            conversation_refs = @()
+            has_input_control = $false
+            busy = $false
+            error = ''
+        }
+        if ($width -ge 700 -and $height -ge 600) {
+            try {
+                $root = [System.Windows.Automation.AutomationElement]::FromHandle($handle)
+                $pop = $script:nodeCacheRequest.Activate()
+                try { $nodes = @($root.FindAll($scope, $condition)) }
+                finally { $pop.Dispose() }
+                $summary = Get-WindowSummary $nodes
+                $entry.tree_read = $true
+                $entry.node_count = $summary.node_count
+                $entry.conversation_documents = $summary.conversation_documents
+                $entry.conversation_refs = $summary.conversation_refs
+                $entry.has_input_control = $summary.has_input_control
+                $entry.busy = $summary.busy
+            } catch {
+                $entry.error = $_.Exception.Message
+            }
+        }
+        $windows += $entry
+    }
+    return @{status='ok'; desktop='MulticaGemini'; windows=$windows}
+}
+
 function Invoke-DesktopAction($request) {
     $script:window = [IntPtr]::Zero
     $script:sendAttempted = $false
     try {
         [GeminiNative]::AssertIsolated()
+        # The window inventory is answered before any window connection, so it
+        # never reports needs_start and never waits for a chat tree.
+        if ($request.action -eq 'list_windows') { return Get-WindowInventory }
         if ([GeminiNative]::FindGeminiWindow() -eq [IntPtr]::Zero -and !(Get-Process -Name Gemini -ErrorAction SilentlyContinue)) {
             return @{status='needs_start';isolated=$true}
         }

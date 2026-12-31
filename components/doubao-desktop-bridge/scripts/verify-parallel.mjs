@@ -5,6 +5,12 @@
 // Experiment B: two independent CDP page targets run a task at once, in cloud
 // and local mode, sampling both pages for simultaneous busy/overlap and
 // checking that replies and output files stay isolated.
+// --runtime-parallel adds the entry-point segment: one runtime process
+// (harness/acp-runtime.mjs, --driver doubao --adapter none --mode cloud
+// --concurrency 2) opens two sessions on two working directories that carry
+// different task ids, sends both prompts at once and checks that the turns
+// overlap on two leased pages with isolated replies and warm follow-ups.
+// --skip-probe leaves out the default runs so that segment can run alone.
 //
 // The verdict is reported from observed signals, never inferred: PASS needs
 // both busy at the same instant, a positive overlap window, no errors, clean
@@ -13,16 +19,19 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { spawn } from "node:child_process"
+import { randomUUID } from "node:crypto"
 import { fileURLToPath } from "node:url"
-import { CLOUD, Doubao, STATE, READ, READ_AUTH, READ_CONFIRM, SEND, SEND_COUNT, STOP, conversationIdOf, ensureFreshTask, fill, pickModel, readAfter, resolveModel } from "../src/doubao.mjs"
+import { CLOUD, Doubao, STATE, READ, READ_AUTH, READ_CONFIRM, SEND, SEND_COUNT, STOP, conversationIdOf, ensureFreshTask, fill, pickModel, readAfter, resolveModel, waitPageReady } from "../src/doubao.mjs"
 import { LOCAL, attachProject } from "../src/local-project.mjs"
-import { browserCall, Page, sleep } from "../src/cdp.mjs"
+import { browserCall, Page, sleep, targets } from "../src/cdp.mjs"
 import { NEW_PAGE_URL, workKeyOf } from "../src/page-pool.mjs"
+import { isChat } from "../src/chat-url.mjs"
 import { listProjectPaths } from "../src/cwd-project.mjs"
 import { composeTextPrompt } from "../src/prompt-hygiene.mjs"
 import { buildTextReply, resolveTextModeOptions } from "../src/doubao-harness.mjs"
 import { readVerifiedFile } from "../src/verified-file.mjs"
 import { checkPermitCompliance } from "../src/confirm.mjs"
+import { MAX_CONCURRENCY } from "../src/concurrency.mjs"
 
 const repo = path.dirname(path.dirname(fileURLToPath(import.meta.url)))
 const args = process.argv.slice(2)
@@ -37,8 +46,31 @@ const model = opt("model", "glm-5.4")
 const asJson = opt("output", "json") === "json"
 // --harness-parallel adds the two-process harness segment (--concurrency 2).
 const harnessParallel = args.includes("--harness-parallel")
+// --runtime-parallel adds the entry-point segment; --skip-probe runs it alone.
+// --runtime-mode local runs that segment in local mode (items 8 and 9 of AC-2);
+// --runtime-default starts the runtime without --concurrency (default command
+// line); --project-dir names the folder bound to the project in local mode;
+// --manifest-dir writes the before/after project manifests of a local run.
+const runtimeParallel = args.includes("--runtime-parallel")
+const skipProbe = args.includes("--skip-probe")
+const runtimeMode = opt("runtime-mode", "cloud")
+const runtimeDefault = args.includes("--runtime-default")
+// The default command line forwards the runtime's max queue (4 today);
+// an explicit flag passes the value this script asks for.
+const runtimeConcurrency = runtimeDefault ? MAX_CONCURRENCY : 2
+const projectDirOpt = opt("project-dir", "")
+const manifestDirOpt = opt("manifest-dir", "")
 const cleanup = !args.includes("--no-cleanup")
 const stamp = () => `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+
+if (skipProbe && !runtimeParallel) {
+  report({ ok: false, code: "parallel_probe_failed", error: "--skip-probe requires --runtime-parallel", summary: "并行实测未能完成，--skip-probe 需要与 --runtime-parallel 一起使用" })
+  process.exit(1)
+}
+if (!["cloud", "local"].includes(runtimeMode)) {
+  report({ ok: false, code: "parallel_probe_failed", error: "--runtime-mode must be cloud or local", summary: "并行实测未能完成，--runtime-mode 只能是 cloud 或 local" })
+  process.exit(1)
+}
 
 let db
 let main
@@ -155,6 +187,370 @@ async function parallelHarness() {
       errors: queued.map((r) => r.error).filter(Boolean),
     },
   }
+}
+
+// leaseStates reads the page pool's lease files; a file being renamed right
+// now is skipped, the next sample sees it.
+function leaseStates() {
+  const dir = path.join(db.app.dataDir, "page-leases")
+  let names = []
+  try { names = fs.readdirSync(dir).filter((name) => name.endsWith(".json")) } catch { return [] }
+  const leases = []
+  for (const name of names) {
+    try {
+      const lease = JSON.parse(fs.readFileSync(path.join(dir, name), "utf8"))
+      if (lease && typeof lease === "object") leases.push(lease)
+    } catch { /* mid-rename */ }
+  }
+  return leases
+}
+
+const chatTargets = async () => (await targets(port).catch(() => null))?.filter((t) => t.type === "page" && isChat(t.url)) ?? []
+
+// electPrimary mirrors the page pool's own election rule, read-only: the
+// recorded primary counts only when the pool file matches this port and the
+// id is still live; otherwise the first live chat page is the primary. A
+// stale file (old port, or a tab id that no longer exists) never decides the
+// answer on its own.
+function electPrimary(chatList) {
+  let recorded = ""
+  try {
+    const meta = JSON.parse(fs.readFileSync(path.join(db.app.dataDir, "page-pool.json"), "utf8"))
+    if (meta?.v === 1 && meta.port === port) recorded = String(meta.primaryTargetId || "")
+  } catch { /* no pool file yet */ }
+  const liveRecorded = recorded && chatList.some((t) => t.id === recorded) ? recorded : ""
+  return { primary: liveRecorded || chatList[0]?.id || "", recorded }
+}
+
+function withTimeout(promise, ms, label) {
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => {
+      const timer = setTimeout(() => reject(Object.assign(new Error(label), { code: "runtime_timeout" })), ms)
+      timer.unref?.()
+    }),
+  ])
+}
+
+// Minimal JSON-RPC client over the runtime's stdio: stdout carries NDJSON
+// answers and session/update notifications, stderr carries the task log.
+function runtimeClient(child) {
+  const waiting = new Map()
+  let nextId = 1
+  let buffer = ""
+  child.stdout.on("data", (chunk) => {
+    buffer += chunk
+    let index
+    while ((index = buffer.indexOf("\n")) >= 0) {
+      const line = buffer.slice(0, index).trim()
+      buffer = buffer.slice(index + 1)
+      if (!line) continue
+      let msg
+      try { msg = JSON.parse(line) } catch { continue }
+      const entry = msg.id !== undefined ? waiting.get(msg.id) : undefined
+      if (!entry) continue
+      waiting.delete(msg.id)
+      if (msg.error) entry.reject(Object.assign(new Error(msg.error.message || "runtime request failed"), { code: msg.error.code }))
+      else entry.resolve(msg.result)
+    }
+  })
+  const failAll = (error) => {
+    for (const entry of waiting.values()) entry.reject(error)
+    waiting.clear()
+  }
+  child.once("exit", (code) => failAll(Object.assign(new Error(`runtime exited early (code ${code})`), { code: "runtime_exit" })))
+  return {
+    request(method, params) {
+      const id = nextId++
+      return new Promise((resolve, reject) => {
+        waiting.set(id, { resolve, reject })
+        child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n")
+      })
+    },
+    notify(method, params) {
+      try { child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method, params }) + "\n") } catch { /* already closed */ }
+    },
+  }
+}
+
+// projectManifest lists every path under a folder, sorted, so a local-mode
+// run can be compared before and after and only the two session folders are
+// expected to appear and disappear.
+function projectManifest(root) {
+  const out = []
+  const walk = (dir, rel) => {
+    let entries = []
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }) } catch { return }
+    for (const entry of entries) {
+      const child = rel ? rel + "/" + entry.name : entry.name
+      out.push(entry.isDirectory() ? child + "/" : child)
+      if (entry.isDirectory()) walk(path.join(dir, entry.name), child)
+    }
+  }
+  walk(root, "")
+  out.sort()
+  return out
+}
+
+function relativeFiles(dir, rel = "") {
+  const out = []
+  let entries = []
+  try { entries = fs.readdirSync(path.join(dir, rel), { withFileTypes: true }) } catch { return out }
+  for (const entry of entries) {
+    const child = rel ? rel + "/" + entry.name : entry.name
+    if (entry.isDirectory()) out.push(...relativeFiles(dir, child))
+    else out.push(child)
+  }
+  return out
+}
+
+// parallelRuntime starts one runtime process from the entry point of this
+// repository and runs two works at once. Two temporary working directories
+// carry task-context files with different task ids, so the harness derives two
+// scopes and the adapter leases two chat pages. In local mode the temporary
+// directories sit inside the bound project folder; the prompts ask each turn
+// for one file of its own and the reply to name its own working directory.
+// The checks of the acceptance criteria are computed from observed signals:
+// replies, task-start log lines, lease files, /json/list and turn timings.
+async function parallelRuntime() {
+  const tag = stamp()
+  const markers = [`RT-A-${tag}`, `RT-B-${tag}`]
+  const fileNames = ["par-out-a.txt", "par-out-b.txt"]
+  const issueIds = [randomUUID(), randomUUID()]
+  const scopes = issueIds.map((id) => `doubao:issue:${id}`)
+  const record = {
+    mode: runtimeMode, launch: null, scopes, maxBusyLeases: 0, chatPagesAtPeak: 0, overlapMs: 0, isolated: false,
+    followUps: { ok: false, recalledMarker: [false, false], sameDialogs: false },
+    primaryAliveAfter: false, busyLeasesAfter: 0, primaryBefore: "", primaryRecordedAfter: "",
+    bothBusyObserved: false, taskStartScopes: [], stopReasons: ["", ""], conversationIds: ["", ""],
+    adapterConcurrency: null, exitCode: null, notes: [], errors: [],
+  }
+  // Preconditions: the isolated-desktop launcher environment, no concurrency
+  // overrides, and no turn already holding or opening a page.
+  if (!process.env.DOUBAO_ACP_DESKTOP) {
+    throw Object.assign(Error("DOUBAO_ACP_DESKTOP is not set; run this segment from the isolated-desktop launcher environment"), { code: "runtime_desktop_missing" })
+  }
+  for (const name of ["DOUBAO_LOCAL_PARALLEL", "DOUBAO_MAX_CONCURRENCY"]) {
+    if (process.env[name] !== undefined) {
+      throw Object.assign(Error(`${name} is set; unset it so the runtime and adapter start from their defaults`), { code: "runtime_env_preset" })
+    }
+  }
+  if (leaseStates().some((l) => l.state === "busy" || l.state === "creating")) {
+    throw Object.assign(Error("a page lease is busy or creating; run this segment while no turn is running"), { code: "runtime_busy" })
+  }
+  // In local mode the adapter binds project and only writes under its bound
+  // folder, so the two session directories live inside that folder.
+  let projectDir = ""
+  if (runtimeMode === "local") {
+    if (projectDirOpt) {
+      projectDir = path.resolve(projectDirOpt)
+    } else {
+      const rows = await listProjectPaths(db, { signal: AbortSignal.timeout(60000) }).catch(() => [])
+      const binding = rows.find((row) => row.name === project)
+      if (binding?.path) projectDir = path.resolve(binding.path)
+    }
+    if (!projectDir || !fs.existsSync(projectDir) || !fs.statSync(projectDir).isDirectory()) {
+      throw Object.assign(Error("bound project folder unavailable for project " + project + "; pass --project-dir with the folder bound to it"), { code: "runtime_project_missing" })
+    }
+    projectDir = fs.realpathSync(projectDir)
+  }
+  const manifestBefore = runtimeMode === "local" ? projectManifest(projectDir) : null
+  // Capture the live primary page before the run; the post-run check compares
+  // against this id, not against a pool file that may predate the run.
+  const primaryBefore = electPrimary(await chatTargets()).primary || main?.target?.id || ""
+  const dirs = issueIds.map((id) => {
+    const dir = runtimeMode === "local"
+      ? fs.mkdtempSync(path.join(projectDir, "par-rt-"))
+      : fs.mkdtempSync(path.join(os.tmpdir(), "par-rt-"))
+    fs.mkdirSync(path.join(dir, ".multica"), { recursive: true })
+    fs.writeFileSync(path.join(dir, ".multica", "daemon_task_context.json"), JSON.stringify({ issue_id: id }))
+    return dir
+  })
+  const runtimeArgs = ["--driver", "doubao", "--adapter", "none", "--mode", runtimeMode]
+  if (runtimeMode === "local") runtimeArgs.push("--project", project)
+  if (!runtimeDefault) runtimeArgs.push("--concurrency", String(runtimeConcurrency))
+  record.launch = { mode: runtimeMode, concurrency: runtimeDefault ? "default" : String(runtimeConcurrency), args: runtimeArgs }
+  const child = spawn(process.execPath, [
+    path.resolve(repo, "..", "..", "harness", "acp-runtime.mjs"),
+    ...runtimeArgs,
+  ], { stdio: ["pipe", "pipe", "pipe"] })
+  let stderr = ""
+  child.stderr.on("data", (d) => { stderr += d })
+  child.on("error", (cause) => { record.errors.push(redact(cause.message || String(cause))) })
+  // A write to a runtime that already exited must not crash this script.
+  child.stdin.on("error", () => {})
+  const exited = new Promise((resolve) => {
+    child.once("exit", (code) => resolve(code ?? -1))
+    child.once("error", () => resolve(-1))
+  })
+  const rpc = runtimeClient(child)
+  const sessionIds = []
+  const sentAt = [0, 0], replyAt = [0, 0], firstDone = [false, false]
+  let stopSampling = false
+  let sampling = null
+  try {
+    await withTimeout(rpc.request("initialize", { protocolVersion: 1, clientCapabilities: {} }), 120000, "runtime initialize timed out")
+    for (const dir of dirs) {
+      const res = await withTimeout(rpc.request("session/new", { cwd: dir }), 120000, "runtime session/new timed out")
+      sessionIds.push(res.sessionId)
+    }
+    // Sample the lease files and the page list every 250 ms while the first
+    // two turns run; both busy on two chat pages at one instant is the peak.
+    sampling = (async () => {
+      while (!stopSampling && (!firstDone[0] || !firstDone[1])) {
+        const busy = leaseStates().filter((l) => l.state === "busy").length
+        const chat = (await chatTargets()).length
+        record.maxBusyLeases = Math.max(record.maxBusyLeases, busy)
+        record.chatPagesAtPeak = Math.max(record.chatPagesAtPeak, chat)
+        if (busy >= 2 && chat >= 2) record.bothBusyObserved = true
+        await sleep(250)
+      }
+    })()
+    const promptOf = (i) => {
+      if (runtimeMode !== "local") return markers[i] + "：请记住这个测试标记，先思考几秒，再只回复该标记。"
+      return `请使用本地文件写入工具，仅在本会话工作目录 ${dirs[i]} 中创建一个新的纯文本文件 ${fileNames[i]}，内容为一行测试标记 ${markers[i]}。不要操作其他文件或目录，不要使用终端。成功后回复：第一行只写测试标记 ${markers[i]}，第二行写 WORKDIR: ${dirs[i]}，第三行写 OUTPUT_FILE: ${fileNames[i]}。若无法写入，请只说明原因。`
+    }
+    const first = [0, 1].map((i) => {
+      sentAt[i] = Date.now()
+      return withTimeout(
+        rpc.request("session/prompt", { sessionId: sessionIds[i], prompt: [{ type: "text", text: promptOf(i) }] }),
+        300000, `runtime turn ${i + 1} timed out`,
+      ).then((result) => { replyAt[i] = Date.now(); firstDone[i] = true; return result },
+        (error) => { firstDone[i] = true; throw error })
+    })
+    const settled = await Promise.allSettled(first)
+    const results = settled.map((s) => {
+      if (s.status === "fulfilled") return s.value
+      record.errors.push(redact(s.reason?.message ?? s.reason))
+      return null
+    })
+    record.stopReasons = results.map((r) => r?.stopReason || "")
+    record.overlapMs = replyAt[0] && replyAt[1] ? Math.min(replyAt[0], replyAt[1]) - Math.max(sentAt[0], sentAt[1]) : 0
+    const texts = results.map((r) => String(r?.finalText ?? ""))
+    record.isolated = texts[0].includes(markers[0]) && !texts[0].includes(markers[1]) && texts[1].includes(markers[1]) && !texts[1].includes(markers[0])
+    record.replyExcerpt = texts.map((text) => redact(text).slice(0, 400))
+    if (runtimeMode === "local") {
+      const normPath = (value) => String(value).replaceAll("\\", "/").toLowerCase()
+      const lowerDirs = dirs.map(normPath)
+      record.fileChecks = dirs.map((dir, i) => {
+        const other = 1 - i
+        const files = relativeFiles(dir).filter((name) => !name.startsWith(".multica/"))
+        let own = null
+        try { own = fs.readFileSync(path.join(dir, fileNames[i]), "utf8").trim() } catch { own = null }
+        const otherFilePresent = fs.existsSync(path.join(dir, fileNames[other]))
+        let crossMarker = false
+        for (const name of files) {
+          if (name === fileNames[i]) continue
+          try { if (fs.readFileSync(path.join(dir, name), "utf8").includes(markers[other])) crossMarker = true } catch { /* unreadable extra file */ }
+        }
+        return {
+          dir: redact(dir), files: files.map(redact), ownFile: own !== null, ownMarker: own === markers[i],
+          otherFilePresent, crossMarker,
+        }
+      })
+      record.fileIsolation = record.fileChecks.every((c) => c.ownFile && c.ownMarker && !c.otherFilePresent && !c.crossMarker)
+      record.replyNames = texts.map((text, i) => {
+        const lower = normPath(text)
+        return { own: lower.includes(lowerDirs[i]), other: lower.includes(lowerDirs[1 - i]) }
+      })
+      record.replyNamesOwnDir = record.replyNames.every((r) => r.own && !r.other)
+    }
+    const workScopeOf = (scope) => runtimeMode === "local" ? ["local", scope, project] : ["cloud", scope]
+    const dialogs = scopes.map((scope) => mappingId(workScopeOf(scope)))
+    record.conversationIds = dialogs
+    if (results.every((r) => r?.stopReason === "end_turn")) {
+      const follow = [0, 1].map((i) => withTimeout(
+        rpc.request("session/prompt", { sessionId: sessionIds[i], prompt: [{ type: "text", text: "请仅凭对话上下文，原样回复我上一条消息里的完整测试标记。只给标记，无需调用工具。" }] }),
+        180000, `runtime follow-up ${i + 1} timed out`,
+      ))
+      const followSettled = await Promise.allSettled(follow)
+      const followResults = followSettled.map((s) => {
+        if (s.status === "fulfilled") return s.value
+        record.errors.push(redact(s.reason?.message ?? s.reason))
+        return null
+      })
+      record.followUps.recalledMarker = followResults.map((r, i) => String(r?.finalText ?? "").trim() === markers[i])
+      record.followUps.sameDialogs = scopes.every((scope, i) => !!dialogs[i] && mappingId(workScopeOf(scope)) === dialogs[i])
+      record.followUps.ok = record.followUps.recalledMarker.every(Boolean) && record.followUps.sameDialogs
+    }
+  } catch (cause) {
+    record.errors.push(redact(cause?.message ?? cause))
+  } finally {
+    stopSampling = true
+    if (sampling) await sampling.catch(() => {})
+    for (const sessionId of sessionIds) rpc.notify("session/cancel", { sessionId })
+    try { child.stdin.end() } catch { /* already closed */ }
+    // The runtime shuts down when its stdin closes; kill it if it lingers.
+    const killTimer = setTimeout(() => { try { child.kill() } catch { /* already gone */ } }, 60000)
+    killTimer.unref?.()
+    record.exitCode = await exited
+    clearTimeout(killTimer)
+    // Read the adapter child's own ready line, not the runtime's ready line:
+    // only the adapter line proves which concurrency the adapter started with.
+    const adapterReady = [...stderr.matchAll(/\[doubao-acp\][^\n]*ready[^\n]*concurrency=(\d+)/g)]
+    record.adapterConcurrency = Number(adapterReady.at(-1)?.[1]) || null
+    if (stderr.trim()) {
+      record.runtimeStderr = redact(stderr).trim().slice(-8000)
+      process.stderr.write("[runtime stderr]\n" + record.runtimeStderr + "\n")
+    }
+  }
+  // After the run: the primary chat page survives and no lease stays busy.
+  // Alive means the pre-run primary is still listed, or the pool's current
+  // port-matched recorded primary is listed (the tab was legitimately
+  // re-elected during the run). A stale id from an old session alone can
+  // neither prove nor disprove survival.
+  const chatAfter = await chatTargets()
+  const recordedAfter = electPrimary(chatAfter).recorded
+  record.primaryBefore = primaryBefore
+  record.primaryRecordedAfter = recordedAfter
+  record.primaryAliveAfter = chatAfter.some((t) => t.id === primaryBefore || (!!recordedAfter && t.id === recordedAfter))
+  record.busyLeasesAfter = leaseStates().filter((l) => l.state === "busy" || l.state === "creating").length
+  record.taskStartScopes = [...stderr.matchAll(/task start [^\n]*scope=(\S+)/g)].map((m) => m[1])
+  const scopesOk = record.taskStartScopes.length >= 2
+    && scopes.every((scope) => record.taskStartScopes.includes(scope))
+    && record.taskStartScopes.every((scope) => scopes.includes(scope))
+  record.checks = {
+    endTurn: record.stopReasons.every((reason) => reason === "end_turn"),
+    scopes: scopesOk,
+    twoBusyPages: record.bothBusyObserved,
+    overlap: record.overlapMs > 5000,
+    isolated: record.isolated,
+    followUps: record.followUps.ok,
+    cleanAfter: record.primaryAliveAfter && record.busyLeasesAfter === 0,
+    adapterConcurrency: record.adapterConcurrency === runtimeConcurrency,
+  }
+  if (runtimeMode === "local") {
+    record.checks.fileIsolation = record.fileIsolation === true
+    record.checks.replyNamesOwnDir = record.replyNamesOwnDir === true
+  }
+  for (const dir of dirs) {
+    try { fs.rmSync(dir, { recursive: true, force: true }) } catch { record.notes.push("temporary work folder was not removed: " + redact(dir)) }
+  }
+  if (runtimeMode === "local") {
+    const manifestAfter = projectManifest(projectDir)
+    const beforeSet = new Set(manifestBefore)
+    const afterSet = new Set(manifestAfter)
+    const added = manifestAfter.filter((name) => !beforeSet.has(name))
+    const removed = manifestBefore.filter((name) => !afterSet.has(name))
+    record.manifest = {
+      projectDir: redact(projectDir), beforeCount: manifestBefore.length, afterCount: manifestAfter.length,
+      addedCount: added.length, removedCount: removed.length,
+      added: added.slice(0, 200).map(redact), removed: removed.slice(0, 200).map(redact),
+      unchanged: !added.length && !removed.length,
+    }
+    if (manifestDirOpt) {
+      try {
+        fs.mkdirSync(manifestDirOpt, { recursive: true })
+        fs.writeFileSync(path.join(manifestDirOpt, "manifest-before.txt"), manifestBefore.join("\n") + "\n")
+        fs.writeFileSync(path.join(manifestDirOpt, "manifest-after.txt"), manifestAfter.join("\n") + "\n")
+      } catch (cause) {
+        record.notes.push("manifest files were not written: " + redact(cause?.message ?? cause))
+      }
+    }
+    record.checks.projectManifest = record.manifest.unchanged
+  }
+  record.verdict = !record.errors.length && Object.values(record.checks).every(Boolean) ? "PASS" : "FAIL"
+  return record
 }
 
 async function openTarget(ids, pages) {
@@ -373,7 +769,7 @@ function verdict(rounds) {
 
 function report(body) {
   if (asJson) process.stdout.write(JSON.stringify(body, null, 2) + "\n")
-  else process.stdout.write(`${body.summary}\n${JSON.stringify(body.multiPage?.verdict || {})}\n`)
+  else process.stdout.write(`${body.summary}\n${JSON.stringify(body.multiPage?.verdict ?? body.runtime?.verdict ?? {})}\n`)
 }
 
 function redact(value) {
@@ -384,7 +780,7 @@ try {
   db = new Doubao()
   const signal = AbortSignal.timeout(120000)
   port = await db.app.start({ signal })
-  if (mode !== "cloud") {
+  if (mode !== "cloud" && !skipProbe) {
     const projects = await listProjectPaths(db, { signal })
     const binding = projects.find(row => row.name === project)
     if (!binding || !path.isAbsolute(binding.path) || !fs.statSync(binding.path).isDirectory()) throw Error("local project directory unavailable")
@@ -393,37 +789,47 @@ try {
     if (fs.lstatSync(outputBase).isSymbolicLink()) throw Error("redirected output directory")
   }
   main = await db.connect(signal)
-  const state = await main.eval(STATE)
+  // A cold window answers before its chat page finishes loading; wait for the
+  // signed-in editor instead of failing on the first read.
+  const state = await waitPageReady(main, { timeoutMs: 60000, pollMs: 1000 })
   if (!state.signedIn) throw Object.assign(Error("豆包工作未登录"), { code: "not_signed_in" })
   if ((await main.eval(READ)).busy) throw Error("client is busy")
   permit = (await main.eval(READ_AUTH)).storedPermit
   if (!["ask", "auto", "full"].includes(permit)) throw Error("cannot determine current permissions")
-  const base = await baseline()
-  const harness = harnessParallel ? await parallelHarness() : undefined
-  modelLabel = (await resolveModel(db, model, { signal: AbortSignal.timeout(60000) })).label
-  const modes = mode === "both" ? ["cloud", "local"] : [mode]
+  const base = skipProbe ? null : await baseline()
+  const harness = harnessParallel && !skipProbe ? await parallelHarness() : undefined
+  const runtime = runtimeParallel ? await parallelRuntime() : undefined
   const perMode = {}
-  for (const name of modes) {
-    const results = []
-    for (let round = 1; round <= rounds; round++) {
-      const result = await probeMode(name, round)
-      results.push(result)
-      process.stderr.write(name + " round " + round + " " + verdict([result]) + "\n")
+  if (!skipProbe) {
+    modelLabel = (await resolveModel(db, model, { signal: AbortSignal.timeout(60000) })).label
+    const modes = mode === "both" ? ["cloud", "local"] : [mode]
+    for (const name of modes) {
+      const results = []
+      for (let round = 1; round <= rounds; round++) {
+        const result = await probeMode(name, round)
+        results.push(result)
+        process.stderr.write(name + " round " + round + " " + verdict([result]) + "\n")
+      }
+      perMode[name] = { verdict: verdict(results), rounds: results }
     }
-    perMode[name] = { verdict: verdict(results), rounds: results }
   }
   const after = await main.eval(STATE).catch(() => null)
   const windowAliveAfter = !!after && !!(await db.app.running())
   const signedInAfter = !!after?.signedIn
-  const overall = windowAliveAfter && signedInAfter ? verdict(Object.values(perMode).flatMap(m => m.rounds)) : "FAIL"
+  const overall = skipProbe
+    ? (runtime?.verdict === "PASS" && windowAliveAfter && signedInAfter ? "PASS" : "FAIL")
+    : (windowAliveAfter && signedInAfter ? verdict(Object.values(perMode).flatMap(m => m.rounds)) : "FAIL")
   report({
     ok: true,
     client: { port, app: "豆包工作", signedIn: true, model, permit },
-    baseline: base,
-    ...(harnessParallel && { harness }),
-    multiPage: { verdict: overall, modes: perMode },
+    ...(base && { baseline: base }),
+    ...(harnessParallel && !skipProbe && { harness }),
+    ...(runtimeParallel && { runtime }),
+    ...(!skipProbe && { multiPage: { verdict: overall, modes: perMode } }),
     windowAliveAfter, signedInAfter,
-    summary: "多页面判定 " + overall + "，窗口存活 " + windowAliveAfter + "，基线锁串行 " + base.serialized,
+    summary: skipProbe
+      ? "入口并行判定 " + overall + "，窗口存活 " + windowAliveAfter
+      : "多页面判定 " + overall + "，窗口存活 " + windowAliveAfter + "，基线锁串行 " + base.serialized,
   })
 } catch (cause) {
   const error = redact(cause?.message ?? cause)

@@ -9,7 +9,7 @@ $ast = [System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$to
 if ($errors) { throw $errors[0] }
 $functions = @('Get-NodeProps', 'Get-DescendantCount', 'Get-LatestQuery', 'Normalize-Query', 'Clean-QueryPatternText', 'Query-Matches', 'Conversation-Url',
                'Find-Named', 'Find-AllNamed', 'Get-Confirmation', 'Get-Login', 'Get-LoginPending', 'Wait-AuthSettled', 'Get-Busy', 'Get-JobView',
-               'Get-FinalBody', 'Detach-JobView', 'Stop-JobView', 'Read-BridgeRequest',
+               'Get-FinalBody', 'Detach-JobView', 'Stop-JobView', 'Read-BridgeRequest', 'Get-WindowSummary',
                'Test-MessageElement', 'Get-LatestBodyIndex', 'Save-SendCheckpoint', 'Try-GetPattern', 'Test-ToggleOn', 'Get-Value', 'Is-Blank')
 $functions += @('Get-FolderNames', 'Find-FolderRemoveButtons', 'Test-FolderAttached',
                 'Test-TaskModeOn', 'Get-FolderAttachDiagnostics', 'Find-RecentFolderMenuItem')
@@ -564,3 +564,44 @@ $disabled.Patterns[$invokeKey] = New-InvokePattern $disabled
 $unavailable = $false
 try { Invoke-Control $disabled } catch { $unavailable = $_.Exception.Message -like '*unavailable*' }
 if (!$unavailable -or $disabled.Calls.Count -ne 0) { throw 'A disabled control was invoked.' }
+
+# Window inventory summary: pure node-list accounting for the read-only probe.
+# A Document node exposes its URL through the Value pattern, like the real tree.
+function New-ValueDocument([string]$url) {
+    $node = New-TestNode $types::Document '' ''
+    $valuePattern = [pscustomobject]@{ Current = @{ Value = $url } }
+    $node | Add-Member -MemberType ScriptMethod -Name TryGetCurrentPattern -Value {
+        param($pattern, [ref]$resolved)
+        $resolved.Value = $valuePattern
+        return $true
+    }.GetNewClosure()
+    return $node
+}
+$conversationUrl = 'https://gemini.google.com/app/ab12cd34ef90'
+$composer = New-TestNode $types::Edit '' 'Ask Gemini'
+$summary = Get-WindowSummary @((New-ValueDocument $conversationUrl), $composer)
+if ($summary.node_count -ne 2 -or $summary.conversation_documents -ne 1 -or $summary.has_input_control -ne $true) {
+    throw 'A conversation document and a named composer were not counted.'
+}
+if (@($summary.conversation_refs).Count -ne 1 -or $summary.conversation_refs[0] -cne $conversationUrl) {
+    throw 'The conversation reference was lost.'
+}
+if ($summary.busy) { throw 'An idle window was reported busy.' }
+$foreign = Get-WindowSummary @((New-ValueDocument 'https://example.org/app/ab12cd34ef90'))
+if ($foreign.conversation_documents -ne 0 -or $foreign.has_input_control) {
+    throw 'A Document node with another URL was counted as a conversation.'
+}
+$plain = Get-WindowSummary @((New-TestNode $types::Text '' 'hello'))
+if ($plain.node_count -ne 1 -or $plain.conversation_documents -ne 0 -or $plain.has_input_control) {
+    throw 'Nodes without a conversation or composer gave a positive summary.'
+}
+$qlEditor = New-TestNode $types::Edit 'ql-editor' ''
+$stopButton = New-TestNode $types::Button '' 'Stop response'
+$active = Get-WindowSummary @($qlEditor, $stopButton)
+if (!$active.has_input_control -or !$active.busy) {
+    throw 'A ql-editor composer or a stop button was not recognized.'
+}
+$empty = Get-WindowSummary @()
+if ($empty.node_count -ne 0 -or $empty.conversation_documents -ne 0 -or $empty.has_input_control -or $empty.busy) {
+    throw 'An empty tree gave a positive summary.'
+}
