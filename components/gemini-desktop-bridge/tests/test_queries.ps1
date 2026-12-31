@@ -496,3 +496,71 @@ $res = @(Wait-AuthSettled @() -MaxAttempts 3 -SleepMs 1 -RequireComposer)
 if ($script:authPollIdx -ne 1 -or $script:refreshCalls -ne 1 -or !(Find-Composer $res)) {
     throw "Wait-AuthSettled failed -RequireComposer hydration check (polls=$script:authPollIdx refreshes=$script:refreshCalls)."
 }
+
+# Invoke-Control fallback: a Material button that exposes only ExpandCollapse
+# (the Usage page "Done" control in Gemini 1.29.3) must still be actionable.
+# The real function is re-extracted here because Stop-JobView above replaces it with a stub.
+$script:isolatedChecks = 0
+Add-Type -TypeDefinition @'
+using System;
+public static class GeminiNative {
+    public static void AssertIsolated() { }
+}
+'@
+$realInvoke = $ast.EndBlock.Statements | Where-Object { $_ -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -eq 'Invoke-Control' }
+. ([scriptblock]::Create($realInvoke.Extent.Text))
+
+function New-PatternNode($patterns, [bool]$enabled = $true) {
+    $node = [pscustomobject]@{ Current = @{IsEnabled=$enabled}; Calls = [System.Collections.Generic.List[string]]::new() }
+    $node | Add-Member -MemberType ScriptMethod -Name TryGetCurrentPattern -Value {
+        param($pattern, [ref]$resolved)
+        $key = $pattern.ProgrammaticName
+        $hit = $this.Patterns[$key]
+        if ($null -eq $hit) { $resolved.Value = $null; return $false }
+        $resolved.Value = $hit; return $true
+    }
+    $node | Add-Member -MemberType NoteProperty -Name Patterns -Value $patterns -Force
+    return $node
+}
+function New-InvokePattern($node) {
+    $p = [pscustomobject]@{}; $p | Add-Member -MemberType ScriptMethod -Name Invoke -Value { $this.Node.Calls.Add('Invoke') } -PassThru | Add-Member -MemberType NoteProperty -Name Node -Value $node -PassThru | Out-Null
+    return $p
+}
+function New-ExpandPattern($node, $state) {
+    $p = [pscustomobject]@{ Current = @{ExpandCollapseState=$state} }
+    $p | Add-Member -MemberType ScriptMethod -Name Expand -Value { $this.Node.Calls.Add('Expand') }
+    $p | Add-Member -MemberType ScriptMethod -Name Collapse -Value { $this.Node.Calls.Add('Collapse') }
+    $p | Add-Member -MemberType NoteProperty -Name Node -Value $node
+    return $p
+}
+$invokeKey = [System.Windows.Automation.InvokePattern]::Pattern.ProgrammaticName
+$expandKey = [System.Windows.Automation.ExpandCollapsePattern]::Pattern.ProgrammaticName
+
+$invokeOnly = New-PatternNode @{ $invokeKey = $null }
+$invokeOnly.Patterns[$invokeKey] = New-InvokePattern $invokeOnly
+Invoke-Control $invokeOnly
+if ($invokeOnly.Calls.Count -ne 1 -or $invokeOnly.Calls[0] -ne 'Invoke') { throw 'InvokeControl stopped preferring the Invoke pattern.' }
+
+# Pre-fix behaviour reproduced: ExpandCollapse-only + Expanded => Collapse, not an error.
+$doneButton = New-PatternNode @{ $expandKey = $null }
+$doneButton.Patterns[$expandKey] = New-ExpandPattern $doneButton ([System.Windows.Automation.ExpandCollapseState]::Expanded)
+Invoke-Control $doneButton
+if ($doneButton.Calls.Count -ne 1 -or $doneButton.Calls[0] -ne 'Collapse') { throw 'An ExpandCollapse-only expanded control was not collapsed.' }
+
+$collapsed = New-PatternNode @{ $expandKey = $null }
+$collapsed.Patterns[$expandKey] = New-ExpandPattern $collapsed ([System.Windows.Automation.ExpandCollapseState]::Collapsed)
+Invoke-Control $collapsed
+if ($collapsed.Calls.Count -ne 1 -or $collapsed.Calls[0] -ne 'Expand') { throw 'An ExpandCollapse-only collapsed control was not expanded.' }
+
+# Neither pattern: still a hard error naming the Invoke pattern.
+$bare = New-PatternNode @{}
+$rejected = $false
+try { Invoke-Control $bare } catch { $rejected = $_.Exception.Message -like '*Invoke pattern*' }
+if (!$rejected) { throw 'A control with no actionable pattern was accepted.' }
+
+# Disabled control: rejected before any pattern access.
+$disabled = New-PatternNode @{ $invokeKey = $null } $false
+$disabled.Patterns[$invokeKey] = New-InvokePattern $disabled
+$unavailable = $false
+try { Invoke-Control $disabled } catch { $unavailable = $_.Exception.Message -like '*unavailable*' }
+if (!$unavailable -or $disabled.Calls.Count -ne 0) { throw 'A disabled control was invoked.' }

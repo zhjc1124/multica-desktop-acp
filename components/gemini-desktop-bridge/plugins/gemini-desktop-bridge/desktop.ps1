@@ -418,8 +418,17 @@ function Invoke-Control($control) {
     if (!$control -or !$control.Current.IsEnabled) { throw 'Gemini action control is unavailable.' }
     [GeminiNative]::AssertIsolated()
     $invoke = Try-GetPattern $control ([System.Windows.Automation.InvokePattern]::Pattern)
-    if (!$invoke) { throw 'Gemini action control does not expose the Invoke pattern.' }
-    $invoke.Invoke()
+    if ($invoke) { $invoke.Invoke(); return }
+    # Some Material buttons (for example the Usage page "Done" control) expose
+    # only ExpandCollapse. An expanded menu-like button closes on Collapse();
+    # a collapsed one opens on Expand. Only act when the state is known.
+    $expand = Try-GetPattern $control ([System.Windows.Automation.ExpandCollapsePattern]::Pattern)
+    if ($expand) {
+        $state = $expand.Current.ExpandCollapseState
+        if ($state -eq [System.Windows.Automation.ExpandCollapseState]::Expanded) { $expand.Collapse(); return }
+        if ($state -eq [System.Windows.Automation.ExpandCollapseState]::Collapsed) { $expand.Expand(); return }
+    }
+    throw 'Gemini action control does not expose the Invoke pattern.'
 }
 
 function Get-Confirmation($nodes) {
