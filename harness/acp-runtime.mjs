@@ -6,7 +6,7 @@ import path from "node:path"
 import os from "node:os"
 import fs from "node:fs"
 import { fileURLToPath } from "node:url"
-import { createDesktopHarness } from "./desktop-harness.mjs"
+import { createDesktopHarness, resolveContextDeltaEnabled } from "./desktop-harness.mjs"
 import { createDoubaoDriver } from "./drivers/doubao-driver.mjs"
 import { createGeminiDriver } from "./drivers/gemini-driver.mjs"
 import { createGeminiQuotaGuardLoader } from "./gemini-quota-guard.mjs"
@@ -35,6 +35,9 @@ export function parseRuntimeArgs(argv = []) {
   let maxWeeklyPercent = null
   let quotaPauseFile = ""
   let geminiAssistEnabled = null
+  // Incremental context is off unless asked for; the environment can still
+  // force it off (see resolveContextDeltaEnabled).
+  let contextDelta = false
   const passthrough = []
 
   for (let i = 0; i < argv.length; i++) {
@@ -58,6 +61,8 @@ export function parseRuntimeArgs(argv = []) {
       quotaPauseFile = next() || ""
     } else if (token === "--no-gemini-assist") {
       geminiAssistEnabled = false
+    } else if (token === "--context-delta") {
+      contextDelta = true
     } else if (token === "--timeout-ms") {
       const n = Number(next())
       if (Number.isFinite(n) && n >= 0) timeoutMs = n
@@ -94,6 +99,7 @@ export function parseRuntimeArgs(argv = []) {
     maxWeeklyPercent,
     quotaPauseFile,
     geminiAssistEnabled,
+    contextDelta,
     passthrough,
   }
 }
@@ -209,6 +215,7 @@ async function main() {
     requireExistingCwd: options.driver === "gemini",
     sanitizeMulticaCli: Boolean(adapter),
     issueBridge: adapter?.issueBridge ?? null,
+    contextDelta: options.contextDelta,
   })
 
   const rl = readline.createInterface({ input: process.stdin })
@@ -229,7 +236,7 @@ async function main() {
     harness.shutdown().finally(() => process.exit(0))
   })
 
-  log(`ready driver=${options.driver} concurrency=${options.concurrency} timeoutMs=${options.timeoutMs > 0 ? options.timeoutMs : "disabled"}`)
+  log(`ready driver=${options.driver} concurrency=${options.concurrency} timeoutMs=${options.timeoutMs > 0 ? options.timeoutMs : "disabled"} contextDelta=${resolveContextDeltaEnabled({ contextDelta: options.contextDelta }) ? "on" : "off"}`)
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(new URL(import.meta.url))) {

@@ -18,6 +18,10 @@
   "defaultIssueSkills": [
     "repo-and-delivery"
   ],
+  "skillInjection": "inline",
+  "inlineSkills": [
+    "repo-and-delivery"
+  ],
   "kbCuePattern": "(?:runbook|architecture|playbook|ssh|storage|wiki)",
   "chatDocKeywordRules": [
     {

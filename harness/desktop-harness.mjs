@@ -2,11 +2,41 @@ import path from "node:path"
 import fs from "node:fs"
 import { randomUUID } from "node:crypto"
 import { detectMulticaTaskContext } from "../adapters/multica/bridge.mjs"
+import { createContextLedger } from "../adapters/multica/context-ledger.mjs"
 import { sanitizeDesktopPrompt, scrubMulticaEnv } from "../adapters/multica/sanitize.mjs"
 
 export { sanitizeDesktopPrompt, scrubMulticaEnv }
 
 export const PROTOCOL_VERSION = 1
+
+// CONTEXT_DELTA_ENV forces the incremental context path off even when the
+// runtime was started with the switch on.
+export const CONTEXT_DELTA_ENV = "DESKTOP_ACP_CONTEXT_DELTA"
+
+// resolveContextDeltaEnabled decides whether this process may send only what
+// changed since the last turn. The switch is off unless it was turned on, and
+// an explicit "0" in the environment always wins.
+export function resolveContextDeltaEnabled({ contextDelta = false, env = process.env } = {}) {
+  if (String(env?.[CONTEXT_DELTA_ENV] ?? "").trim() === "0") return false
+  return contextDelta === true
+}
+
+// countReusedEntries counts the ledger entries this turn did not have to send
+// again: the manifest is the union of what the conversation already held and
+// what was sent now, so an entry whose hash is unchanged was reused.
+function countReusedEntries(prior, manifest) {
+  if (!prior || !manifest) return 0
+  let reused = 0
+  for (const key of ["sections", "comments", "skills", "docs"]) {
+    const before = prior[key]
+    const after = manifest[key]
+    if (!before || !after || typeof before !== "object" || typeof after !== "object") continue
+    for (const [id, hash] of Object.entries(after)) {
+      if (hash && before[id] === hash) reused += 1
+    }
+  }
+  return reused
+}
 
 function makeError(code, message) {
   return Object.assign(new Error(message), { code })
@@ -246,6 +276,13 @@ export function createDesktopHarness({
   requireAbsoluteCwd = false,
   sanitizeMulticaCli = false,
   issueBridge = null,
+  contextDelta = false,
+  contextLedger = null,
+  ledgerDir = "",
+  skillInjection = "",
+  maxDeltaTurns = 8,
+  contextUsageDropRatio = 0.4,
+  env = process.env,
 }) {
   if (!driver || typeof driver.runTurn !== "function") {
     throw new TypeError("A driver with runTurn() is required.")
@@ -256,6 +293,225 @@ export function createDesktopHarness({
   })
   const tasks = createTaskManager({ maxConcurrency })
   const sessions = new Map()
+
+  // ---- Incremental context (issue mode) -------------------------------------
+  const deltaEnabled = resolveContextDeltaEnabled({ contextDelta, env })
+  const deltaTurnLimit = Number.isInteger(maxDeltaTurns) && maxDeltaTurns >= 1 ? maxDeltaTurns : 8
+  const usageDropRatio =
+    Number.isFinite(contextUsageDropRatio) && contextUsageDropRatio > 0 && contextUsageDropRatio < 1
+      ? contextUsageDropRatio
+      : 0.4
+  let ledger = contextLedger
+  const getLedger = () => {
+    if (!ledger) ledger = createContextLedger({ dir: ledgerDir || undefined })
+    return ledger
+  }
+  // A scope whose ledger must not be trusted for a delta until a commit
+  // succeeds again carries a force-full mark, which says why the last commit
+  // was skipped. A delta turn whose answer could not be bound to its
+  // conversation, or whose conversation reported that it lost most of its
+  // context, leaves the ledger describing a state the model may no longer hold.
+  // The ledger itself is left exactly as it was; the mark is kept by the
+  // ledger directory, in a file of its own, so it survives a harness restart and
+  // the next turn re-anchors with the full prompt whichever process runs it.
+  // The mark is also remembered in this process, so a scope stays on the full
+  // prompt even when the mark could not be written to disk.
+  const forceFullMemo = new Map()
+  const forceFullReason = (scopeKey) => {
+    if (forceFullMemo.has(scopeKey)) return forceFullMemo.get(scopeKey)
+    const store = getLedger()
+    if (typeof store.forceFull !== "function") return ""
+    try {
+      return String(store.forceFull(scopeKey) ?? "")
+    } catch (err) {
+      log(`context-delta force-full read failed scope=${scopeKey} message=${err?.message ?? err}`)
+      return ""
+    }
+  }
+  const markForceFull = (scopeKey, reason) => {
+    forceFullMemo.set(scopeKey, reason)
+    const store = getLedger()
+    if (typeof store.markForceFull !== "function") return
+    try {
+      store.markForceFull(scopeKey, reason)
+    } catch (err) {
+      log(`context-delta force-full mark failed scope=${scopeKey} reason=${reason} message=${err?.message ?? err}`)
+    }
+  }
+  const clearForceFull = (scopeKey) => {
+    forceFullMemo.delete(scopeKey)
+    const store = getLedger()
+    if (typeof store.clearForceFull !== "function") return
+    try {
+      store.clearForceFull(scopeKey)
+    } catch (err) {
+      log(`context-delta force-full clear failed scope=${scopeKey} message=${err?.message ?? err}`)
+    }
+  }
+  // A missing, unreadable or foreign ledger is an empty ledger: never a reason
+  // to fail a turn.
+  const loadLedger = (scopeKey) => {
+    try {
+      return getLedger().load(scopeKey) ?? null
+    } catch {
+      return null
+    }
+  }
+
+  async function peekConversation({ scopeKey, cwd, prior }) {
+    try {
+      const peeked = await driver.peekConversation({ scopeKey, cwd, prior })
+      return typeof peeked === "string" && peeked ? peeked : null
+    } catch {
+      return null
+    }
+  }
+
+  // planContextDelta runs before prepare: it reads this scope's ledger, asks
+  // the driver which conversation the scope is really on, and decides whether
+  // this turn may send only what changed. Chat mode and a scope-less turn keep
+  // the baseline path untouched.
+  async function planContextDelta({ taskCtx, scopeKey, cwd }) {
+    const plan = {
+      active: false,
+      prior: null,
+      sendFull: true,
+      reason: "",
+      deltaContext: null,
+      expectedConversationId: "",
+      priorGitSnapshot: null,
+    }
+    if (!deltaEnabled || !issueBridge || !scopeKey || taskCtx?.mode !== "issue") return plan
+
+    const prior = loadLedger(scopeKey)
+    plan.active = true
+    plan.prior = prior
+    plan.expectedConversationId = prior?.conversationId ?? ""
+    plan.priorGitSnapshot = prior?.gitSnapshot ?? null
+
+    let sendFull = true
+    let reason = "no-ledger"
+    if (prior) {
+      reason = ""
+      sendFull = false
+      const forcedReason = forceFullReason(scopeKey)
+      if (forcedReason) {
+        // The previous turn could not be recorded against the conversation it
+        // ran in: the ledger no longer describes what the model holds.
+        sendFull = true
+        reason = forcedReason
+      } else if (typeof driver.peekConversation !== "function") {
+        // Without a way to check the conversation before sending, the turn is
+        // rebuilt in full rather than trusted.
+        sendFull = true
+        reason = "preflight-unavailable"
+      } else {
+        const peeked = await peekConversation({ scopeKey, cwd, prior })
+        if (peeked !== prior.conversationId) {
+          sendFull = true
+          reason = "preflight-epoch"
+        } else if ((prior.deltaTurns ?? 0) >= deltaTurnLimit) {
+          sendFull = true
+          reason = "max-delta-turns"
+        }
+      }
+    }
+    plan.sendFull = sendFull
+    plan.reason = reason
+    // The folder the driver will attach for this cwd, when it can say so. The
+    // bridge only uses it to place skill files; a driver without the hook
+    // leaves it unset and the bridge keeps skills inline.
+    let attachFolder = ""
+    if (!sendFull && typeof driver.resolveAttachFolder === "function") {
+      try {
+        attachFolder = String(await driver.resolveAttachFolder({ cwd }) ?? "")
+      } catch {
+        attachFolder = ""
+      }
+    }
+    plan.attachFolder = attachFolder
+    // A turn that sends everything still asks the bridge for a manifest, so
+    // the ledger can be rewritten once the answer is delivered. With an empty
+    // prior the bridge answers with the baseline assembly itself — byte for
+    // byte what the switch-off path sends — and the manifest of that text.
+    plan.deltaContext = {
+      prior: sendFull ? {} : prior,
+      forceFull: false,
+      ...(skillInjection ? { skillInjection } : {}),
+      maxDeltaTurns: deltaTurnLimit,
+      ...(attachFolder ? { attachFolder } : {}),
+    }
+    return plan
+  }
+
+  // commitTurnLedger records what the conversation now holds. It runs only
+  // after the answer was delivered, and only for a turn that ran in a known
+  // conversation.
+  function commitTurnLedger({ scopeKey, issueCtx, outcome, turnMode, plan }) {
+    // A rebuild after a dirty turn sent the full prompt into a conversation
+    // that never saw the delta, so the ledger must describe the full assembly
+    // and nothing else. A full turn's own manifest is that same text.
+    const manifest = turnMode === "reanchor" ? issueCtx?.fullContextManifest : issueCtx?.contextManifest
+    // A turn that sent the full prompt but could not be recorded leaves the
+    // ledger describing a conversation that may no longer hold it: the scope
+    // sends the full prompt again until a commit succeeds.
+    const skip = (reason) => {
+      log(`context-delta ledger skipped scope=${scopeKey} reason=${reason}`)
+      if (turnMode !== "delta") markForceFull(scopeKey, reason)
+    }
+    if (!manifest || typeof manifest !== "object") {
+      skip("no-manifest")
+      return
+    }
+    const driverName = String(driver.name ?? "").trim()
+    if (!driverName) {
+      skip("no-driver-name")
+      return
+    }
+    const conversationId = String(outcome?.conversationId ?? "").trim()
+    if (!conversationId) {
+      // Nothing to bind the manifest to.
+      skip("no-conversation-id")
+      return
+    }
+    const usage = outcome?.contextUsage
+    const priorUsage = plan.prior?.lastContextUsage
+    if (
+      turnMode === "delta" &&
+      driverName === "doubao" &&
+      Number.isFinite(usage) && usage > 0 &&
+      Number.isFinite(priorUsage) && priorUsage > 0 &&
+      usage <= priorUsage * (1 - usageDropRatio)
+    ) {
+      // The conversation holds far less than it did before this delta: what
+      // the ledger says it holds is no longer trusted. The ledger stays as it
+      // was and the next turn re-anchors with the full prompt. A full turn
+      // resent everything, so its own usage is the new baseline.
+      log(`context-delta ledger skipped scope=${scopeKey} reason=usage-drop prior=${priorUsage} now=${usage}`)
+      markForceFull(scopeKey, "usage-drop")
+      return
+    }
+    const mapFile = String(outcome?.conversationMapFile ?? "").trim()
+    try {
+      getLedger().commit(scopeKey, {
+        driver: driverName,
+        conversationId,
+        ...(mapFile ? { conversationMapFile: mapFile } : {}),
+        sections: manifest.sections,
+        comments: manifest.comments,
+        skills: manifest.skills,
+        docs: manifest.docs,
+        gitSnapshot: outcome?.gitSnapshot ?? null,
+        deltaTurns: turnMode === "delta" ? (plan.prior?.deltaTurns ?? 0) + 1 : 0,
+        ...(Number.isFinite(usage) && usage >= 0 ? { lastContextUsage: usage } : {}),
+      })
+      clearForceFull(scopeKey)
+    } catch (err) {
+      // The answer is already delivered. A failed write leaves the previous
+      // ledger exactly as it was, so the next turn simply sends more.
+      log(`context-delta ledger commit failed scope=${scopeKey} message=${err?.message ?? err}`)
+    }
+  }
 
   const emit = (msg) => {
     if (msg) send(msg)
@@ -473,37 +729,106 @@ export function createDesktopHarness({
             : taskCtx?.mode === "issue"
               ? `${taskCtx.agentId || driver.name}:issue:${taskCtx.issueId}`
               : ""
+          // ① ledger + preflight, before anything is assembled.
+          const plan = await planContextDelta({ taskCtx, scopeKey, cwd: session.cwd })
+          // ② prepare, with the ledger injected only when the switch is on.
           if (issueBridge) {
-            issueCtx = await issueBridge.prepare({ cwd: session.cwd, rawPrompt, driverName: driver.name })
+            issueCtx = await issueBridge.prepare({
+              cwd: session.cwd,
+              rawPrompt,
+              driverName: driver.name,
+              ...(plan.active ? { deltaContext: plan.deltaContext } : {}),
+            })
           }
+          const fullPrompt = issueCtx?.fullPrompt || issueCtx?.prompt || ""
+          // What the bridge did with the skills of a delta turn: which bodies
+          // were written next to the attached folder and which fell back to
+          // inline text, with the reason. Without it a silent fallback is only
+          // visible by re-reading the prepare() result.
+          if (plan.active && issueCtx?.skillInjection) {
+            const injected = issueCtx.skillInjection
+            const written = (injected.materialized ?? []).map((m) => m.name).join(",") || "(none)"
+            const fellBack = (injected.inlineFallbacks ?? []).map((f) => `${f.name}:${f.reason}`).join(",") || "(none)"
+            log(`skill-injection scope=${scopeKey} mode=${injected.mode ?? "(unknown)"} materialized=${written} fallbacks=${fellBack}`)
+          }
+          let turnMode = "full"
+          let turnReason = plan.reason
           if (issueCtx?.prompt) {
-            effectivePrompt = issueCtx.prompt
+            if (plan.active && !plan.sendFull && issueCtx.contextMode === "delta") {
+              turnMode = "delta"
+              turnReason = issueCtx.contextReason || plan.reason
+              effectivePrompt = issueCtx.prompt
+            } else {
+              // A full turn sends the baseline assembly, byte for byte: a
+              // forced re-anchor and a bridge-side fallback both land here.
+              effectivePrompt = plan.active ? (fullPrompt || issueCtx.prompt) : issueCtx.prompt
+              if (plan.active && !plan.sendFull) turnReason = issueCtx.contextReason || plan.reason
+            }
           } else if (sanitizeMulticaCli) {
             effectivePrompt = sanitizeDesktopPrompt(rawPrompt)
           }
           log(`task start id=${task.id} driver=${driver.name} session=${session.id} mode=${issueCtx?.isIssue ? "issue" : "direct"} scope=${scopeKey || "(none)"} cwd=${session.cwd || "(none)"} model=${session.model}`)
-          const outcome = await runWithTimeoutAndRecovery({
-            timeoutMs,
-            signal: controller.signal,
-            onTimeout: () => driver.cancel?.({ sessionId: session.id, session, taskId: task.id }),
-            execute: (turnSignal) =>
-              driver.runTurn({
-                taskId: task.id,
-                sessionId: session.id,
-                session,
-                prompt: effectivePrompt,
-                cwd: session.cwd,
-                scopeKey,
-                projectPaths: issueCtx?.projectPaths ?? [],
-                signal: turnSignal,
-                onChunk: (chunk) => delivery.onChunk(chunk),
-              }),
-          })
-          if (outcome?.stopReason === "cancelled" || controller.signal.aborted) {
+          // ③ a delta turn is held back until the conversation is verified; a
+          // full turn streams as it always did.
+          const buffered = []
+          const chunkSink = turnMode === "delta"
+            ? (chunk) => { buffered.push(chunk) }
+            : (chunk) => delivery.onChunk(chunk)
+          const runTurn = (prompt, onChunk) =>
+            runWithTimeoutAndRecovery({
+              timeoutMs,
+              signal: controller.signal,
+              onTimeout: () => driver.cancel?.({ sessionId: session.id, session, taskId: task.id }),
+              execute: (turnSignal) =>
+                driver.runTurn({
+                  taskId: task.id,
+                  sessionId: session.id,
+                  session,
+                  prompt,
+                  cwd: session.cwd,
+                  scopeKey,
+                  projectPaths: issueCtx?.projectPaths ?? [],
+                  signal: turnSignal,
+                  onChunk,
+                  // The previous fingerprint only means "same conversation,
+                  // same repo, already described". A full or re-anchoring turn
+                  // runs in a conversation that may never have seen the
+                  // snapshot, so it must always carry the full one.
+                  ...(turnMode === "delta" && plan.priorGitSnapshot ? { priorGitSnapshot: plan.priorGitSnapshot } : {}),
+                }),
+            })
+          const wasCancelled = (result) => result?.stopReason === "cancelled" || controller.signal.aborted
+          let outcome = await runTurn(effectivePrompt, chunkSink)
+          if (wasCancelled(outcome)) {
             log(`task cancelled id=${task.id}`)
             return { stopReason: "cancelled", finalText: "" }
           }
+          // ④ epoch check: the turn must have run in the conversation the
+          // ledger describes, otherwise nothing it produced may be shown or
+          // delivered.
+          if (turnMode === "delta") {
+            const returnedId = String(outcome?.conversationId ?? "").trim()
+            if (!returnedId || returnedId !== plan.expectedConversationId) {
+              log(`context-delta dirty turn id=${task.id} scope=${scopeKey} expected=${plan.expectedConversationId || "(none)"} got=${returnedId || "(none)"}`)
+              buffered.length = 0
+              turnMode = "reanchor"
+              turnReason = returnedId ? "dirty-epoch" : "dirty-no-epoch"
+              effectivePrompt = fullPrompt || effectivePrompt
+              // Exactly one bounded rebuild, streaming, with the full prompt.
+              outcome = await runTurn(effectivePrompt, (chunk) => delivery.onChunk(chunk))
+              if (wasCancelled(outcome)) {
+                log(`task cancelled id=${task.id}`)
+                return { stopReason: "cancelled", finalText: "" }
+              }
+            } else {
+              for (const chunk of buffered) delivery.onChunk(chunk)
+              buffered.length = 0
+            }
+          }
           const delivered = delivery.finalize(outcome?.finalText ?? outcome?.text ?? "")
+          if (plan.active) {
+            log(`context-delta scope=${scopeKey} mode=${turnMode} reason=${turnReason || "(none)"} sent=${effectivePrompt.length} full=${(fullPrompt || effectivePrompt).length} reused=${countReusedEntries(plan.prior, issueCtx?.contextManifest)}`)
+          }
           if (issueCtx?.isIssue && delivered.text) {
             log(`delivering issue comment issue=${issueCtx.issueId} parent=${issueCtx.parentCommentId || "(top-level)"}`)
             await issueBridge.deliver({
@@ -514,6 +839,10 @@ export function createDesktopHarness({
               taskId: task.id,
               failedDelegatedAgent: issueCtx.failedDelegatedAgent || "",
             })
+            // ⑤ the ledger is written only after the answer was delivered.
+            if (plan.active) {
+              commitTurnLedger({ scopeKey, issueCtx, outcome, turnMode, plan })
+            }
           }
           log(`task done id=${task.id} stop=end_turn bytes=${delivered.text.length}`)
           return { stopReason: "end_turn", finalText: delivered.text }

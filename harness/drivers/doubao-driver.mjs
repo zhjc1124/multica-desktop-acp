@@ -1,8 +1,10 @@
 import { spawn } from "node:child_process"
+import { readFileSync } from "node:fs"
 import readline from "node:readline"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
 import { scrubMulticaEnv } from "../desktop-harness.mjs"
+import { conversationIdOf, TASK_URL } from "../../components/doubao-desktop-bridge/src/chat-url.mjs"
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..")
 
@@ -244,7 +246,13 @@ export function createDoubaoDriver({
       await rpc.request("session/set_mode", { sessionId, modeId })
       return { mode: modeId }
     },
-    async runTurn({ sessionId, prompt, scopeKey, signal, onChunk }) {
+    // runTurn({ sessionId, prompt, scopeKey, signal, onChunk, priorGitSnapshot? })
+    // -> { stopReason, finalText, conversationId?, conversationMapFile?,
+    //      contextUsage?, gitSnapshot? }: whatever the agent reports about the
+    //      conversation this turn ran in travels back unchanged.
+    // priorGitSnapshot is passed through to the agent for interface parity; no
+    // fingerprint is taken on this side.
+    async runTurn({ sessionId, prompt, scopeKey, signal, onChunk, priorGitSnapshot }) {
       await this.initialize()
       const onAbort = () => {
         try { rpc?.notify("session/cancel", { sessionId }) } catch {}
@@ -263,17 +271,42 @@ export function createDoubaoDriver({
           sessionId,
           prompt: [{ type: "text", text: prompt }],
           ...(scopeKey ? { workId: scopeKey } : {}),
+          ...(priorGitSnapshot !== undefined ? { priorGitSnapshot } : {}),
         })
-        return {
+        const out = {
           stopReason: res?.stopReason ?? "end_turn",
           finalText: typeof res?.finalText === "string" ? res.finalText : "",
         }
+        for (const key of ["conversationId", "conversationMapFile", "contextUsage", "gitSnapshot"]) {
+          if (res?.[key] !== undefined) out[key] = res[key]
+        }
+        return out
       } catch (err) {
         throw attachDoubaoStatusTag(err, log)
       } finally {
         signal?.removeEventListener("abort", onAbort)
         rpc?.setUpdateListener(sessionId, null)
       }
+    },
+    // peekConversation reads which conversation a scope's last turn ran in,
+    // without driving the app: the conversationId, or null when nothing is
+    // known. Only the mapping file the previous turn reported is read (the
+    // current JSON format or the older bare-URL file); a missing, unreadable or
+    // broken file is null. scopeKey and cwd are not needed here.
+    async peekConversation({ prior } = {}) {
+      const file = prior?.conversationMapFile
+      if (typeof file !== "string" || !file) return null
+      let raw
+      try { raw = readFileSync(file, "utf8") } catch { return null }
+      try {
+        const data = JSON.parse(raw)
+        const fromUrl = conversationIdOf(data?.url)
+        const fromId = /^\d+$/.test(String(data?.conversationId ?? "")) ? String(data.conversationId) : ""
+        const id = fromUrl || fromId
+        if (id) return id
+      } catch {}
+      const text = raw.trim()
+      return TASK_URL.test(text) && conversationIdOf(text) ? conversationIdOf(text) : null
     },
     async cancel({ sessionId }) {
       if (rpc && sessionId) {

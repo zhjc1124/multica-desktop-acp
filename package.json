@@ -8,7 +8,7 @@
     "multica-desktop-acp": "./harness/acp-runtime.mjs"
   },
   "scripts": {
-    "test": "node --test tests/desktop-harness.test.mjs tests/multica-harness.test.mjs tests/gemini-assist.test.mjs tests/docs-parallel.test.mjs"
+    "test": "node --test tests/desktop-harness.test.mjs tests/multica-harness.test.mjs tests/gemini-assist.test.mjs tests/docs-parallel.test.mjs tests/context-ledger.test.mjs tests/context-delta.test.mjs"
   },
   "engines": {
     "node": ">=20"

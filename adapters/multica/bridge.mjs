@@ -116,6 +116,17 @@ function normalizeBridgeConfig(raw = {}, log = () => {}) {
       .map((s) => String(s ?? "").trim())
       .filter(Boolean),
   )
+  // Skills that must always be sent in full, whatever the injection mode asks
+  // for (typically the safety rules the model must see verbatim every turn).
+  const inlineSkills = new Set(
+    (Array.isArray(src.inlineSkills) ? src.inlineSkills : [])
+      .map((s) => String(s ?? "").trim().toLowerCase())
+      .filter(Boolean),
+  )
+  const defaultSkillInjectionRaw = String(src.skillInjection ?? "inline").trim().toLowerCase()
+  const defaultSkillInjection = ["inline", "hybrid", "reference"].includes(defaultSkillInjectionRaw)
+    ? defaultSkillInjectionRaw
+    : "inline"
   const kbCuePattern = compileRegex(src.kbCuePattern, "i", log, "kbCuePattern")
   const chatDocKeywordRules = (Array.isArray(src.chatDocKeywordRules) ? src.chatDocKeywordRules : [])
     .map((r, i) => {
@@ -146,6 +157,8 @@ function normalizeBridgeConfig(raw = {}, log = () => {}) {
     driverBlockedDocTitlePatterns,
     excludedSkills,
     defaultIssueSkills,
+    inlineSkills,
+    defaultSkillInjection,
     kbCuePattern,
     chatDocKeywordRules,
     skillDomainRules,
@@ -207,7 +220,9 @@ function isBlockedDoc(id, title = "", cfg = EMPTY_BRIDGE_CONFIG, driverName = ""
 function isRestrictedDocContent(body, driverName = "") {
   const normDriver = driverName ? String(driverName).trim().toLowerCase() : ""
   if (!RESTRICTED_DESKTOP_DRIVERS.has(normDriver)) return false
-  return DEFAULT_RESTRICTED_DOC_CONTENT_RE.test(String(body ?? "").slice(0, 600))
+  // The whole body is inspected: a restricted phrase that only appears after
+  // the first few hundred characters must not slip through.
+  return DEFAULT_RESTRICTED_DOC_CONTENT_RE.test(String(body ?? ""))
 }
 
 /**
@@ -701,10 +716,12 @@ export function loadCleanSkillDocs(
   for (const name of dedupe(skillNames)) {
     if (!name || cfg.excludedSkills.has(String(name).toLowerCase())) continue
     let raw = ""
+    let skillPath = ""
     for (const root of searchRoots) {
       const candidate = path.join(root, name, "SKILL.md")
       try {
         raw = fs.readFileSync(candidate, "utf8")
+        skillPath = candidate
         break
       } catch {
         continue
@@ -716,7 +733,7 @@ export function loadCleanSkillDocs(
     if (body.length > maxPerSkill) {
       body = `${body.slice(0, maxPerSkill)}\n...(truncated)`
     }
-    docs.push({ name, content: body, raw })
+    docs.push({ name, content: body, raw, path: skillPath })
   }
   return docs
 }
@@ -1117,6 +1134,334 @@ function assembleBoundedPrompt(sections, maxPromptChars) {
   return displayOrder.map((k) => included.get(k)).filter(Boolean).join("\n\n").trim()
 }
 
+// ---- Incremental context assembly (issue mode) -------------------------------
+//
+// A reused desktop conversation already holds the sections sent on earlier
+// turns. The bridge therefore hands back two prompts: `fullPrompt`, the same
+// bounded assembly as before, and `prompt`, which when a ledger of what was
+// already sent is given contains only what changed plus a short anchor. Every
+// decision is made from hashes of the exact text that would have been sent,
+// so a section that is byte-identical to the one recorded is omitted and
+// anything else is sent in full.
+
+const CONTEXT_ANCHOR_TITLE = "上下文锚点"
+const CONTEXT_ANCHOR_TAIL = "上述规范与文档已在本会话前文完整送达且未变化，继续沿用；需要细节时按路径重读原文"
+
+function sha256Text(text) {
+  return createHash("sha256").update(String(text ?? ""), "utf8").digest("hex")
+}
+
+function hashMapOf(entries) {
+  const out = {}
+  for (const [key, hash] of entries) {
+    if (key && hash) out[key] = hash
+  }
+  return out
+}
+
+function isPlainRecord(value) {
+  return !!value && typeof value === "object" && !Array.isArray(value)
+}
+
+// normalizeDeltaContext accepts what the harness injects and fills the
+// defaults. No deltaContext (or one that is not an object) means no ledger,
+// which yields the full prompt with reason no-ledger. forceFull defaults to
+// false so that a deltaContext carrying only a prior still runs incrementally.
+// skillInjection falls back to the configured default; attachFolder is the
+// folder the harness attached to the Gemini turn (used only to materialize
+// skills there; see resolveSkillInjections).
+function normalizeDeltaContext(deltaContext, cfg = EMPTY_BRIDGE_CONFIG) {
+  if (!isPlainRecord(deltaContext)) {
+    return { prior: null, forceFull: false, skillInjection: "inline", maxDeltaTurns: 8, attachFolder: "" }
+  }
+  const injection = String(deltaContext.skillInjection ?? cfg.defaultSkillInjection ?? "inline").trim().toLowerCase()
+  const attachFolder = typeof deltaContext.attachFolder === "string" ? deltaContext.attachFolder.trim() : ""
+  return {
+    prior: isPlainRecord(deltaContext.prior) ? deltaContext.prior : null,
+    forceFull: deltaContext.forceFull === true,
+    skillInjection: ["inline", "hybrid", "reference"].includes(injection) ? injection : "inline",
+    maxDeltaTurns: Number.isFinite(deltaContext.maxDeltaTurns) ? Math.max(0, Math.trunc(deltaContext.maxDeltaTurns)) : 8,
+    attachFolder,
+  }
+}
+
+// buildContextAnchor names, in a few hundred characters, what the conversation
+// already holds so the model keeps treating it as in effect: the issue and its
+// live status, the parent status, the skills and documents that apply, and the
+// instruction to reuse them instead of asking for them again.
+function buildContextAnchor({ issueId, issue, parentIssue, skillDocs, docTitles, anchorSkills = null }) {
+  const lines = []
+  const label = [issue?.identifier, issue?.title].filter(Boolean).join(" · ")
+  lines.push(`工单：${label || issueId}`)
+  lines.push(`当前状态：${issue?.status || "未知"}`)
+  if (parentIssue) {
+    const pLabel = [parentIssue.identifier, parentIssue.title].filter(Boolean).join(" · ")
+    lines.push(`父单：${pLabel}${parentIssue.status ? ` (${parentIssue.status})` : ""}`)
+  }
+  // anchorSkills: [{ name, anchorPath, referenceOnly }] — referenceOnly skills
+  // were never inlined, so the model is told to read them by path instead of
+  // being told their text was already delivered.
+  if (Array.isArray(anchorSkills) && anchorSkills.length > 0) {
+    const delivered = anchorSkills.filter((s) => !s.referenceOnly)
+    const reference = anchorSkills.filter((s) => s.referenceOnly)
+    if (delivered.length > 0) {
+      lines.push(`生效规范（skill）：${delivered.map((s) => (s.anchorPath ? `${s.name}（${s.anchorPath}）` : s.name)).join("；")}`)
+    }
+    if (reference.length > 0) {
+      lines.push(`按路径读取的规范（skill，正文未内联）：${reference.map((s) => (s.anchorPath ? `${s.name}（${s.anchorPath}）` : s.name)).join("；")}`)
+    }
+  } else if (skillDocs.length > 0) {
+    lines.push(`生效规范（skill）：${skillDocs.map((s) => (s.path ? `${s.name}（${s.path}）` : s.name)).join("；")}`)
+  }
+  if (docTitles.length > 0) {
+    lines.push(`已送达文档：${docTitles.join("；")}`)
+  }
+  const hasReferenceOnly = Array.isArray(anchorSkills) && anchorSkills.some((s) => s.referenceOnly)
+  lines.push(
+    hasReferenceOnly
+      ? "已内联的规范与文档在本会话前文完整送达且未变化，继续沿用；以路径引用的规范正文未内联，需要时先读取对应 SKILL.md 再执行"
+      : CONTEXT_ANCHOR_TAIL,
+  )
+  return `[${CONTEXT_ANCHOR_TITLE}]\n${lines.join("\n")}`
+}
+
+// ---- Skill injection modes (delta mode only) -------------------------------
+//
+// inline:     every selected skill is sent in full (the baseline behaviour, and
+//             the only mode when incremental context is off).
+// hybrid:     a skill is sent in full the first time this conversation sees it;
+//             on later turns only its name, path and a one-line summary go out.
+// reference:  a skill is never inlined; the anchor names it with its path.
+// Configured inline skills always stay inline whatever the mode asks for.
+//
+// Gemini cannot read the local skill directory, so in hybrid/reference mode
+// the bridge may materialize the cleaned skill body into the folder attached
+// to the Gemini turn: <attachFolder>/.agents/skills/<name>/SKILL.md. A skill
+// falls back to inline (nothing written) when any check fails: no attach
+// folder, the attach folder or one of its ancestors contains .git (never
+// write into a repository), a skill directory holding files other than
+// SKILL.md, or a failed write. A restricted body is neither inlined nor
+// written; it is referenced by its original path only. Nothing under .git is
+// ever touched. Doubao references the original skill path and is never
+// materialized.
+
+const SKILL_INJECTION_MODES = ["inline", "hybrid", "reference"]
+
+function skillOneLineSummary(skill) {
+  const frontMatter = String(skill?.raw ?? "").match(/^---\r?\n([\s\S]*?)\r?\n---/)
+  const described = frontMatter ? (frontMatter[1].match(/^description:\s*(.+)$/m)?.[1] || "") : ""
+  const fromFrontMatter = described.replace(/^["']|["']$/g, "").trim()
+  const firstLine =
+    String(skill?.content ?? "")
+      .split("\n")
+      .map((l) => l.trim())
+      .find((l) => l && !l.startsWith("#") && !l.startsWith("|") && !l.startsWith("```")) || ""
+  const text = fromFrontMatter || firstLine
+  return text.length > 160 ? `${text.slice(0, 160)}…` : text
+}
+
+// True when `folder` or any of its ancestors holds a .git entry.
+function isInsideGitRepo(folder) {
+  let current = path.resolve(folder)
+  for (;;) {
+    if (fs.existsSync(path.join(current, ".git"))) return true
+    const parent = path.dirname(current)
+    if (parent === current) return false
+    current = parent
+  }
+}
+
+function skillDirHoldsOnlySkillMd(skillPath) {
+  try {
+    return fs.readdirSync(path.dirname(skillPath)).every((entry) => entry === "SKILL.md")
+  } catch {
+    return false
+  }
+}
+
+function skillNameIsSafeForPath(name) {
+  return Boolean(name) && !/[/\\]|\.\./.test(name) && name !== "." && name !== ".."
+}
+
+// Writes the cleaned skill body under the attach folder and returns the target
+// path; throws (and writes nothing) when the write probe fails.
+function materializeSkillBody({ skill, attachFolder }) {
+  const dir = path.join(attachFolder, ".agents", "skills", skill.name)
+  const target = path.join(dir, "SKILL.md")
+  const body = `${String(skill.content ?? "").trim()}\n`
+  fs.mkdirSync(dir, { recursive: true })
+  let current = null
+  try {
+    current = fs.readFileSync(target, "utf8")
+  } catch {
+    current = null
+  }
+  if (current !== body) fs.writeFileSync(target, body, "utf8")
+  return target
+}
+
+// resolveSkillInjections decides, per selected skill, what the delta prompt
+// carries, what the anchor names and what the ledger records as delivered.
+// Only a skill whose full body went out (or was already out) is recorded with
+// its full-body hash, so switching modes later never mistakes a stub for the
+// delivered text.
+function resolveSkillInjections({ skillDocs, mode, cfg, priorSkills, skillHashes, driverName, attachFolder }) {
+  const effectiveMode = SKILL_INJECTION_MODES.includes(mode) ? mode : "inline"
+  const result = {
+    mode: effectiveMode,
+    pieces: [],
+    manifestSkills: {},
+    anchorSkills: [],
+    materialized: [],
+    inlineFallbacks: [],
+  }
+  if (effectiveMode === "inline" || skillDocs.length === 0) {
+    for (const s of skillDocs) {
+      // Inline keeps the cross-turn dedup: an unchanged skill is omitted from
+      // the prompt but still named in the anchor and recorded in the manifest.
+      if (priorSkills[s.name] !== skillHashes[s.name]) {
+        result.pieces.push({ key: "skills", text: `## 规范：${s.name}\n${s.content}` })
+      }
+      result.manifestSkills[s.name] = skillHashes[s.name]
+      result.anchorSkills.push({ name: s.name, anchorPath: s.path || "", referenceOnly: false })
+    }
+    return result
+  }
+
+  const geminiDriver = driverName.toLowerCase() === "gemini"
+  const mayMaterialize = geminiDriver && Boolean(attachFolder)
+  const attachInRepo = mayMaterialize && isInsideGitRepo(attachFolder)
+  if (geminiDriver && !attachFolder) {
+    result.inlineFallbacks.push({ name: "*", reason: "attach-folder-not-configured" })
+  }
+  if (attachInRepo) {
+    result.inlineFallbacks.push({ name: "*", reason: "attach-folder-inside-git-repo" })
+  }
+
+  for (const s of skillDocs) {
+    const inlineText = `## 规范：${s.name}\n${s.content}`
+    const sendInline = () => {
+      // Whitelisted and fallback skills follow inline semantics, including the
+      // cross-turn dedup: only a new or changed body is sent again.
+      if (priorSkills[s.name] !== skillHashes[s.name]) {
+        result.pieces.push({ key: "skills", text: inlineText })
+      }
+      result.manifestSkills[s.name] = skillHashes[s.name]
+      result.anchorSkills.push({ name: s.name, anchorPath: s.path || "", referenceOnly: false })
+    }
+    if (cfg.inlineSkills.has(String(s.name).toLowerCase())) {
+      sendInline()
+      continue
+    }
+    // Gemini only gets a path it can actually open; without an attach folder
+    // the full text is the only way to deliver the skill.
+    if (geminiDriver && !mayMaterialize) {
+      result.inlineFallbacks.push({ name: s.name, reason: "attach-folder-not-configured" })
+      sendInline()
+      continue
+    }
+
+    // Where the model may read the full text later.
+    let referencePath = s.path || ""
+    let materialized = false
+    if (mayMaterialize) {
+      let reason = ""
+      if (attachInRepo) reason = "attach-folder-inside-git-repo"
+      else if (!skillNameIsSafeForPath(s.name)) reason = "unsafe-skill-name"
+      else if (isBlockedDoc("", s.name, cfg, driverName)) reason = "blocked-skill"
+      else if (!skillDirHoldsOnlySkillMd(s.path)) reason = "skill-dir-has-extra-files"
+      else if (isRestrictedDocContent(s.content, driverName)) reason = "restricted-body"
+      else {
+        try {
+          referencePath = materializeSkillBody({ skill: s, attachFolder })
+          materialized = true
+          result.materialized.push({ name: s.name, path: referencePath })
+        } catch {
+          reason = "write-failed"
+        }
+      }
+      const sensitive = reason === "restricted-body" || reason === "blocked-skill"
+      if (!materialized && reason && !sensitive) {
+        // Cannot give the model a readable path: send the full text instead.
+        result.inlineFallbacks.push({ name: s.name, reason })
+        sendInline()
+        continue
+      }
+      if (sensitive) {
+        // Neither inlined nor written; name and original path only.
+        result.anchorSkills.push({ name: s.name, anchorPath: s.path || "", referenceOnly: true })
+        continue
+      }
+    }
+
+    if (effectiveMode === "reference") {
+      result.anchorSkills.push({ name: s.name, anchorPath: referencePath, referenceOnly: true })
+      continue
+    }
+
+    // hybrid: full text the first time, a short stub afterwards.
+    const alreadyDelivered = priorSkills[s.name] === skillHashes[s.name]
+    if (!alreadyDelivered) {
+      result.pieces.push({ key: "skills", text: inlineText })
+      result.manifestSkills[s.name] = skillHashes[s.name]
+      result.anchorSkills.push({ name: s.name, anchorPath: referencePath, referenceOnly: false })
+    } else {
+      const summary = skillOneLineSummary(s)
+      const stub = [`## 规范：${s.name}（正文已在本会话前文完整送达且未变化）`, `路径：${referencePath || "（未知）"}`]
+      if (summary) stub.push(`摘要：${summary}`)
+      result.pieces.push({ key: "skills", text: stub.join("\n") })
+      result.manifestSkills[s.name] = skillHashes[s.name]
+      result.anchorSkills.push({ name: s.name, anchorPath: referencePath, referenceOnly: false })
+    }
+  }
+  return result
+}
+
+// assembleContextDelta joins the always-sent parts (role, anchor, trigger)
+// with the changed pieces in the same order as the full assembly. When the
+// delta itself exceeds the budget it falls back to the full prompt with reason
+// delta-overflow; the manifest is still returned in that case because the full
+// prompt delivers every current segment, so the ledger can be updated either
+// way. The harness decides what to commit.
+const DELTA_PIECE_ORDER = ["project", "task", "discussion", "docs", "skills"]
+
+function assembleContextDelta({ fullPrompt, roleSection, anchor, pieces, triggerSection, manifest, maxPromptChars }) {
+  const ordered = [...pieces].sort((a, b) => DELTA_PIECE_ORDER.indexOf(a.key) - DELTA_PIECE_ORDER.indexOf(b.key))
+  const prompt = [roleSection, anchor, ...ordered.map((p) => p.text), triggerSection].filter(Boolean).join("\n\n").trim()
+  if (!prompt || prompt.length > maxPromptChars) {
+    return { prompt: fullPrompt, contextMode: "full", contextReason: prompt ? "delta-overflow" : "delta-empty", contextManifest: manifest }
+  }
+  return { prompt, contextMode: "delta", contextReason: null, contextManifest: manifest }
+}
+
+// restrictManifestToDelivered keeps in the manifest only what the conversation
+// really received. Hashes are computed on the untruncated segments, but the
+// bounded full assembly — sent on a full turn and when a delta overflows — may
+// cut or drop a segment. Recording a cut segment as delivered would make later
+// turns omit text the model never saw, so a new entry is kept only when every
+// text it covers appears verbatim in the prompt that goes out. An entry the
+// ledger already held at the same hash was delivered by an earlier turn and
+// is kept regardless.
+//
+// textsById: { sections: { key: [text…] }, comments: { id: [text] },
+// skills: { name: [text] }, docs: { id: [text] } }
+function restrictManifestToDelivered({ manifest, prompt, prior, textsById }) {
+  const inPrompt = (texts) => Array.isArray(texts) && texts.length > 0 && texts.every((t) => typeof t === "string" && t.length > 0 && prompt.includes(t))
+  const restrict = (entries, priorEntries, texts) => {
+    const out = {}
+    for (const [key, hash] of Object.entries(entries || {})) {
+      if (priorEntries?.[key] === hash || inPrompt(texts?.[key])) out[key] = hash
+    }
+    return out
+  }
+  return {
+    sections: restrict(manifest.sections, prior.sections, textsById.sections),
+    comments: restrict(manifest.comments, prior.comments, textsById.comments),
+    skills: restrict(manifest.skills, prior.skills, textsById.skills),
+    docs: restrict(manifest.docs, prior.docs, textsById.docs),
+  }
+}
+
 /**
  * Harness-managed Multica Issue & Knowledge Bridge:
  *   - Issue Mode: pre-fetches project context, repo URLs, local worktree/repo paths, issue,
@@ -1170,6 +1515,29 @@ export function createMulticaIssueBridge({
       blocks.push(`## 参考文档：${title || doc.id}\n${body}`)
     }
     return blocks.join("\n\n")
+  }
+
+  // fetchCleanDocEntries is fetchCleanDocs with the per-document split kept, so
+  // the incremental assembly can hash each document on its own id.
+  async function fetchCleanDocEntries(docIds, cwd, activeDriverName = defaultDriverName, maxPerDoc = 8000) {
+    const ids = dedupe(docIds).filter((id) => !isBlockedDoc(id, "", cfg, activeDriverName)).slice(0, 6)
+    const results = await Promise.all(
+      ids.map((id) => tryReadJson(["doc", "get", id, "--output", "json"], cwd, `doc get ${id}`)),
+    )
+    const entries = []
+    for (const doc of results) {
+      if (!doc || typeof doc !== "object") continue
+      const title = String(doc.title || "").trim()
+      if (isBlockedDoc(doc.id, title, cfg, activeDriverName)) continue
+      let body = stripPlatformNoise(doc.content ?? "")
+      if (!body) continue
+      if (isRestrictedDocContent(body, activeDriverName)) continue
+      if (body.length > maxPerDoc) {
+        body = `${body.slice(0, maxPerDoc)}\n...(truncated)`
+      }
+      entries.push({ id: String(doc.id), title: title || String(doc.id), text: `## 参考文档：${title || doc.id}\n${body}` })
+    }
+    return entries
   }
 
   async function prepareChatMode({ ctx, cwd, rawPrompt, activeDriverName }) {
@@ -1279,8 +1647,22 @@ export function createMulticaIssueBridge({
   }
 
   return {
-    async prepare({ cwd, rawPrompt, driverName: callDriverName = "" }) {
+    async prepare({ cwd, rawPrompt, driverName: callDriverName = "", deltaContext = null }) {
       const activeDriverName = String(callDriverName || defaultDriverName || "").trim()
+      const delta = normalizeDeltaContext(deltaContext, cfg)
+      // Incremental assembly runs only when the harness injected a ledger and
+      // did not ask for a full turn.
+      const deltaActive = !delta.forceFull && Boolean(delta.prior)
+      const priorComments = deltaActive && isPlainRecord(delta.prior.comments) ? delta.prior.comments : {}
+      const priorSkills = deltaActive && isPlainRecord(delta.prior.skills) ? delta.prior.skills : {}
+      const priorDocs = deltaActive && isPlainRecord(delta.prior.docs) ? delta.prior.docs : {}
+      const priorSections = deltaActive && isPlainRecord(delta.prior.sections) ? delta.prior.sections : {}
+      // A ledger with nothing recorded in it leaves nothing to omit: the turn
+      // is the baseline assembly, byte for byte, and only the manifest is
+      // produced so the first commit can happen. The delta layout needs
+      // entries to diff against.
+      const deltaLayout = deltaActive &&
+        [priorSections, priorComments, priorSkills, priorDocs].some((m) => Object.keys(m).length > 0)
       const ctx = detectMulticaTaskContext(cwd)
       if (!ctx || ctx.mode !== "issue") {
         return prepareChatMode({ ctx, cwd, rawPrompt, activeDriverName })
@@ -1374,10 +1756,16 @@ export function createMulticaIssueBridge({
       } else {
         taskLines.push(`工单 ID：${issueId}（详情读取失败，请依据下方讨论与指令完成）`)
       }
+      // The parent status is live data: it stays in the full task section but
+      // is kept out of `parentBodyText`, which is the text the incremental
+      // assembly hashes and sends (the anchor carries the live status).
+      let parentBodyText = ""
       if (parentIssue) {
         const pLabel = [parentIssue.identifier, parentIssue.title].filter(Boolean).join(" · ")
         const pDesc = stripPlatformNoise(parentIssue.description || "").slice(0, 1200)
-        taskLines.push(`所属父单：${pLabel}${parentIssue.status ? ` (${parentIssue.status})` : ""}${pDesc ? `\n${pDesc}` : ""}`)
+        const pHead = `所属父单：${pLabel}`
+        parentBodyText = `${pHead}${pDesc ? `\n${pDesc}` : ""}`
+        taskLines.push(`${pHead}${parentIssue.status ? ` (${parentIssue.status})` : ""}${pDesc ? `\n${pDesc}` : ""}`)
       }
       const taskContent = taskLines.join("\n\n")
 
@@ -1429,8 +1817,9 @@ export function createMulticaIssueBridge({
         }
       }
 
+      let refResults = []
       if (referencedRoots.length > 0) {
-        const refResults = await Promise.all(
+        refResults = await Promise.all(
           referencedRoots.map((root) =>
             tryReadJson(
               ["issue", "comment", "list", issueId, "--thread", root.id, "--tail", "10", "--compact", "--output", "json"],
@@ -1473,8 +1862,14 @@ export function createMulticaIssueBridge({
       const antiPingPongGuidance = failedDelegatedAgent
         ? `注意：本轮由上游 ${failedDelegatedAgent} 委派执行失败触发恢复。请勿再次 @${failedDelegatedAgent}（避免反复唤醒死循环）；若前序交付已完成，仅简短说明已交付结论与当前阻塞点并等待人类介入即可。`
         : ""
+      // On a full turn a trigger that duplicates the thread's latest comment is
+      // dropped from the trigger section (it is already in the discussion). On
+      // a delta turn the trigger is always sent: the duplicate comment may be
+      // omitted as already delivered, and the new instruction must reach the
+      // model exactly once either way. A turn that sends the baseline assembly
+      // keeps the baseline rule, so the first turn stays byte-identical.
       const triggerContent = [
-        cleanedTrigger && !isDupOfThread ? cleanedTrigger : "",
+        cleanedTrigger && (!isDupOfThread || deltaLayout) ? cleanedTrigger : "",
         ISSUE_DIRECT_REPLY_GUIDANCE,
         antiPingPongGuidance,
       ]
@@ -1516,9 +1911,10 @@ export function createMulticaIssueBridge({
         ...threadComments.flatMap((c) => extractMulticaReferences(c?.content || "", cfg, activeDriverName).docIds),
         ...extractSkillDocIds(skillDocs, domainCorpus, cfg, activeDriverName),
       ]
-      const docsContent = await fetchCleanDocs(directDocIds, cwd, activeDriverName)
+      const docEntries = await fetchCleanDocEntries(directDocIds, cwd, activeDriverName)
+      const docsContent = docEntries.map((d) => d.text).join("\n\n")
 
-      const prompt = assembleBoundedPrompt(
+      const fullPrompt = assembleBoundedPrompt(
         [
           { key: "role", title: "角色与边界", content: roleContent },
           { key: "project", title: "项目与仓库信息", content: projectText },
@@ -1531,13 +1927,224 @@ export function createMulticaIssueBridge({
         maxPromptChars,
       )
 
-      return {
+      // No ledger to diff against, the switch is off, or the harness asked for
+      // a full turn: the baseline assembly, unchanged.
+      if (!deltaActive) {
+        return {
+          isIssue: true,
+          issueId,
+          parentCommentId: resolvedParentCommentId,
+          prompt: fullPrompt || cleanedTrigger || "请根据当前工作目录和任务上下文完成本轮任务。",
+          fullPrompt,
+          projectPaths: projectCtx.projectPaths ?? [],
+          contextManifest: null,
+          contextMode: "full",
+          contextReason: delta.forceFull ? "force-full" : "no-ledger",
+          ...(failedDelegatedAgent ? { failedDelegatedAgent } : {}),
+        }
+      }
+
+      // Hash every hashed segment on the exact text that would have been sent.
+      // Live status lines (issue status, parent status) are excluded: they are
+      // carried by the anchor every turn, so a status-only change resends
+      // nothing from the task section.
+      const taskBodyParts = taskLines.filter((line) => !line.startsWith("当前状态：") && !line.startsWith("所属父单："))
+      if (parentBodyText) taskBodyParts.push(parentBodyText)
+      const taskBodyText = taskBodyParts.join("\n\n")
+      const sectionHashes = hashMapOf([
+        ["project", sha256Text(projectText)],
+        ["taskBody", sha256Text(taskBodyText)],
+      ])
+      // The ledger hashes a skill on its full inlined block, whatever the
+      // injection mode sends this turn (see resolveSkillInjections).
+      const skillHashes = hashMapOf(skillDocs.map((s) => [s.name, sha256Text(`## 规范：${s.name}\n${s.content}`)]))
+      const docBlocks = new Map(docEntries.map((d) => [d.id, d.text]))
+      const docHashes = hashMapOf([...docBlocks].map(([id, text]) => [id, sha256Text(text)]))
+
+      // Comments are hashed one by one (current thread, referenced threads and
+      // summary roots alike), keyed by id so an edited comment is resent while
+      // untouched ones stay omitted. Comments with no id are always sent.
+      const commentEntries = []
+      const pushComments = (comments, label) => {
+        for (const c of comments) {
+          const text = formatCommentEntry(c)
+          if (!text) continue
+          commentEntries.push({ id: String(c?.id || ""), label, text })
+        }
+      }
+      pushComments(threadComments, "当前讨论串")
+      for (const root of referencedRoots) {
+        const refRaw = Array.isArray(refResults[referencedRoots.indexOf(root)]) ? refResults[referencedRoots.indexOf(root)] : []
+        pushComments(refRaw.filter((c) => !isTransientFailureComment(c)), `关联引用讨论串（${String(root.id).slice(0, 8)}）`)
+      }
+      pushComments(summaryRoots, "其他近期讨论摘要")
+      // Comments are hashed one by one (current thread, referenced threads and
+      // summary roots alike), keyed by id so an edited comment is resent while
+      // untouched ones stay omitted. Comments with no id are always sent. A
+      // root that also appears in the thread it belongs to is counted once,
+      // by its thread text: that is the one the model reads in full.
+      const commentHashes = {}
+      const commentTextsById = {}
+      for (const e of commentEntries) {
+        if (!e.id || commentHashes[e.id]) continue
+        commentHashes[e.id] = sha256Text(e.text)
+        commentTextsById[e.id] = e.text
+      }
+
+      const pieces = []
+      const sentComments = {}
+      const grouped = new Map()
+      const handledCommentIds = new Set()
+      for (const e of commentEntries) {
+        if (e.id) {
+          if (handledCommentIds.has(e.id)) continue
+          handledCommentIds.add(e.id)
+        }
+        if (e.id && priorComments[e.id] === commentHashes[e.id]) continue
+        // Only identified comments can be remembered as delivered; a comment
+        // without an id is always resent and never enters the manifest.
+        if (e.id) sentComments[e.id] = commentHashes[e.id]
+        if (!grouped.has(e.label)) grouped.set(e.label, [])
+        grouped.get(e.label).push(e.text)
+      }
+      for (const [label, texts] of grouped) {
+        pieces.push({ key: "discussion", text: `[${label}]\n${texts.join("\n")}` })
+      }
+
+      if (delta.prior.sections?.project !== sectionHashes.project) {
+        pieces.push({ key: "project", text: `[项目与仓库信息]\n${projectText}` })
+      }
+      if (delta.prior.sections?.taskBody !== sectionHashes.taskBody) {
+        pieces.push({ key: "task", text: `[任务目标（不含实时状态，见锚点）]\n${taskBodyText}` })
+      }
+      // Skill injection modes apply only on a delta turn; a full turn always
+      // inlines every skill (the baseline assembly above).
+      const skillInjection = resolveSkillInjections({
+        skillDocs,
+        mode: delta.skillInjection,
+        cfg,
+        priorSkills,
+        skillHashes,
+        driverName: activeDriverName,
+        attachFolder: delta.attachFolder,
+      })
+      pieces.push(...skillInjection.pieces)
+      for (const [id, text] of docBlocks) {
+        if (priorDocs[id] === docHashes[id]) continue
+        pieces.push({ key: "docs", text })
+      }
+
+      const anchor = buildContextAnchor({
+        issueId,
+        issue,
+        parentIssue,
+        skillDocs,
+        anchorSkills: skillInjection.anchorSkills,
+        docTitles: docEntries.map((d) => d.title),
+      })
+
+      // Order mirrors the full assembly so the model reads the same layout:
+      // role, anchor, changed project/task/discussion/docs/skills, trigger.
+      const roleSection = roleContent ? `[角色与边界]\n${roleContent.trim()}` : ""
+      const triggerSection = triggerContent ? `[本轮补充说明]\n${triggerContent.trim()}` : ""
+      // After this turn the conversation holds both what was there before and
+      // what was sent now, so the manifest is the union: reused entries are
+      // carried over from the ledger and new ones are added.
+      const manifest = {
+        sections: { ...priorSections, ...sectionHashes },
+        comments: { ...priorComments, ...sentComments },
+        skills: { ...priorSkills, ...skillInjection.manifestSkills },
+        docs: { ...priorDocs, ...docHashes },
+      }
+      // The texts each manifest entry stands for, checked against the prompt
+      // that goes out before the entry may be recorded. The parent line of the
+      // full task section carries the live parent status, which the hashed
+      // parent text leaves out, so that text is checked line by line.
+      const taskBodyDeliveredParts = taskBodyParts.flatMap((part) =>
+        part === parentBodyText ? parentBodyText.split("\n").filter(Boolean) : [part.trim()],
+      )
+      const textsById = {
+        sections: {
+          project: [projectText.trim()],
+          taskBody: taskBodyDeliveredParts,
+        },
+        comments: Object.fromEntries(Object.entries(commentTextsById).map(([id, text]) => [id, [text]])),
+        skills: Object.fromEntries(skillDocs.map((s) => [s.name, [`## 规范：${s.name}\n${s.content}`]])),
+        docs: Object.fromEntries([...docBlocks].map(([id, text]) => [id, [text]])),
+      }
+      const emptyPrior = { sections: {}, comments: {}, skills: {}, docs: {} }
+      // What a full turn delivers: every current segment, recorded against the
+      // bounded full assembly. Skills the reference mode only names by path
+      // are not recorded, exactly as on a delta turn. The harness records this
+      // manifest when the turn ends up sending the full prompt — the first
+      // turn, a re-anchor, or the rebuild after a dirty turn — because that is
+      // the text the conversation then holds.
+      const fullSkillHashes = {}
+      for (const s of skillDocs) {
+        if (skillInjection.anchorSkills.some((a) => a.name === s.name && !a.referenceOnly)) {
+          fullSkillHashes[s.name] = skillHashes[s.name]
+        }
+      }
+      const fullContextManifest = restrictManifestToDelivered({
+        manifest: { sections: sectionHashes, comments: commentHashes, skills: fullSkillHashes, docs: docHashes },
+        prompt: fullPrompt,
+        prior: emptyPrior,
+        textsById,
+      })
+
+      const base = {
         isIssue: true,
         issueId,
         parentCommentId: resolvedParentCommentId,
-        prompt: prompt || cleanedTrigger || "请根据当前工作目录和任务上下文完成本轮任务。",
+        fullPrompt,
         projectPaths: projectCtx.projectPaths ?? [],
         ...(failedDelegatedAgent ? { failedDelegatedAgent } : {}),
+      }
+      const skillInjectionReport = {
+        mode: skillInjection.mode,
+        materialized: skillInjection.materialized,
+        inlineFallbacks: skillInjection.inlineFallbacks,
+      }
+      const fullPromptOrDefault = fullPrompt || cleanedTrigger || "请根据当前工作目录和任务上下文完成本轮任务。"
+      if (!deltaLayout) {
+        return {
+          ...base,
+          prompt: fullPromptOrDefault,
+          contextManifest: fullContextManifest,
+          fullContextManifest,
+          contextMode: "full",
+          contextReason: "no-prior",
+          skillInjection: skillInjectionReport,
+        }
+      }
+      const assembled = assembleContextDelta({
+        fullPrompt,
+        roleSection,
+        anchor,
+        pieces,
+        triggerSection,
+        manifest,
+        maxPromptChars,
+      })
+      // The prompt that actually goes out decides what may be recorded. A delta
+      // turn sends every piece verbatim; a delta that overflowed back to the
+      // bounded assembly may have cut some, but it still runs in the verified
+      // conversation, so what an earlier turn delivered there stays recorded.
+      const deliveredManifest = restrictManifestToDelivered({
+        manifest,
+        prompt: assembled.contextMode === "full" ? fullPrompt : assembled.prompt,
+        prior: { sections: priorSections, comments: priorComments, skills: priorSkills, docs: priorDocs },
+        textsById,
+      })
+
+      return {
+        ...base,
+        prompt: assembled.contextMode === "full" ? fullPromptOrDefault : assembled.prompt,
+        contextManifest: deliveredManifest,
+        fullContextManifest,
+        contextMode: assembled.contextMode,
+        contextReason: assembled.contextReason,
+        skillInjection: skillInjectionReport,
       }
     },
 

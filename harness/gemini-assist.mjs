@@ -510,6 +510,53 @@ export function hasRepoChanged(beforeFp, afterFp) {
   )
 }
 
+// repoFingerprintKey folds the fields hasRepoChanged compares into one string
+// the context ledger can keep as { repoDir, fingerprint }. It is "" when the
+// repository could not be read, so an unreadable state is never mistaken for
+// "unchanged". The key describes the state the snapshot text was built from;
+// nothing here caches it.
+export function repoFingerprintKey(fp) {
+  if (!fp?.available) return ""
+  return sha256(
+    JSON.stringify({
+      headSha: String(fp.headSha ?? ""),
+      statusHash: String(fp.statusHash ?? ""),
+      diffHash: String(fp.diffHash ?? ""),
+      stagedHash: String(fp.stagedHash ?? ""),
+      untrackedSig: String(fp.untrackedSig ?? ""),
+    }),
+  )
+}
+
+// isPriorSnapshotUnchanged says whether the snapshot recorded for the previous
+// turn of this conversation still describes the repository exactly: same
+// repository directory (compared case-insensitively, as Windows paths are)
+// and the same fingerprint key. A missing or half-formed prior snapshot, or an
+// unreadable current state, is never "unchanged".
+export function isPriorSnapshotUnchanged(priorGitSnapshot, fp, repoDir) {
+  if (!priorGitSnapshot || typeof priorGitSnapshot !== "object") return false
+  const priorDir = typeof priorGitSnapshot.repoDir === "string" ? priorGitSnapshot.repoDir : ""
+  const priorKey = typeof priorGitSnapshot.fingerprint === "string" ? priorGitSnapshot.fingerprint : ""
+  if (!priorDir || !priorKey || !repoDir) return false
+  if (priorDir.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase() !== repoDir.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase()) {
+    return false
+  }
+  const currentKey = repoFingerprintKey(fp)
+  return Boolean(currentKey) && currentKey === priorKey
+}
+
+// buildUnchangedSnapshotLine is the one-line replacement for the full git
+// snapshot when the repository state is identical to what the conversation
+// already received.
+export function buildUnchangedSnapshotLine(repoDir, fp) {
+  const head = String(fp?.headSha ?? "").trim()
+  return [
+    "[本地 Git 快照（由 Harness 自动预取，供直接参考）]",
+    `- 仓库目录：${repoDir}`,
+    `- Git 状态同上一轮（HEAD ${head ? head.slice(0, 12) : "unknown"}）：分支、工作区状态、未暂存/已暂存差异与未跟踪文件均未变化，沿用本会话前文已送达的完整快照。`,
+  ].join("\n")
+}
+
 export function computeTurnTouchedFiles(beforeFp, afterFp) {
   if (!beforeFp?.available || !afterFp?.available) return []
   const touched = new Set()

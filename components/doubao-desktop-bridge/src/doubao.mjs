@@ -97,6 +97,30 @@ function readMapping(file) {
   return { broken: true }
 }
 
+// workConversationMapFile is where workConversation keeps the mapping of one
+// scope: <dataDir>/work-conversations/<sha256(JSON.stringify(scope))>, named
+// by the hash alone.
+export function workConversationMapFile(db, scope) {
+  const dataDir = db?.app?.dataDir
+  if (!dataDir || !scope) return ""
+  const key = createHash("sha256").update(JSON.stringify(scope)).digest("hex")
+  return path.join(dataDir, "work-conversations", key)
+}
+
+// readWorkConversationId reads a scope's mapping without driving the app:
+// { conversationId, conversationMapFile } when the mapping names a
+// conversation, null when there is no scope, no file, or the file cannot be
+// read or does not name one. It only reads; it never writes and never opens a
+// conversation.
+export function readWorkConversationId(db, scope) {
+  const file = workConversationMapFile(db, scope)
+  if (!file) return null
+  let mapping
+  try { mapping = readMapping(file) } catch { return null }
+  if (!mapping || mapping.broken || !mapping.id) return null
+  return { conversationId: mapping.id, conversationMapFile: file }
+}
+
 export function workConversation(db, scope, { onResumeMissing = "fail", resumeTimeoutMs = 20000 } = {}) {
   if (!scope) return null
   const key = createHash("sha256").update(JSON.stringify(scope)).digest("hex")

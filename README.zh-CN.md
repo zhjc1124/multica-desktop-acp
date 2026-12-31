@@ -138,6 +138,15 @@ flowchart TD
    scripts\desktop-health.cmd --target doubao --restart
    ```
 
+## 复用会话的增量上下文
+
+复用的桌面会话每一轮都会被重新发送完整的工单上下文（项目信息、任务、讨论串、参考文档、skill）。开启 `--context-delta`（默认关闭）后，harness 按工单 scope 维护一份很小的「已送达账本」，bridge 只发送变化的部分：角色段、一段简短的 `[上下文锚点]`（工单、实时状态、父单状态、已送达 skill 与文档的名称和路径）、新增或被编辑的评论、发生变化的项目/任务/文档/skill 文本，以及本轮触发。`DESKTOP_ACP_CONTEXT_DELTA=0` 可强制关闭该功能。
+
+- **账本**：每个 scope 一个 JSON 文件，目录依次取 `DESKTOP_ACP_CONTEXT_LEDGER_DIR`、`%LOCALAPPDATA%/multica-desktop-acp/context-ledger`、`~/multica-desktop-acp/context-ledger`。账本只在回复成功投递之后写入；删除文件即可强制下一轮全量。账本里还没有任何记录时，本轮发送的 prompt 与功能关闭时逐字节相同，并把其中实际送达的内容记入账本。落在其他会话里的轮次会被丢弃并恰好重建一次，账本随后只记录这次全量 prompt 实际送达的内容；连续 8 轮增量后下一轮回到全量。若某轮无法绑定到会话（没有会话 id），或豆包增量轮报告会话上下文用量骤降（下降 40% 及以上），账本保持原样，并给该 scope 打上「下一轮全量」标记——标记是账本目录下独立的小文件（`<scope 哈希>.force-full.json`），harness 重启后仍然有效——此后该 scope 每一轮都重新发送全量 prompt，直到再次成功写入账本并清除标记。
+- **Skill 注入**（`config/multica-bridge.json` 的 `skillInjection`，仅在该开关开启时生效）：`inline`（默认）首次发送全文；`hybrid` 后续只发名称、路径与一句话摘要；`reference` 在增量轮（delta）只给路径、不内联正文；凡是重新发送全量提示词的轮次（首轮、强制重锚、达到增量轮上限、增量超预算回退、脏轮重建）仍按基线内联全文。`inlineSkills` 列出的 skill 始终内联。豆包直接读取原路径；Gemini 只有在能把 skill 物化到 `<附加目录>/.agents/skills/<name>/SKILL.md` 时才收到路径，附加目录位于 git 仓库内时不物化、也不触碰仓库元数据，改为发送全文。
+- **Git 快照（Gemini）**：同一会话中仓库指纹未变化时，快照被替换为一行 `Git 状态同上一轮（HEAD …）`。
+- **可观测性**：harness 日志中的 `context-delta scope=… mode=full|delta|reanchor reason=… sent=… full=… reused=…` 与 `context-delta dirty turn …`。被预算截断的内容不会被记为已送达。
+
 ## 目录结构
 
 ```text

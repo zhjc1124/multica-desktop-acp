@@ -4,11 +4,14 @@
 // effort / permit), session/prompt, session/cancel, session/set_config_option,
 // tolerant no-ops for session/set_mode & session/set_model.
 //
-// runTurn(text, {signal, onUpdate, model, effort, permit, cwd}) -> {text,
-// reasoning}; onUpdate receives CUMULATIVE text/reasoning, turned into ACP
+// runTurn(text, {signal, onUpdate, model, effort, permit, cwd, priorGitSnapshot})
+// -> {text, reasoning, conversationId?, conversationMapFile?, contextUsage?,
+// gitSnapshot?}; onUpdate receives CUMULATIVE text/reasoning, turned into ACP
 // session/update chunks here. Doubao can rewrite already-streamed text; when
 // the cumulative text stops being a prefix extension, deltas pause and the
-// final reply is sent whole (marked as rewritten) so nothing is lost.
+// final reply is sent whole (marked as rewritten) so nothing is lost. The
+// optional fields a turn reports (which conversation it ran in, the file that
+// records it, how large its prompt was) travel with the result unchanged.
 
 import { CONFIRM_POLICIES, PERMIT_RANK } from "./confirm.mjs"
 
@@ -151,7 +154,7 @@ export function createAcpAgent({
     notifyUpdate(session.id, { sessionUpdate: "config_option_update", configOptions: configOptions(session) })
   }
 
-  async function promptTurn(session, text, ac, workId = "") {
+  async function promptTurn(session, text, ac, workId = "", priorGitSnapshot) {
     session.abort = ac
     let lastText = ""
     let lastReason = ""
@@ -210,12 +213,18 @@ export function createAcpAgent({
         cwd: session.cwd,
         sessionId: session.id,
         workId,
+        ...(priorGitSnapshot !== undefined ? { priorGitSnapshot } : {}),
       })
       if (ac.signal.aborted) return cancelled
       const finalText = stripRolePrefix(final?.text)
       catchUp(finalText, final?.reasoning ?? "")
       log(`turn done: session=${session.id} ${((Date.now() - started) / 1000).toFixed(1)}s stop=end_turn`)
-      return { stopReason: "end_turn", finalText }
+      // 这一轮跑在哪个对话里、提示词有多大：原样随结果回传（没有就不带键）。
+      const turnResult = { stopReason: "end_turn", finalText }
+      for (const key of ["conversationId", "conversationMapFile", "contextUsage", "gitSnapshot"]) {
+        if (final?.[key] !== undefined) turnResult[key] = final[key]
+      }
+      return turnResult
     } catch (e) {
       if (ac.signal.aborted || e?.name === "AbortError") {
         log(`turn cancelled: session=${session.id} ${((Date.now() - started) / 1000).toFixed(1)}s`)
@@ -313,6 +322,8 @@ export function createAcpAgent({
         .map((b) => (b && b.type === "text" ? b.text : b && b.type ? `[${b.type} omitted]` : ""))
         .join("")
       const turnWorkId = typeof p.workId === "string" ? p.workId.trim() : ""
+      // 可选：调用方上一轮记下的仓库快照（只透传给 runTurn，本层不做指纹）。
+      const priorGitSnapshot = p.priorGitSnapshot
       // AbortController 在入队时创建：排队中的 turn 也能被 cancel 掉
       // （此前 controller 在轮到它时才创建，cancel 会落空、任务照跑）。
       const ac = new AbortController()
@@ -323,7 +334,7 @@ export function createAcpAgent({
       const run = session.chain.then(async () => {
         await takeSlot(ac.signal)
         try {
-          return await promptTurn(session, text, ac, turnWorkId)
+          return await promptTurn(session, text, ac, turnWorkId, priorGitSnapshot)
         } finally {
           freeSlot()
         }

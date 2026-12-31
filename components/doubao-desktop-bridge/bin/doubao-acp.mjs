@@ -12,7 +12,9 @@ import readline from "node:readline"
 import fs from "node:fs"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
-import { Doubao, EFFORTS } from "../src/doubao.mjs"
+// The adapter is imported as a namespace: the entry must still start when the
+// module behind it offers only part of its exports (a stubbed adapter).
+import * as doubao from "../src/doubao.mjs"
 import { askLocalProject } from "../src/local-project.mjs"
 import { createAcpAgent } from "../src/acp.mjs"
 import { stripMulticaCliInstructions } from "../src/prompt-hygiene.mjs"
@@ -20,6 +22,8 @@ import { CONFIRM_POLICIES } from "../src/confirm.mjs"
 import { parseConcurrency } from "../src/concurrency.mjs"
 import { parseChannel } from "../src/channel.mjs"
 import { readReleaseMeta } from "../src/release.mjs"
+
+const { Doubao, EFFORTS } = doubao
 
 const repoDir = path.dirname(path.dirname(fileURLToPath(import.meta.url)))
 const pkg = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8"))
@@ -120,7 +124,10 @@ function pickModelTag(text) {
   return m ? { model: m[1].toLowerCase(), rest: text.replace(m[0], "").trim() } : { model: "", rest: text }
 }
 
-async function runTurn(text, { signal, onUpdate, model, effort, permit: permitOpt, confirmPolicy, cwd, sessionId, workId: turnWorkId }) {
+// priorGitSnapshot is accepted for interface parity with the other drivers and
+// is not used here: no repository fingerprint is taken on this side, and the
+// result carries no gitSnapshot.
+async function runTurn(text, { signal, onUpdate, model, effort, permit: permitOpt, confirmPolicy, cwd, sessionId, workId: turnWorkId, priorGitSnapshot }) {
   const tag = pickModelTag(text)
   // 优先级：run 标记（最具体的意图）> 会话模型（Multica 下发/默认）> 兜底
   const useModel = (tag.model || model || defaultModel).toLowerCase()
@@ -147,6 +154,14 @@ async function runTurn(text, { signal, onUpdate, model, effort, permit: permitOp
   // 每个 ACP 会话各持一个对话（按 sessionId），避免多个会话撞进同一个对话。
   const scopeId = turnWorkId || workId || (concurrency > 1 && sessionId ? `session-${sessionId}` : "")
   const workScope = scopeId ? (mode === "local" ? [mode, scopeId, useProject || ""] : [mode, scopeId]) : undefined
+  // 每条回复读数都带着这次提示词自己的 token 数（ext.context_window_usage）。
+  // 本地项目路径只把读数交给 onUpdate、不在返回值里带 usage，所以这里留最后一次。
+  let lastUsage = ""
+  const trackUsage = (u) => {
+    if (u && typeof u.usage === "string" && u.usage) lastUsage = u.usage
+    onUpdate?.(u)
+  }
+  let r
   if (mode === "local") {
     if (!useProject && !useCwd) {
       // 没有任何项目线索就跑 local 模式，任务会落在豆包默认目录里（可能写错地方）——拒绝执行。
@@ -154,14 +169,25 @@ async function runTurn(text, { signal, onUpdate, model, effort, permit: permitOp
         "或改用 --mode cloud。")
     }
     // 作用域键不含 cwd：同一工作换 --cwd 仍复用同一对话。
-    const r = await askLocalProject(db, text, { project: useProject, model: useModel, effort: useEffort, permit: usePermit, confirmPolicy, log, signal, onUpdate, workScope, onResumeMissing, ...(exactProjectDir && { exactProject: true, lenient: false }) })
-    return { text: r.text, reasoning: r.reasoning }
+    r = await askLocalProject(db, text, { project: useProject, model: useModel, effort: useEffort, permit: usePermit, confirmPolicy, log, signal, onUpdate: trackUsage, workScope, onResumeMissing, ...(exactProjectDir && { exactProject: true, lenient: false }) })
+  } else {
+    // 云端：模型表缓存里没有时先刷新一次（known 最多每分钟刷一次），仍没有由
+    // #ask 报 doubao_model 错——不再静默回退到「自动」。
+    if (!workId) { try { await db.known(useModel, { signal }) } catch {} }
+    r = await db.ask(text, { model: useModel, effort: useEffort, permit: usePermit, signal, onUpdate: trackUsage, workScope, onResumeMissing })
   }
-  // 云端：模型表缓存里没有时先刷新一次（known 最多每分钟刷一次），仍没有由
-  // #ask 报 doubao_model 错——不再静默回退到「自动」。
-  if (!workId) { try { await db.known(useModel, { signal }) } catch {} }
-  const r = await db.ask(text, { model: useModel, effort: useEffort, permit: usePermit, signal, onUpdate, workScope, onResumeMissing })
-  return { text: r.text, reasoning: r.reasoning }
+  // 这一轮实际跑在哪个对话里：只读作用域映射（turn 成功后读，不驱动应用）。
+  const mapping = typeof doubao.readWorkConversationId === "function"
+    ? doubao.readWorkConversationId(db, workScope)
+    : null
+  const rawUsage = (typeof r?.usage === "string" && r.usage) || lastUsage
+  const out = { text: r.text, reasoning: r.reasoning }
+  if (mapping) {
+    out.conversationId = mapping.conversationId
+    out.conversationMapFile = mapping.conversationMapFile
+  }
+  if (rawUsage && typeof doubao.usageOf === "function") out.contextUsage = doubao.usageOf(rawUsage)
+  return out
 }
 
 const send = (o) => process.stdout.write(JSON.stringify(o) + "\n")

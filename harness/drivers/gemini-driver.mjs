@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process"
 import { writeFile, readFile, unlink, mkdir } from "node:fs/promises"
-import { existsSync } from "node:fs"
+import { existsSync, readFileSync } from "node:fs"
 import readline from "node:readline"
 import path from "node:path"
 import { randomUUID } from "node:crypto"
@@ -20,7 +20,10 @@ import {
   executeProxyRequests,
   formatVerificationFooter,
   hasRepoChanged,
+  buildUnchangedSnapshotLine,
   isDocOnlyTouchList,
+  isPriorSnapshotUnchanged,
+  repoFingerprintKey,
   loadGeminiAssistConfig,
   normalizeGeminiAssistConfig,
   parseProxyRequests,
@@ -272,6 +275,56 @@ export function resolveGeminiFolder(cwd, defaultFolder = "") {
     }
   }
   return { attachFolder: rawCwd, taskCwd: rawCwd }
+}
+
+// resolveBridgeStateDir is the directory the bridge keeps its state in, resolved
+// the way the bridge itself resolves it: GEMINI_DESKTOP_BRIDGE_STATE_DIR, else
+// %LOCALAPPDATA%/GeminiDesktopBridge/state. "" when neither is set.
+export function resolveBridgeStateDir(env = process.env) {
+  const explicit = env?.GEMINI_DESKTOP_BRIDGE_STATE_DIR
+  if (typeof explicit === "string" && explicit) return path.resolve(explicit)
+  const local = env?.LOCALAPPDATA
+  if (typeof local === "string" && local) return path.join(local, "GeminiDesktopBridge", "state")
+  return ""
+}
+
+const JOB_ID = /^gd-[0-9a-f]{32}$/
+
+// readJobConversation reads the conversation a completed job ran in from that
+// job's own record; the bridge's job reply does not carry it. Read-only: a
+// missing, unreadable, unfinished or foreign record is null.
+export function readJobConversation(stateDir, jobId) {
+  if (!stateDir || typeof jobId !== "string" || !JOB_ID.test(jobId)) return null
+  let raw
+  try { raw = readFileSync(path.join(stateDir, `${jobId}.json`), "utf8") } catch { return null }
+  let job
+  try { job = JSON.parse(raw) } catch { return null }
+  if (!job || typeof job !== "object" || Array.isArray(job)) return null
+  if (job.job_id !== jobId || job.status !== "completed") return null
+  return typeof job.conversation === "string" && job.conversation ? job.conversation : null
+}
+
+// readScopeConversation reads the conversation a scope is bound to, the way
+// the bridge itself reads it before continuing one: the scope's entry in
+// scope-conversations.json, and only when it was saved for the same folder
+// (compared case-insensitively, and not compared when either side has none).
+// A missing, unreadable or mismatched entry is null.
+export function readScopeConversation(stateDir, scope, folder = null) {
+  if (!stateDir || typeof scope !== "string" || !scope) return null
+  let raw
+  try { raw = readFileSync(path.join(stateDir, "scope-conversations.json"), "utf8") } catch { return null }
+  let data
+  try { data = JSON.parse(raw) } catch { return null }
+  if (!data || typeof data !== "object" || Array.isArray(data)) return null
+  if (!Object.hasOwn(data, scope)) return null
+  const entry = data[scope]
+  if (!entry || typeof entry !== "object" || Array.isArray(entry)) return null
+  const url = entry.conversation
+  if (typeof url !== "string" || !url.startsWith("https://gemini.google.com/")) return null
+  const savedFolder = entry.folder
+  if (folder !== null && folder !== undefined && savedFolder !== null && savedFolder !== undefined
+    && String(savedFolder).toLowerCase() !== String(folder).toLowerCase()) return null
+  return url
 }
 
 function defaultRunBridge(bridgeDir, bridgeCmd, args, { timeoutMs = 90000 } = {}) {
@@ -590,6 +643,8 @@ export function createGeminiDriver({
   assistConfig = null,
   assistExecImpl = undefined,
   nowImpl = () => new Date(),
+  // Where the bridge keeps its state; the bridge's own resolution when unset.
+  stateDir,
   spawnImpl = spawn,
   runBridge,
   log = () => {},
@@ -603,6 +658,9 @@ export function createGeminiDriver({
     ?? (persistentClient
       ? (args, opts) => persistentClient.call(args, opts)
       : (args, opts) => defaultRunBridge(bridgeDir, bridgeCmd, args, opts))
+  const resolvedStateDir = stateDir !== undefined
+    ? (stateDir ? path.resolve(stateDir) : "")
+    : resolveBridgeStateDir(process.env)
   const activeJobs = new Map()
 
   // A folder-search permission card is never approved. Entries that see a live
@@ -764,7 +822,11 @@ export function createGeminiDriver({
       if (isFolderSearchCardAnswer(answer)) {
         await rejectFolderSearch(jobId, "completed_fallback", { detach: false })
       }
-      return { stopReason: "end_turn", answer }
+      // Which conversation this completed job ran in: the bridge's own reply
+      // when it carries one, else the job's record. Unknown means no id.
+      const conversationId = (typeof state.conversation === "string" && state.conversation)
+        || readJobConversation(resolvedStateDir, jobId)
+      return { stopReason: "end_turn", answer, ...(conversationId ? { conversationId } : {}) }
     } finally {
       activeJobs.delete(sessionId)
     }
@@ -806,7 +868,18 @@ export function createGeminiDriver({
     async setMode() {
       return {}
     },
-    async runTurn({ sessionId, session, prompt, cwd, scopeKey, projectPaths = [], signal, onChunk }) {
+    // runTurn({ sessionId, session, prompt, cwd, scopeKey, projectPaths,
+    //           signal, onChunk, priorGitSnapshot? })
+    // -> { stopReason, finalText, conversationId?, gitSnapshot? }.
+    // conversationId is the conversation the delivered turn ran in (absent when
+    // it could not be read). priorGitSnapshot is the { repoDir, fingerprint }
+    // the ledger recorded for this conversation's previous turn: when it still
+    // describes the repository, the full git snapshot is replaced by a one-line
+    // note and the model keeps using the snapshot it already has. gitSnapshot
+    // reports the state the snapshot was built from so the harness may record it
+    // once the turn is delivered; the driver caches nothing itself. A cancelled
+    // turn reports no snapshot, and an unreadable repository reports none.
+    async runTurn({ sessionId, session, prompt, cwd, scopeKey, projectPaths = [], signal, onChunk, priorGitSnapshot }) {
       await guard.checkBeforeTurn()
       const { attachFolder, taskCwd } = resolveGeminiFolder(cwd, defaultFolder)
       const isDefaultRoot =
@@ -860,13 +933,27 @@ export function createGeminiDriver({
           return { stopReason: "cancelled", finalText: "" }
         }
         onChunk?.({ sessionUpdate: "agent_message_chunk", text: single.answer })
-        return { stopReason: "end_turn", finalText: single.answer }
+        return {
+          stopReason: "end_turn",
+          finalText: single.answer,
+          ...(single.conversationId ? { conversationId: single.conversationId } : {}),
+        }
       }
 
       const beforeFp = await captureRepoFingerprint(repoDir, { execImpl: assistExecImpl, signal })
-      const snapshotText = assistCfg.preSnapshot
-        ? await collectGitSnapshot(repoDir, { prompt, config: assistCfg, execImpl: assistExecImpl, signal })
-        : ""
+      // The snapshot describes the state captured in beforeFp. When the ledger
+      // says this conversation already received a snapshot of exactly that
+      // state, only a one-line note goes out; otherwise the full snapshot is
+      // collected as before. preSnapshot off means no snapshot either way.
+      const snapshotUnchanged = assistCfg.preSnapshot && isPriorSnapshotUnchanged(priorGitSnapshot, beforeFp, repoDir)
+      if (snapshotUnchanged) {
+        log(`gemini-assist snapshot unchanged repo=${repoDir} head=${String(beforeFp.headSha ?? "").slice(0, 12)}`)
+      }
+      const snapshotText = !assistCfg.preSnapshot
+        ? ""
+        : snapshotUnchanged
+          ? buildUnchangedSnapshotLine(repoDir, beforeFp)
+          : await collectGitSnapshot(repoDir, { prompt, config: assistCfg, execImpl: assistExecImpl, signal })
       const verifyTargets = resolveVerifyCommands(repoDir, assistCfg).map((c) => c.name)
       const proxyGuide = assistCfg.commandProxy && assistCfg.maxProxyRounds > 0
         ? buildCommandProxyInstructions({
@@ -887,6 +974,8 @@ export function createGeminiDriver({
       let diffStat = ""
       let docOnlySkipped = false
       let finalAnswer = ""
+      // The conversation the turn that is finally delivered ran in.
+      let lastConversationId = ""
       const maxTotalSubTurns = 1 + (assistCfg.commandProxy ? assistCfg.maxProxyRounds : 0) + (assistCfg.postVerify && assistCfg.autoSelfHeal ? assistCfg.maxSelfHealRounds : 0)
 
       for (let subTurn = 0; subTurn < maxTotalSubTurns; subTurn++) {
@@ -906,6 +995,7 @@ export function createGeminiDriver({
           return { stopReason: "cancelled", finalText: "" }
         }
         finalAnswer = turnResult.answer
+        lastConversationId = turnResult.conversationId || ""
 
         // Direction 3: Whitelisted command proxy loop.
         if (assistCfg.commandProxy && proxyRounds < assistCfg.maxProxyRounds) {
@@ -1016,7 +1106,32 @@ export function createGeminiDriver({
         })
       }
       onChunk?.({ sessionUpdate: "agent_message_chunk", text: cleanedAnswer })
-      return { stopReason: "end_turn", finalText: cleanedAnswer }
+      // Only a readable repository yields a snapshot to record; the key is the
+      // state before the turn, so a turn that changed files makes the next
+      // turn's state differ and the full snapshot is sent again.
+      const turnGitSnapshot = repoFingerprintKey(beforeFp)
+      return {
+        stopReason: "end_turn",
+        finalText: cleanedAnswer,
+        ...(lastConversationId ? { conversationId: lastConversationId } : {}),
+        ...(turnGitSnapshot ? { gitSnapshot: { repoDir, fingerprint: turnGitSnapshot } } : {}),
+      }
+    },
+    // peekConversation reads which conversation a scope is currently bound to,
+    // without starting or driving anything: the conversation URL, or null when
+    // the scope has none, the state cannot be read, or the entry was saved for
+    // a different folder. prior is not needed here — the scope's own entry is
+    // the source.
+    async peekConversation({ scopeKey, cwd } = {}) {
+      const { attachFolder } = resolveGeminiFolder(cwd, defaultFolder)
+      return readScopeConversation(resolvedStateDir, scopeKey, attachFolder || null)
+    },
+    // resolveAttachFolder tells the harness which folder runTurn will attach
+    // for this cwd, so the bridge can place skill files where the agent can read
+    // them. It resolves the same way runTurn does and never touches the bridge.
+    resolveAttachFolder({ cwd } = {}) {
+      const { attachFolder } = resolveGeminiFolder(cwd, defaultFolder)
+      return attachFolder || ""
     },
     async getQuota() {
       const summary = await fetchQuotaRaw()
