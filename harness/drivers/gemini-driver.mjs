@@ -33,6 +33,29 @@ import {
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..")
 const DEFAULT_BRIDGE_DIR = path.join(REPO_ROOT, "components", "gemini-desktop-bridge", "plugins", "gemini-desktop-bridge")
 const TERMINAL_STATES = new Set(["completed", "failed", "cancelled", "detached"])
+// Exact card bodies (normalized) that mean Gemini asked to search device folders.
+// Whole-text equality only; a normal answer merely mentioning the phrase never matches.
+const FOLDER_SEARCH_PROMPTS = [
+  "Search Folders\nAllow Gemini to search file and folder names on your device to find relevant folders?",
+  "搜索文件夹\n要允许 Gemini 在你的设备上搜索文件和文件夹名称以查找相关文件夹吗？",
+]
+
+function normalizeCardText(text) {
+  if (typeof text !== "string") return null
+  let s = text.replace(/[\u200B\uFEFF\uFFFC]/g, "").replace(/\u00A0/g, " ")
+  s = s.replace(/\r\n/g, "\n").replace(/\r/g, "\n")
+  return s
+    .split("\n")
+    .map((line) => line.replace(/[ \t]+/g, " ").replace(/^[ \t]+|[ \t]+$/g, "").replace(/^#{1,6} ?/, ""))
+    .filter((line) => line.length > 0)
+    .join("\n")
+}
+
+export function isFolderSearchCardAnswer(answer) {
+  const normalized = normalizeCardText(answer)
+  if (normalized === null) return false
+  return FOLDER_SEARCH_PROMPTS.some((entry) => normalizeCardText(entry) === normalized)
+}
 const VALID_MODELS = new Set(["auto", "helium", "neon", "carbon"])
 const VALID_EFFORTS = new Set(["auto", "everyday", "deep", "complex"])
 const QUOTA_HINT_RE = /限额|上限|达到限制|用量已满|重置时间|每周限额|当前用量|quota|limit reached|usage limit|resets?\s+(?:at|in|on)|try again (?:at|in)/i
@@ -361,6 +384,9 @@ async function translateBridgeArgsToTool(args) {
   if (cmd === "stop") {
     return { name: "stop_job", arguments: { job_id: String(args[1] ?? "") } }
   }
+  if (cmd === "detach") {
+    return { name: "detach_job", arguments: { job_id: String(args[1] ?? "") } }
+  }
   if (cmd === "quota") {
     return { name: "get_quota", arguments: {} }
   }
@@ -579,6 +605,22 @@ export function createGeminiDriver({
       : (args, opts) => defaultRunBridge(bridgeDir, bridgeCmd, args, opts))
   const activeJobs = new Map()
 
+  // A folder-search permission card is never approved. Entries that see a live
+  // needs_confirmation job release local tracking first; terminal entries only log.
+  async function rejectFolderSearch(jobId, source, { detach }) {
+    let detachState = "skipped"
+    if (detach) {
+      try {
+        await callBridge(["detach", jobId], { timeoutMs: 45000 })
+        detachState = "ok"
+      } catch {
+        detachState = "failed"
+      }
+    }
+    log(`folder-search-permission job=${jobId} source=${source} detach=${detachState}`)
+    throw new Error(`Gemini Task ${jobId} requested folder-search permission; the harness does not approve it. Review the attached folder against the target path in the task.`)
+  }
+
   const fetchQuotaRaw = async () => {
     const res = await callBridge(["quota"], { timeoutMs: 30000 })
     return buildQuotaSummary(res, nowImpl())
@@ -643,13 +685,18 @@ export function createGeminiDriver({
     activeJobs.set(sessionId, jobId)
     let transientErrors = 0
     let pollCount = 0
+    let stateSource = "submit"
 
     try {
       if (signal?.aborted) {
         state = await callBridge(["stop", jobId], { timeoutMs: 60000 }).catch(() => ({ status: "cancelled" }))
+        stateSource = "poll"
       }
       while (!TERMINAL_STATES.has(state?.status)) {
         if (state?.status === "needs_confirmation") {
+          if (state?.reason === "folder_search_permission") {
+            await rejectFolderSearch(jobId, stateSource, { detach: true })
+          }
           throw new Error(
             `Gemini Task ${jobId} requires confirmation. Review the request in Gemini. ` +
             `For first-use onboarding only, run 'gemini-desktop.cmd confirm-task-onboarding ${jobId}'.`,
@@ -657,6 +704,7 @@ export function createGeminiDriver({
         }
         if (signal?.aborted) {
           state = await callBridge(["stop", jobId], { timeoutMs: 60000 }).catch(() => ({ status: "cancelled" }))
+          stateSource = "poll"
           if (TERMINAL_STATES.has(state?.status)) break
         }
         pollCount += 1
@@ -666,6 +714,7 @@ export function createGeminiDriver({
         await sleep(delay, signal)
         try {
           state = await callBridge(["get", jobId], { timeoutMs: 60000 })
+          stateSource = "poll"
           transientErrors = 0
         } catch (err) {
           transientErrors += 1
@@ -678,6 +727,9 @@ export function createGeminiDriver({
         return { stopReason: "cancelled", answer: "" }
       }
       if (state?.status !== "completed") {
+        if (state?.status === "detached" && state?.reason === "folder_search_permission") {
+          await rejectFolderSearch(jobId, "released", { detach: false })
+        }
         const detail = state?.quota_notice || state?.message || state?.reason || state?.status || "unknown"
         let parsed = parseGeminiQuotaNotice(String(detail))
         if (parsed && (parsed.resetUtc8 === "unknown" || parsed.window === "unknown")) {
@@ -708,6 +760,9 @@ export function createGeminiDriver({
       const answer = state.answer
       if (typeof answer !== "string" || !answer.trim()) {
         throw new Error("Gemini completed without a text answer.")
+      }
+      if (isFolderSearchCardAnswer(answer)) {
+        await rejectFolderSearch(jobId, "completed_fallback", { detach: false })
       }
       return { stopReason: "end_turn", answer }
     } finally {
@@ -751,19 +806,38 @@ export function createGeminiDriver({
     async setMode() {
       return {}
     },
-    async runTurn({ sessionId, session, prompt, cwd, scopeKey, signal, onChunk }) {
+    async runTurn({ sessionId, session, prompt, cwd, scopeKey, projectPaths = [], signal, onChunk }) {
       await guard.checkBeforeTurn()
       const { attachFolder, taskCwd } = resolveGeminiFolder(cwd, defaultFolder)
       const isDefaultRoot =
         defaultFolder &&
         attachFolder &&
         path.resolve(attachFolder).toLowerCase() === path.resolve(defaultFolder).toLowerCase()
-      const baseGuard = "Never run PowerShell, shell commands, tests, builds, or any other local execution. You may read and write files inside the attached folder only; executing commands is forbidden, and execution-dependent results must be reported as unverified."
+      const baseGuard = "Never run PowerShell, shell commands, tests, builds, or any other local execution. You may read and write files inside the attached folder only; executing commands is forbidden, and execution-dependent results must be reported as unverified. Do not search for files or folders on this device, do not connect additional folders, and do not request permission to do either. A path outside the attached folder is inaccessible: say so in your reply instead of searching for it."
       const folderHeader = isDefaultRoot
         ? ""
         : attachFolder
           ? `Use this local workspace folder for file operations: ${attachFolder}`
           : ""
+
+      // Only the driver knows the attached folder, so the out-of-scope check
+      // lives here. Sub-turns continue the same conversation and never repeat
+      // the notice; the baseGuard prohibition travels with every sub-turn.
+      const outsidePaths = []
+      if (attachFolder && Array.isArray(projectPaths)) {
+        for (const p of projectPaths) {
+          if (typeof p !== "string" || !p) continue
+          const rel = path.win32.relative(attachFolder.toLowerCase(), p.toLowerCase())
+          const inside = rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel) && !path.win32.isAbsolute(rel))
+          if (!inside) outsidePaths.push(p)
+        }
+      }
+      const scopeNotice = outsidePaths.length > 0
+        ? `The task below names local paths outside the attached folder. They cannot be accessed in this session: do not read, search for, or request access to them, and do not guess their contents. If they are needed, say so in your reply and list them.\n${outsidePaths.map((p) => `- ${p}`).join("\n")}`
+        : ""
+      if (scopeNotice) {
+        log(`folder-scope-mismatch attachFolder=${attachFolder} paths=${outsidePaths.join(";")}`)
+      }
 
       const assistCfg = getAssistConfig()
       const repoDir = assistCfg.enabled
@@ -772,7 +846,7 @@ export function createGeminiDriver({
 
       // Zero extra prompt lines or subprocesses for casual chat / non-git directories.
       if (!repoDir) {
-        const effectivePrompt = [baseGuard, folderHeader, prompt].filter(Boolean).join("\n\n")
+        const effectivePrompt = [baseGuard, folderHeader, scopeNotice, prompt].filter(Boolean).join("\n\n")
         const single = await executeSingleBridgeTurn({
           effectivePrompt,
           attachFolder,
@@ -803,7 +877,7 @@ export function createGeminiDriver({
         })
         : ""
 
-      let currentPrompt = [baseGuard, folderHeader, snapshotText, proxyGuide, prompt].filter(Boolean).join("\n\n")
+      let currentPrompt = [baseGuard, folderHeader, scopeNotice, snapshotText, proxyGuide, prompt].filter(Boolean).join("\n\n")
       let proxyRounds = 0
       let selfHealRounds = 0
       let proxyRanVerify = false

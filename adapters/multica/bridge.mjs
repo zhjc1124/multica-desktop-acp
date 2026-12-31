@@ -521,11 +521,80 @@ export function extractCleanAgentIdentity(cwd, cfg = EMPTY_BRIDGE_CONFIG) {
 }
 
 /**
+ * Extracts local Windows paths named after a "项目地址" label in the project
+ * description text that actually goes into the prompt. Only drive-letter
+ * (X:\ / X:/) and UNC (\\host\share\) paths are recognized; URLs, relative and
+ * POSIX paths are ignored. Returns at most 8 normalized, case-insensitively
+ * deduplicated paths in order of appearance. Unquoted paths containing spaces
+ * are truncated at the first whitespace, which can only over-report paths as
+ * outside the attached folder.
+ */
+const ADDRESS_OPEN_QUOTES = { '"': '"', "'": "'", "「": "」", "『": "』" }
+const ADDRESS_STOP_PUNCT = new Set("（）；，。：、！？“”《》【】")
+
+function normalizeAddressPath(raw) {
+  if (!raw) return ""
+  const p = path.win32.normalize(raw.replace(/\//g, "\\"))
+  const drive = /^([A-Za-z]):\\/.exec(p)
+  const isUnc = p.startsWith("\\\\")
+  if (!drive && !isUnc) return ""
+  let out = drive ? drive[1].toUpperCase() + p.slice(1) : p
+  const trimmed = out.replace(/\\+$/, "")
+  if (drive) {
+    out = /^[A-Z]:$/.test(trimmed) ? trimmed + "\\" : trimmed
+  } else {
+    // Keep the \\host\share\ root intact; strip trailing separators below it.
+    out = trimmed.split("\\").filter(Boolean).length <= 2 ? trimmed + "\\" : trimmed
+  }
+  const body = drive ? out.slice(2) : out
+  if (/[<>:"|?*\u0000-\u001f\u007f]/.test(body)) return ""
+  return out
+}
+
+export function extractProjectAddressPaths(text) {
+  if (typeof text !== "string" || !text.includes("项目地址")) return []
+  const out = []
+  const seen = new Set()
+  const labelRe = /项目地址/g
+  let m
+  while (out.length < 8 && (m = labelRe.exec(text)) !== null) {
+    let i = m.index + "项目地址".length
+    if (text[i] === ":" || text[i] === "：") i += 1
+    while (i < text.length && /\s/.test(text[i])) i += 1
+    let closeQuote = ""
+    if (ADDRESS_OPEN_QUOTES[text[i]]) {
+      closeQuote = ADDRESS_OPEN_QUOTES[text[i]]
+      i += 1
+    }
+    const rest = text.slice(i)
+    const isDrive = /^[A-Za-z]:[\\/]/.test(rest)
+    const isUnc = /^\\\\[^\\/:*?"<>|\s]+\\[^\\/:*?"<>|\s]+\\/.test(rest)
+    if (!isDrive && !isUnc) continue
+    let raw
+    if (closeQuote) {
+      const newlineAt = rest.search(/[\r\n]/)
+      const closeAt = rest.indexOf(closeQuote)
+      if (closeAt < 0 || (newlineAt >= 0 && newlineAt < closeAt)) continue
+      raw = rest.slice(0, closeAt)
+    } else {
+      let end = 0
+      while (end < rest.length && !/\s/.test(rest[end]) && !ADDRESS_STOP_PUNCT.has(rest[end])) end += 1
+      raw = rest.slice(0, end)
+    }
+    const normalized = normalizeAddressPath(raw)
+    if (!normalized || seen.has(normalized.toLowerCase())) continue
+    seen.add(normalized.toLowerCase())
+    out.push(normalized)
+  }
+  return out
+}
+
+/**
  * Extracts project context (`resources.json` + `AGENTS.md ## Project Context`),
  * workspace Git repositories (`## Repositories`), and embedded KB doc IDs.
  */
 export function extractProjectAndRepoContext(cwd, cfg = EMPTY_BRIDGE_CONFIG, driverName = "") {
-  const empty = { projectText: "", repoUrls: [], docIds: [], projectTitle: "" }
+  const empty = { projectText: "", repoUrls: [], docIds: [], projectTitle: "", projectPaths: [] }
   if (!cwd) return empty
 
   const docIds = []
@@ -574,16 +643,23 @@ export function extractProjectAndRepoContext(cwd, cfg = EMPTY_BRIDGE_CONFIG, dri
   }
 
   if (projectTitle) parts.push(`当前项目：${projectTitle}`)
+  // Address parsing uses exactly the cleaned text that goes into the prompt,
+  // never the raw description: platform boilerplate blocks are stripped first.
+  let addressSource = ""
   const cleanedDesc = stripPlatformNoise(rawProjectDesc)
   if (cleanedDesc) {
     parts.push(`项目说明：\n${cleanedDesc}`)
+    addressSource = cleanedDesc
   } else if (rawAgentsProject) {
     const cleanedAgentsProject = stripPlatformNoise(rawAgentsProject)
       .replace(/^The active project for this task is[^\n]*\n*/i, "")
       .replace(/^Project description[^\n]*\n*/i, "")
       .replace(/^This project has no resources attached yet\.?\s*$/gim, "")
       .trim()
-    if (cleanedAgentsProject) parts.push(`项目说明：\n${cleanedAgentsProject}`)
+    if (cleanedAgentsProject) {
+      parts.push(`项目说明：\n${cleanedAgentsProject}`)
+      addressSource = cleanedAgentsProject
+    }
   }
 
   if (resourceLines.length > 0) {
@@ -600,6 +676,7 @@ export function extractProjectAndRepoContext(cwd, cfg = EMPTY_BRIDGE_CONFIG, dri
     repoUrls: uniqueRepos,
     docIds: dedupe(docIds).filter((id) => !isBlockedDoc(id, "", cfg, driverName)),
     projectTitle,
+    projectPaths: extractProjectAddressPaths(addressSource),
   }
 }
 
@@ -1459,6 +1536,7 @@ export function createMulticaIssueBridge({
         issueId,
         parentCommentId: resolvedParentCommentId,
         prompt: prompt || cleanedTrigger || "请根据当前工作目录和任务上下文完成本轮任务。",
+        projectPaths: projectCtx.projectPaths ?? [],
         ...(failedDelegatedAgent ? { failedDelegatedAgent } : {}),
       }
     },

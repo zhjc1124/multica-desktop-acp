@@ -8,6 +8,7 @@ import tempfile
 import threading
 import time
 import unittest
+from contextlib import contextmanager
 from unittest.mock import patch
 
 
@@ -688,6 +689,364 @@ server.serve()
         self.bridge.save_scope_conversation(stale_scope, stale_url, folder=None, model="neon")
         self.bridge.clear_scope_conversation(stale_scope, expected_conversation=newer_url)
         self.assertEqual(self.bridge.load_scope_conversation(stale_scope), stale_url)
+
+
+class FolderSearchPermissionTests(unittest.TestCase):
+    """A folder-search card rendered as the reply body is a pending permission, never an answer."""
+    CARD = "### Search Folders\n\nAllow Gemini to search file and folder names on your device to find relevant folders?"
+    BODY_ZH = "要允许 Gemini 在你的设备上搜索文件和文件夹名称以查找相关文件夹吗？"
+    CARD_ZH = "### 搜索文件夹\n\n" + BODY_ZH
+    REASON = "folder_search_permission"
+    MESSAGE = ("Gemini is asking to search folders on this device. The harness does not approve this. "
+               "Release the job with detach.")
+    SCOPE = "agent-a:issue:folder0001"
+    NEXT_SCOPE = "agent-b:issue:folder0002"
+    URL = "https://gemini.google.com/app/folder00000001"
+    NEXT_URL = "https://gemini.google.com/app/folder00000002"
+
+    @staticmethod
+    def url(index):
+        return f"https://gemini.google.com/app/folder{index:012d}"
+
+    @classmethod
+    def setUpClass(cls):
+        sys.path.insert(0, str(PLUGIN))
+        cls.bridge = importlib.import_module("server")
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.state = Path(tmp.name) / "state"
+        self.state.mkdir()
+        for patcher in (patch.object(self.bridge, "STATE", self.state),
+                        patch.object(self.bridge, "desktop", side_effect=AssertionError("worker is not stubbed")),
+                        patch.object(self.bridge, "IsolatedDesktop", side_effect=AssertionError("no desktop access"))):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def worker(self, script):
+        """script maps a worker action to replies consumed in order; tests may append more replies."""
+        calls = []
+
+        def desktop(action, **arguments):
+            calls.append((action, dict(arguments)))
+            if action == "submit":
+                # The real worker checkpoints the previous view immediately before it clicks Send.
+                self.bridge.checkpoint_file(arguments["job_id"]).write_text(
+                    json.dumps({"previous": ""}), encoding="utf-8-sig")
+            replies = script.get(action)
+            if not replies:
+                raise AssertionError(f"unexpected worker action: {action}")
+            return dict(replies.pop(0))
+
+        patcher = patch.object(self.bridge, "desktop", desktop)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return calls
+
+    @staticmethod
+    def actions(calls):
+        return [action for action, _ in calls]
+
+    def card_blocker(self, scope=SCOPE):
+        """A running task whose next poll answers with the card: the reported path."""
+        script = {"submit": [{"status": "running", "conversation": self.URL}],
+                  "poll": [{"status": "completed", "answer": self.CARD, "conversation": self.URL}]}
+        calls = self.worker(script)
+        first = self.bridge.start("task", "locate a folder", scope=scope)
+        self.assertEqual(first["status"], "running")
+        result = self.bridge.get_job(first["job_id"])
+        self.assertEqual((result["status"], result["reason"]), ("needs_confirmation", self.REASON))
+        return first["job_id"], calls, script
+
+    def forbid_release_helpers(self):
+        """The queue fallback must not reach detach_job or stop_job: both take desktop_lock again."""
+        for name in ("detach_job", "stop_job"):
+            stub = patch.object(self.bridge, name, side_effect=AssertionError(f"{name} must not be reused"))
+            stub.start()
+            self.addCleanup(stub.stop)
+
+    def track_lock_depth(self):
+        real = self.bridge.desktop_lock
+        depth = {"now": 0, "max": 0}
+
+        @contextmanager
+        def tracked(timeout=30):
+            depth["now"] += 1
+            depth["max"] = max(depth["max"], depth["now"])
+            try:
+                with real(timeout):
+                    yield
+            finally:
+                depth["now"] -= 1
+
+        patcher = patch.object(self.bridge, "desktop_lock", tracked)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return depth
+
+    # ---- the card is recognized through each worker action
+    def test_card_on_submit_is_a_pending_permission_not_an_answer(self):
+        calls = self.worker({"submit": [{"status": "completed", "answer": self.CARD, "conversation": self.URL}]})
+        result = self.bridge.start("task", "locate a folder", scope=self.SCOPE)
+        self.assertEqual((result["status"], result["reason"], result["message"]),
+                         ("needs_confirmation", self.REASON, self.MESSAGE))
+        self.assertNotIn("answer", result)
+        # The conversation stays on the record and in the job_action result; the public view never has it.
+        self.assertEqual(self.bridge.read_job(result["job_id"])["conversation"], self.URL)
+        self.assertNotIn("conversation", result)
+        self.assertEqual(self.bridge.load_scope_conversation(self.SCOPE), "")
+        self.assertEqual(self.actions(calls), ["submit"])
+
+    def test_card_on_poll_keeps_the_running_phase_mapping(self):
+        script = {"submit": [{"status": "running", "conversation": self.URL}],
+                  "poll": [{"status": "completed", "answer": self.CARD, "conversation": self.URL}]}
+        calls = self.worker(script)
+        first = self.bridge.start("task", "locate a folder", scope=self.SCOPE)
+        written = json.loads(self.bridge.scope_map_file().read_text(encoding="utf-8"))[self.SCOPE]
+        result = self.bridge.get_job(first["job_id"])
+        self.assertEqual((result["status"], result["reason"]), ("needs_confirmation", self.REASON))
+        self.assertNotIn("answer", result)
+        self.assertEqual(json.loads(self.bridge.scope_map_file().read_text(encoding="utf-8"))[self.SCOPE], written)
+        self.assertEqual(self.actions(calls), ["submit", "poll"])
+
+    def test_card_on_stop_is_a_pending_permission_not_an_answer(self):
+        calls = self.worker({"submit": [{"status": "running", "conversation": self.URL}],
+                             "stop": [{"status": "completed", "answer": self.CARD, "conversation": self.URL}]})
+        first = self.bridge.start("task", "locate a folder", scope=self.SCOPE)
+        result = self.bridge.stop_job(first["job_id"])
+        self.assertEqual((result["status"], result["reason"]), ("needs_confirmation", self.REASON))
+        self.assertNotIn("answer", result)
+        self.assertEqual(self.actions(calls), ["submit", "stop"])
+
+    def test_job_action_returns_the_conversation_without_an_answer_on_a_hit(self):
+        self.worker({"submit": [{"status": "completed", "answer": self.CARD, "conversation": self.URL}]})
+        job = {"job_id": "gd-" + "e" * 32, "mode": "task", "prompt": "x", "status": "submitting"}
+        self.bridge.checkpoint_file(job["job_id"]).write_text(json.dumps({"previous": ""}), encoding="utf-8-sig")
+        result = self.bridge.job_action(job, "submit", mode="task", prompt="x")
+        self.assertEqual(result, {"status": "needs_confirmation", "reason": self.REASON,
+                                  "message": self.MESSAGE, "conversation": self.URL})
+
+    # ---- the existing guards win over the classification
+    def test_card_without_the_saved_conversation_keeps_tracking(self):
+        calls = self.worker({"submit": [{"status": "running", "conversation": self.URL}],
+                             "poll": [{"status": "completed", "answer": self.CARD},
+                                      {"status": "completed", "answer": "done", "conversation": self.URL}]})
+        first = self.bridge.start("task", "locate a folder", scope=self.SCOPE)
+        result = self.bridge.get_job(first["job_id"])
+        self.assertEqual(result["status"], "unavailable")
+        self.assertEqual(result["message"],
+                         "The last worker result omitted the saved conversation. Tracking retained.")
+        self.assertNotIn("reason", result)
+        stored = self.bridge.read_job(first["job_id"])
+        self.assertEqual((stored["status"], stored["conversation"]), ("unavailable", self.URL))
+        result = self.bridge.get_job(first["job_id"])
+        self.assertEqual(result["answer"], "done")
+
+    def test_card_with_an_unverified_conversation_keeps_tracking(self):
+        calls = self.worker({"submit": [{"status": "submission_unknown"}],
+                             "poll": [{"status": "completed", "answer": self.CARD}]})
+        first = self.bridge.start("task", "locate a folder")
+        result = self.bridge.get_job(first["job_id"])
+        self.assertEqual(result["status"], "unavailable")
+        self.assertEqual(result["message"],
+                         "Waiting for a distinct Gemini conversation. Poll the same job ID. Do not resend.")
+        self.assertNotIn("reason", result)
+        job = {"job_id": "gd-" + "d" * 32, "mode": "task", "prompt": "x", "status": "submission_unknown",
+               "unconfirmed_send": True}
+        with patch.object(self.bridge, "desktop", return_value={"status": "completed", "answer": self.CARD}):
+            with self.assertRaises(self.bridge.UnverifiedConversation) as caught:
+                self.bridge.job_action(job, "poll", prompt="x", mode="task", conversation="")
+        self.assertEqual(str(caught.exception), "The repeated prompt has no verified new address.")
+
+    # ---- everything that is not the card, and chat mode, are unchanged
+    def test_other_answers_and_chat_mode_are_unchanged(self):
+        answers = [self.CARD,
+                   "The Search Folders prompt appeared. I did not search the device.",
+                   f"```\n{self.CARD}\n```"]
+        # A conversation address may belong to one job only, so each submission gets its own.
+        self.worker({"submit": [{"status": "completed", "answer": answer, "conversation": self.url(10 + index)}
+                                for index, answer in enumerate(answers)]})
+        for answer in answers:
+            self.assertEqual(self.bridge.start("chat", "hello")["answer"], answer)
+        self.worker({"submit": [{"status": "completed", "answer": answer, "conversation": self.url(20 + index)}
+                                for index, answer in enumerate(answers[1:])]})
+        for answer in answers[1:]:
+            result = self.bridge.start("task", "describe " + answer[:12])
+            self.assertEqual((result["status"], result["answer"]), ("completed", answer))
+
+    def test_normalization_vectors_match_the_card_table(self):
+        """Same vector ids as the driver-side normalization test; whole-body equality only."""
+        body = "Allow Gemini to search file and folder names on your device to find relevant folders?"
+        card = "Search Folders\n" + body
+        zh_card = "搜索文件夹\n" + self.BODY_ZH
+        vectors = [
+            # V1–V5 hit.
+            ("V1", "### Search Folders\n\n" + body, True),
+            ("V2", "#### Search Folders  \r\nAllow Gemini to search file and folder\u00a0names on your device to find relevant folders?\r\n", True),
+            ("V3", card, True),
+            ("V4", "### Sea\u200brch Folders\n" + body + "\ufeff", True),
+            ("V5", "Search\tFolders\n \t\n" + body, True),
+            # N1–N9 miss.
+            ("N1", "前言\n" + card, False),
+            ("N2", card + "\nAllow once", False),
+            ("N3", "Search Folders\nAllow Gemini to scan your device for folders?", False),
+            ("N4", "I cannot use Search Folders on this device; the attached folder is the only scope.", False),
+            ("N5", "```\n" + card + "\n```", False),
+            ("N6", "> Search Folders\n> " + body, False),
+            ("N7-1", None, False),
+            ("N7-2", {"text": card}, False),
+            ("N8", "####### Search Folders\n" + body, False),
+            ("N9", "   \n\t", False),
+            # C1–C4, H1–H2 hit.
+            ("C1", self.CARD_ZH, True),
+            ("C2", "#### 搜索文件夹  \r\n要允许 Gemini\u00a0在你的设备上搜索文件和文件夹名称以查找相关文件夹吗？\r\n", True),
+            ("C3", zh_card, True),
+            ("C4", "搜索文件夹\t\n \t\n" + self.BODY_ZH + "\n   ", True),
+            ("H1", "###Search Folders\n" + body, True),
+            ("H2", "###搜索文件夹\n" + self.BODY_ZH, True),
+            # K1–K5 and the Chinese N1/N2/N5/N6 variants miss.
+            ("K1", "### 搜索文件夹\n\n要允许 Gemini 在你的设备上搜索文件和文件夹名称以查找相关文件夹？", False),
+            ("K2", "搜索文件夹\n是否允许 Gemini 在这台设备上搜索文件和文件夹名称？", False),
+            ("K3", "搜索文件夹", False),
+            ("K4", self.CARD_ZH + "\n允许", False),
+            ("K5", "任务已停止。我没有搜索设备文件夹，也没有批准「" + self.BODY_ZH + "」这个请求。", False),
+            ("N1-zh", "前言\n" + self.CARD_ZH, False),
+            ("N2-zh", self.CARD_ZH + "\n允许一次", False),
+            ("N5-zh", "```\n" + self.CARD_ZH + "\n```", False),
+            ("N6-zh", "> 搜索文件夹\n> " + self.BODY_ZH, False),
+        ]
+        for label, text, expected in vectors:
+            with self.subTest(vector=label):
+                self.assertEqual(self.bridge.is_folder_search_permission_text(text), expected)
+
+    def test_chinese_card_on_submit_is_a_pending_permission_not_an_answer(self):
+        near_miss = "### 搜索文件夹\n\n要允许 Gemini 在你的设备上搜索文件和文件夹名称以查找相关文件夹？"
+        self.worker({"submit": [
+            {"status": "completed", "answer": self.CARD_ZH, "conversation": self.url(30)},
+            {"status": "completed", "answer": near_miss, "conversation": self.url(31)},
+        ], "detach_job": [{"status": "detached"}]})
+        result = self.bridge.start("task", "locate a folder", scope=self.SCOPE)
+        self.assertEqual((result["status"], result["reason"], result["message"]),
+                         ("needs_confirmation", self.REASON, self.MESSAGE))
+        self.assertNotIn("answer", result)
+        self.assertEqual(self.bridge.read_job(result["job_id"])["conversation"], self.url(30))
+        self.assertNotIn("conversation", result)
+        self.assertEqual(self.bridge.load_scope_conversation(self.SCOPE), "")
+        # Release the pending card before the next submission; a near-miss body stays an ordinary answer.
+        self.bridge.detach_job(result["job_id"])
+        ordinary = self.bridge.start("task", "describe the folder")
+        self.assertEqual((ordinary["status"], ordinary["answer"]), ("completed", near_miss))
+
+    def test_onboarding_confirmation_without_a_reason_is_unchanged(self):
+        calls = self.worker({"submit": [{"status": "needs_confirmation"}],
+                             "confirm_task_onboarding": [{"status": "running"}]})
+        submitted = self.bridge.start("task", "sample task")
+        self.assertEqual(submitted["status"], "needs_confirmation")
+        self.assertNotIn("reason", submitted)
+        self.assertEqual(self.bridge.confirm_task_onboarding(submitted["job_id"])["status"], "running")
+        self.assertEqual(self.actions(calls), ["submit", "confirm_task_onboarding"])
+
+    def test_onboarding_confirmation_does_not_release_other_pending_jobs(self):
+        calls = self.worker({"submit": [{"status": "needs_confirmation"}], "poll": [{"status": "needs_confirmation"}]})
+        old = self.bridge.start("task", "old task")
+        queued = self.bridge.start("chat", "new question")
+        self.assertEqual((queued["status"], queued["waiting_for"]), ("queued", "needs_confirmation"))
+        self.assertEqual(self.bridge.read_job(old["job_id"])["status"], "needs_confirmation")
+        self.assertEqual(self.actions(calls), ["submit", "poll"])
+
+    # ---- onboarding confirmation never approves the card
+    def test_onboarding_confirmation_is_refused_for_the_card(self):
+        job_id, calls, _ = self.card_blocker()
+        with self.assertRaises(self.bridge.DesktopError) as caught:
+            self.bridge.confirm_task_onboarding(job_id)
+        self.assertEqual(str(caught.exception),
+                         "This job is waiting for a folder-search permission decision, not task onboarding. "
+                         "The harness does not approve it. Release the job with detach.")
+        self.assertEqual(self.bridge.read_job(job_id)["status"], "needs_confirmation")
+        reply = self.bridge.respond({"id": 1, "method": "tools/call", "params": {
+            "name": "confirm_task_onboarding", "arguments": {"job_id": job_id}}})
+        self.assertTrue(reply["result"]["isError"])
+        self.assertEqual(self.actions(calls), ["submit", "poll"])
+
+    # ---- the queue fallback
+    def test_queue_fallback_releases_the_card_without_retaking_the_desktop_lock(self):
+        job_id, calls, script = self.card_blocker()
+        self.forbid_release_helpers()
+        depth = self.track_lock_depth()
+        script["poll"].append({"status": "completed", "answer": self.CARD, "conversation": self.URL})
+        script["submit"].append({"status": "running", "conversation": self.NEXT_URL})
+        second = self.bridge.start("task", "next job", scope=self.NEXT_SCOPE)
+        self.assertEqual(second["status"], "running")
+        self.assertEqual(self.actions(calls), ["submit", "poll", "poll", "submit"])
+        self.assertEqual(depth["max"], 1)
+        stored = self.bridge.read_job(job_id)
+        self.assertEqual((stored["status"], stored["reason"]), ("detached", self.REASON))
+        self.assertNotIn("prompt", stored)
+        self.assertEqual(self.bridge.get_job(job_id)["status"], "detached")
+        self.assertEqual(self.bridge.load_scope_conversation(self.SCOPE), "")
+        self.assertEqual(self.bridge.active_job()["job_id"], second["job_id"])
+
+    def test_queue_fallback_also_releases_when_the_next_job_is_already_queued(self):
+        script = {"submit": [{"status": "running", "conversation": self.URL},
+                             {"status": "running", "conversation": self.NEXT_URL}],
+                  "poll": [{"status": "running", "conversation": self.URL},
+                           {"status": "completed", "answer": self.CARD, "conversation": self.URL}]}
+        calls = self.worker(script)
+        old = self.bridge.start("task", "locate a folder")
+        queued = self.bridge.start("task", "next job")
+        self.assertEqual((queued["status"], queued["waiting_for"]), ("queued", "running"))
+        self.assertEqual(self.bridge.get_job(queued["job_id"])["status"], "running")
+        self.assertEqual(self.actions(calls), ["submit", "poll", "poll", "submit"])
+        self.assertEqual(self.bridge.read_job(old["job_id"])["status"], "detached")
+
+    def test_queue_fallback_releases_a_card_without_a_scope(self):
+        script = {"submit": [{"status": "running", "conversation": self.URL},
+                             {"status": "running", "conversation": self.NEXT_URL}],
+                  "poll": [{"status": "completed", "answer": self.CARD, "conversation": self.URL}] * 2}
+        calls = self.worker(script)
+        old = self.bridge.start("task", "locate a folder")
+        self.assertEqual(self.bridge.get_job(old["job_id"])["status"], "needs_confirmation")
+        self.assertEqual(self.bridge.start("task", "next job")["status"], "running")
+        self.assertEqual(self.bridge.read_job(old["job_id"])["status"], "detached")
+        self.assertEqual(self.actions(calls), ["submit", "poll", "poll", "submit"])
+
+    def test_polling_the_card_itself_never_releases_it(self):
+        job_id, calls, script = self.card_blocker()
+        script["poll"].extend([{"status": "completed", "answer": self.CARD, "conversation": self.URL}] * 3)
+        for _ in range(3):
+            result = self.bridge.get_job(job_id)
+            self.assertEqual((result["status"], result["reason"]), ("needs_confirmation", self.REASON))
+        self.assertEqual(self.bridge.read_job(job_id)["status"], "needs_confirmation")
+        self.assertEqual(self.bridge.active_job()["job_id"], job_id)
+
+    # ---- releasing twice is harmless
+    def test_releasing_an_already_released_card_is_a_no_op(self):
+        job_id, _, _ = self.card_blocker()
+        self.bridge.detach_job(job_id)
+        self.assertEqual(self.bridge.detach_job(job_id)["status"], "detached")
+        self.assertEqual(self.bridge.stop_job(job_id)["status"], "detached")
+
+    # ---- a released card is not resumed in its conversation
+    def test_detach_clears_the_mapping_and_the_next_job_opens_a_new_conversation(self):
+        job_id, _, _ = self.card_blocker()
+        self.assertEqual(self.bridge.detach_job(job_id)["reason"], self.REASON)
+        self.assertEqual(self.bridge.load_scope_conversation(self.SCOPE), "")
+        calls = self.worker({"submit": [{"status": "running", "conversation": self.NEXT_URL}]})
+        following = self.bridge.start("task", "next job", scope=self.SCOPE)
+        self.assertEqual(following["status"], "running")
+        self.assertNotIn("continue_conversation", calls[0][1])
+        self.assertNotIn("continue_conversation", self.bridge.read_job(following["job_id"]))
+
+    def test_detach_keeps_a_mapping_that_points_to_another_conversation(self):
+        job_id, _, _ = self.card_blocker()
+        elsewhere = "https://gemini.google.com/app/folder00000009"
+        self.bridge.save_scope_conversation(self.SCOPE, elsewhere)
+        self.bridge.detach_job(job_id)
+        self.assertEqual(self.bridge.load_scope_conversation(self.SCOPE), elsewhere)
+        calls = self.worker({"submit": [{"status": "running", "conversation": self.NEXT_URL}]})
+        self.bridge.start("task", "next job", scope=self.SCOPE)
+        self.assertEqual(calls[0][1].get("continue_conversation"), elsewhere)
 
 
 if __name__ == "__main__":
