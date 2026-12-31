@@ -158,6 +158,7 @@ Keep each window's job ID. If the bridge returns `queued`, check `queue_position
 | `waiting_for: needs_confirmation` | The earlier request needs a decision in its own window. The bridge leaves it untouched. |
 | `failed` with `queue_expired` | The request spent 10 minutes waiting to be sent. The bridge discards its unsent prompt when it next checks the queue. |
 | `detached` with `no_conversation` | At least three checks spanning two minutes saw a chat with no address or response body. Tracking ended. The remote request may continue. |
+| `needs_confirmation` with `folder_search_permission` | Gemini asked to search folders on this device instead of answering. Nothing was delivered. Run `detach <job-id>` to release the job; `confirm-task-onboarding` does not approve it. |
 
 Use `stop` on a queued job to remove it before submission. Updating an existing installation? Start a fresh Codex conversation and check that `status` reports `version` **1.4.4**. Already-running MCP processes can retain older Python code.
 

@@ -1,12 +1,13 @@
 import test from "node:test"
 import assert from "node:assert/strict"
+import { execFileSync } from "node:child_process"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { EventEmitter } from "node:events"
 import { PassThrough } from "node:stream"
 import { createDesktopHarness, sanitizeDesktopPrompt, scrubMulticaEnv } from "../harness/desktop-harness.mjs"
-import { createGeminiDriver, parseGeminiQuotaNotice, formatQuotaTag, buildQuotaSummary, resolveGeminiFolder } from "../harness/drivers/gemini-driver.mjs"
+import { createGeminiDriver, parseGeminiQuotaNotice, formatQuotaTag, buildQuotaSummary, resolveGeminiFolder, isFolderSearchCardAnswer } from "../harness/drivers/gemini-driver.mjs"
 import {
   createDoubaoDriver,
   parseDoubaoErrorStatus,
@@ -26,6 +27,7 @@ import {
   detectMulticaTaskContext,
   parseIssueTriggerFromPrompt,
   extractMulticaReferences,
+  extractProjectAddressPaths,
   extractProjectAndRepoContext,
   extractReferencedSkills,
   stripPlatformNoise,
@@ -426,6 +428,9 @@ test("gemini driver attaches defaultFolder without leaking subfolder or ephemera
   assert.equal(capturedArgs[capturedArgs.indexOf("--scope") + 1], "a1:issue:01a2")
   assert.match(capturedPrompt, /Never run PowerShell/)
   assert.match(capturedPrompt, /inspect/)
+  assert.match(capturedPrompt, /Never run PowerShell, shell commands, tests, builds, or any other local execution\./)
+  assert.match(capturedPrompt, /You may read and write files inside the attached folder only/)
+  assert.match(capturedPrompt, /Do not search for files or folders on this device, do not connect additional folders, and do not request permission to do either\./)
 
   const ephRes = await driver.runTurn({
     sessionId: "s-eph",
@@ -439,6 +444,40 @@ test("gemini driver attaches defaultFolder without leaking subfolder or ephemera
   assert.match(capturedPrompt, /Never run PowerShell/)
   assert.match(capturedPrompt, /你是谁/)
 
+  const assistRepo = path.join(root, "assist-repo")
+  fs.mkdirSync(assistRepo, { recursive: true })
+  fs.writeFileSync(path.join(assistRepo, "README.md"), "# demo\n", "utf8")
+  const assistGit = (args) => execFileSync("git", ["-c", `safe.directory=${assistRepo.replace(/\\/g, "/")}`, ...args], { cwd: assistRepo, stdio: "ignore" })
+  execFileSync("git", ["init"], { cwd: assistRepo, stdio: "ignore" })
+  assistGit(["config", "user.name", "Test User"])
+  assistGit(["config", "user.email", "test@example.com"])
+  assistGit(["add", "."])
+  assistGit(["commit", "-m", "initial commit"])
+  let assistPrompt = ""
+  const assistDriver = createGeminiDriver({
+    defaultFolder: root,
+    pollIntervalMs: 5,
+    workDir: root,
+    assistConfig: { enabled: true, preSnapshot: false, commandProxy: false, postVerify: false },
+    runBridge: async (args) => {
+      if (args[0] === "task") {
+        assistPrompt = fs.readFileSync(args[args.indexOf("--prompt-file") + 1], "utf8")
+        return { job_id: "gd-assist-guard", status: "completed", answer: "ok" }
+      }
+      throw new Error(`unexpected: ${args.join(" ")}`)
+    },
+  })
+  const assistSession = await assistDriver.createSession()
+  const assistRes = await assistDriver.runTurn({
+    sessionId: "s-assist-guard",
+    session: assistSession,
+    prompt: "审查 README",
+    cwd: assistRepo,
+    signal: new AbortController().signal,
+  })
+  assert.equal(assistRes.finalText, "ok")
+  assert.match(assistPrompt, /Do not search for files or folders on this device, do not connect additional folders, and do not request permission to do either\./)
+
   const scrubbed = scrubMulticaEnv({
     PATH: "C:\\Windows",
     MULTICA_CLI_PATH: "C:\\multica.exe",
@@ -451,6 +490,444 @@ test("gemini driver attaches defaultFolder without leaking subfolder or ephemera
   assert.equal("MULTICA_CLI_PATH" in scrubbed, false)
   assert.equal("MULTICA_API_TOKEN" in scrubbed, false)
   assert.equal("multica_profile" in scrubbed, false)
+})
+
+test("extractProjectAddressPaths recognizes drive and UNC project address labels only", () => {
+  // A1–A19: 25 inputs. Synthetic paths only.
+  assert.deepEqual(extractProjectAddressPaths("项目地址：C:\\Users\\u\\Documents\\repo\\（说明）"), ["C:\\Users\\u\\Documents\\repo"]) // A1
+  assert.deepEqual(extractProjectAddressPaths("项目地址: C:/work/repo/ ，说明"), ["C:\\work\\repo"]) // A2
+  assert.deepEqual(extractProjectAddressPaths("项目地址：C:\\a\\b\n项目地址：d:/x/y"), ["C:\\a\\b", "D:\\x\\y"]) // A3
+  assert.deepEqual(extractProjectAddressPaths("项目地址：C:\\Work\\Repo\n项目地址：c:\\work\\repo\\"), ["C:\\Work\\Repo"]) // A4
+  assert.deepEqual(extractProjectAddressPaths("没有字段"), []) // A5-1
+  assert.deepEqual(extractProjectAddressPaths("项目地址："), []) // A5-2
+  assert.deepEqual(extractProjectAddressPaths("项目地址：https://example.com/repo"), []) // A5-3
+  assert.deepEqual(extractProjectAddressPaths("项目地址：repo\\sub"), []) // A5-4
+  assert.deepEqual(extractProjectAddressPaths("项目地址：\\\\server\\share\\repo（内网）"), ["\\\\server\\share\\repo"]) // A6
+  assert.deepEqual(extractProjectAddressPaths('项目地址："C:\\My Repo"'), ["C:\\My Repo"]) // A7
+  const tenLabels = Array.from({ length: 10 }, (_, i) => `项目地址：C:\\p${i}`).join("\n")
+  assert.deepEqual(extractProjectAddressPaths(tenLabels), Array.from({ length: 8 }, (_, i) => `C:\\p${i}`)) // A8
+  assert.deepEqual(extractProjectAddressPaths("项目地址 C:\\a\\b"), ["C:\\a\\b"]) // A9
+  assert.deepEqual(extractProjectAddressPaths("子项目地址：C:\\x"), ["C:\\x"]) // A10
+  assert.deepEqual(extractProjectAddressPaths("项目地址：c:\\work\\..\\repo\\."), ["C:\\repo"]) // A11
+  assert.deepEqual(extractProjectAddressPaths("项目地址：D:\\"), ["D:\\"]) // A12
+  assert.deepEqual(extractProjectAddressPaths("项目地址：C:\\bad<path?x"), []) // A13
+  assert.deepEqual(extractProjectAddressPaths(null), []) // A14
+  assert.deepEqual(extractProjectAddressPaths("项目地址：C:\\Program Files\\App"), ["C:\\Program"]) // A15 known limitation
+  assert.deepEqual(extractProjectAddressPaths("项目地址（本机）：C:\\x"), []) // A16
+  assert.deepEqual(extractProjectAddressPaths("项目地址：「D:\\My Repo」"), ["D:\\My Repo"]) // A17-1
+  assert.deepEqual(extractProjectAddressPaths("项目地址：'E:\\x y'"), ["E:\\x y"]) // A17-2
+  assert.deepEqual(extractProjectAddressPaths('项目地址："C:\\a b'), []) // A18
+  assert.deepEqual(extractProjectAddressPaths("项目地址：/home/u/repo"), []) // A19-1
+  assert.deepEqual(extractProjectAddressPaths("项目地址：host:/path"), []) // A19-2
+  assert.deepEqual(extractProjectAddressPaths("项目地址：git@h:g/r.git"), []) // A19-3
+})
+
+test("extractProjectAndRepoContext parses project addresses from the cleaned prompt text only", (t) => {
+  const writeResources = (dir, obj) => {
+    fs.mkdirSync(path.join(dir, ".multica", "project"), { recursive: true })
+    fs.writeFileSync(path.join(dir, ".multica", "project", "resources.json"), typeof obj === "string" ? obj : JSON.stringify(obj), "utf8")
+  }
+  const addr = "C:\\Users\\u\\Documents\\repo"
+
+  // W1: address only inside a stripped boilerplate block, no AGENTS.md.
+  const w1 = makeTempDir(t)
+  writeResources(w1, { project_description: `## On Behalf Of\n项目地址：${addr}\\（说明）` })
+  const w1Ctx = extractProjectAndRepoContext(w1)
+  assert.deepEqual(w1Ctx.projectPaths, [])
+  assert.equal(w1Ctx.projectText.includes("项目地址"), false)
+
+  // W2: address in the cleaned description.
+  const w2 = makeTempDir(t)
+  writeResources(w2, { project_description: `项目地址：${addr}\\（说明）` })
+  assert.deepEqual(extractProjectAndRepoContext(w2).projectPaths, [addr])
+
+  // W3: description missing, AGENTS.md Project Context carries the address.
+  const w3 = makeTempDir(t)
+  fs.writeFileSync(path.join(w3, "AGENTS.md"), `## Project Context\n项目地址：${addr}（说明）\n`, "utf8")
+  assert.deepEqual(extractProjectAndRepoContext(w3).projectPaths, [addr])
+
+  // W4: cleaned description wins over the AGENTS.md fallback.
+  const w4 = makeTempDir(t)
+  writeResources(w4, { project_description: "普通说明，不含地址字段" })
+  fs.writeFileSync(path.join(w4, "AGENTS.md"), `## Project Context\n项目地址：${addr}\n`, "utf8")
+  assert.deepEqual(extractProjectAndRepoContext(w4).projectPaths, [])
+
+  // W5: invalid resources.json is tolerated.
+  const w5 = makeTempDir(t)
+  writeResources(w5, "{invalid json")
+  assert.deepEqual(extractProjectAndRepoContext(w5).projectPaths, [])
+
+  // Empty return shape carries projectPaths too.
+  assert.deepEqual(extractProjectAndRepoContext("").projectPaths, [])
+})
+
+test("gemini driver annotates out-of-scope project paths in the first prompt only", async (t) => {
+  const root = makeTempDir(t)
+  const sub = path.join(root, "worktrees", "demo")
+  fs.mkdirSync(sub, { recursive: true })
+  const outside = "C:\\Elsewhere\\repo"
+  const noticeHead = "The task below names local paths outside the attached folder."
+
+  const capture = () => {
+    const state = { prompts: [], logs: [] }
+    state.driver = createGeminiDriver({
+      pollIntervalMs: 5,
+      workDir: root,
+      log: (m) => state.logs.push(m),
+      runBridge: async (args) => {
+        if (args[0] === "task") {
+          state.prompts.push(fs.readFileSync(args[args.indexOf("--prompt-file") + 1], "utf8"))
+          return { job_id: `gd-scope-${state.prompts.length}`, status: "completed", answer: "ok" }
+        }
+        throw new Error(`unexpected: ${args.join(" ")}`)
+      },
+    })
+    return state
+  }
+  const turn = (driver, extra = {}) => driver.runTurn({
+    sessionId: `s-scope-${Math.random()}`,
+    session: { model: "auto", effort: "auto" },
+    prompt: "任务正文标记",
+    cwd: sub,
+    signal: new AbortController().signal,
+    ...extra,
+  })
+
+  // Normal path: notice sits after the folder declaration and before the task body.
+  const normal = capture()
+  await turn(normal.driver, { projectPaths: [outside] })
+  const p = normal.prompts[0]
+  assert.match(p, /The task below names local paths outside the attached folder\. They cannot be accessed in this session: do not read, search for, or request access to them, and do not guess their contents\. If they are needed, say so in your reply and list them\./)
+  assert.match(p, /- C:\\Elsewhere\\repo/)
+  assert.ok(p.indexOf("Use this local workspace folder") < p.indexOf(noticeHead))
+  assert.ok(p.indexOf(noticeHead) < p.indexOf("任务正文标记"))
+  assert.ok(normal.logs.some((m) => m.includes(`folder-scope-mismatch attachFolder=${sub} paths=${outside}`)))
+
+  // Boundary 1: path inside the attached folder (case-insensitive) is not annotated.
+  const inside = capture()
+  await turn(inside.driver, { projectPaths: [sub.toLowerCase()] })
+  assert.equal(inside.prompts[0].includes(noticeHead), false)
+  assert.equal(inside.logs.some((m) => m.includes("folder-scope-mismatch")), false)
+
+  // Boundary 2: empty projectPaths (and non-string entries) are ignored.
+  const emptyPaths = capture()
+  await turn(emptyPaths.driver, { projectPaths: [] })
+  await turn(emptyPaths.driver, { projectPaths: [null, 42, ""] })
+  assert.equal(emptyPaths.prompts.every((x) => !x.includes(noticeHead)), true)
+  assert.equal(emptyPaths.logs.some((m) => m.includes("folder-scope-mismatch")), false)
+
+  // Boundary 3: no attached folder means no annotation and no log.
+  const noFolderLogs = []
+  const noFolder = createGeminiDriver({
+    pollIntervalMs: 5,
+    workDir: root,
+    log: (m) => noFolderLogs.push(m),
+    runBridge: async (args) => {
+      if (args[0] === "task") {
+        noFolderLogs.push(fs.readFileSync(args[args.indexOf("--prompt-file") + 1], "utf8"))
+        return { job_id: "gd-scope-nf", status: "completed", answer: "ok" }
+      }
+      throw new Error(`unexpected: ${args.join(" ")}`)
+    },
+  })
+  await noFolder.runTurn({ sessionId: "s-scope-nf", session: { model: "auto", effort: "auto" }, prompt: "任务正文标记", cwd: "", projectPaths: [outside], signal: new AbortController().signal })
+  assert.equal(noFolderLogs.some((m) => m.includes(noticeHead) || m.includes("folder-scope-mismatch")), false)
+
+  // Sub-turns never repeat the annotation (assist proxy loop).
+  const repo = path.join(root, "scope-repo")
+  fs.mkdirSync(path.join(repo, "src"), { recursive: true })
+  fs.writeFileSync(path.join(repo, "src", "a.js"), "export const token = 'ALPHA_42'\n", "utf8")
+  const git = (args) => execFileSync("git", ["-c", `safe.directory=${repo.replace(/\\/g, "/")}`, ...args], { cwd: repo, stdio: "ignore" })
+  execFileSync("git", ["init"], { cwd: repo, stdio: "ignore" })
+  git(["config", "user.name", "Test User"])
+  git(["config", "user.email", "test@example.com"])
+  git(["add", "."])
+  git(["commit", "-m", "initial commit"])
+  const assistPrompts = []
+  const assist = createGeminiDriver({
+    defaultFolder: root,
+    pollIntervalMs: 5,
+    workDir: root,
+    assistConfig: { enabled: true, preSnapshot: false, maxProxyRounds: 1, postVerify: false },
+    runBridge: async (args) => {
+      if (args[0] === "task") {
+        assistPrompts.push(fs.readFileSync(args[args.indexOf("--prompt-file") + 1], "utf8"))
+        if (assistPrompts.length === 1) {
+          return { job_id: "gd-scope-a1", status: "completed", answer: '我先搜索。\n[[HARNESS_EXEC]]\n{"requests":[{"action":"rg_search","query":"ALPHA_42","path":"src"}]}\n[[/HARNESS_EXEC]]' }
+        }
+        return { job_id: "gd-scope-a2", status: "completed", answer: "找到了。" }
+      }
+      throw new Error(`unexpected: ${args.join(" ")}`)
+    },
+  })
+  const assistSession = await assist.createSession()
+  await assist.runTurn({ sessionId: "s-scope-assist", session: assistSession, prompt: "查找 ALPHA_42", cwd: repo, projectPaths: [outside], signal: new AbortController().signal })
+  assert.equal(assistPrompts.length, 2)
+  assert.match(assistPrompts[0], /The task below names local paths outside the attached folder\./)
+  assert.equal(assistPrompts[1].includes(noticeHead), false)
+  assert.match(assistPrompts[1], /Do not search for files or folders on this device/)
+})
+
+test("harness passes projectPaths from issue bridge prepare to driver runTurn", async (t) => {
+  const dir = makeTempDir(t)
+  const runHarness = async (prepareResult) => {
+    const seen = []
+    const sent = []
+    const harness = createDesktopHarness({
+      send: (m) => sent.push(m),
+      issueBridge: { prepare: async () => prepareResult, deliver: async () => {} },
+      driver: {
+        name: "mock",
+        async createSession() { return { model: "auto", effort: "auto", configOptions: [] } },
+        async runTurn(args) {
+          seen.push(args.projectPaths)
+          return { stopReason: "end_turn", finalText: "ok" }
+        },
+      },
+    })
+    await harness.handleMessage({ id: 1, method: "session/new", params: { cwd: dir } })
+    const sessionId = sent[0].result.sessionId
+    await harness.handleMessage({ id: 2, method: "session/prompt", params: { sessionId, prompt: [{ type: "text", text: "task" }] } })
+    return seen
+  }
+  assert.deepEqual(await runHarness({ isIssue: true, issueId: "i1", prompt: "task", projectPaths: ["C:\\Outside\\repo"] }), [["C:\\Outside\\repo"]])
+  assert.deepEqual(await runHarness({ isIssue: true, issueId: "i1", prompt: "task" }), [[]])
+})
+
+test("folder-search card normalization matches only the exact card body", () => {
+  const body = "Allow Gemini to search file and folder names on your device to find relevant folders?"
+  const card = `Search Folders\n${body}`
+  // V1–V5 hit.
+  assert.equal(isFolderSearchCardAnswer(`### Search Folders\n\n${body}`), true) // V1 incident sample
+  assert.equal(isFolderSearchCardAnswer(`#### Search Folders  \r\nAllow Gemini to search file and folder\u00A0names on your device to find relevant folders?\r\n`), true) // V2
+  assert.equal(isFolderSearchCardAnswer(card), true) // V3
+  assert.equal(isFolderSearchCardAnswer(`### Sea\u200Brch Folders\n${body}\uFEFF`), true) // V4
+  assert.equal(isFolderSearchCardAnswer(`Search\tFolders\n \t\n${body}`), true) // V5
+  // N1–N9 miss.
+  assert.equal(isFolderSearchCardAnswer(`前言\n${card}`), false) // N1
+  assert.equal(isFolderSearchCardAnswer(`${card}\nAllow once`), false) // N2
+  assert.equal(isFolderSearchCardAnswer("Search Folders\nAllow Gemini to scan your device for folders?"), false) // N3
+  assert.equal(isFolderSearchCardAnswer("I cannot use Search Folders on this device; the attached folder is the only scope."), false) // N4
+  assert.equal(isFolderSearchCardAnswer(`\`\`\`\n${card}\n\`\`\``), false) // N5
+  assert.equal(isFolderSearchCardAnswer(`> Search Folders\n> ${body}`), false) // N6
+  assert.equal(isFolderSearchCardAnswer(null), false) // N7-1
+  assert.equal(isFolderSearchCardAnswer({ text: card }), false) // N7-2
+  assert.equal(isFolderSearchCardAnswer(`####### Search Folders\n${body}`), false) // N8
+  assert.equal(isFolderSearchCardAnswer("   \n\t"), false) // N9
+  // Chinese card table entry; same vector ids on the Python side.
+  const zhBody = "要允许 Gemini 在你的设备上搜索文件和文件夹名称以查找相关文件夹吗？"
+  const zhCard = `搜索文件夹\n${zhBody}`
+  const zhRaw = `### 搜索文件夹\n\n${zhBody}`
+  // C1–C4, H1–H2 hit.
+  assert.equal(isFolderSearchCardAnswer(zhRaw), true) // C1 captured card sample
+  assert.equal(isFolderSearchCardAnswer(`#### 搜索文件夹  \r\n要允许 Gemini\u00A0在你的设备上搜索文件和文件夹名称以查找相关文件夹吗？\r\n`), true) // C2
+  assert.equal(isFolderSearchCardAnswer(zhCard), true) // C3
+  assert.equal(isFolderSearchCardAnswer(`搜索文件夹\t\n \t\n${zhBody}\n   `), true) // C4
+  assert.equal(isFolderSearchCardAnswer(`###Search Folders\n${body}`), true) // H1 heading without a space
+  assert.equal(isFolderSearchCardAnswer(`###搜索文件夹\n${zhBody}`), true) // H2 heading without a space
+  // K1–K5 and the Chinese N1/N2/N5/N6 variants miss.
+  assert.equal(isFolderSearchCardAnswer("### 搜索文件夹\n\n要允许 Gemini 在你的设备上搜索文件和文件夹名称以查找相关文件夹？"), false) // K1 missing final particle
+  assert.equal(isFolderSearchCardAnswer("搜索文件夹\n是否允许 Gemini 在这台设备上搜索文件和文件夹名称？"), false) // K2 different wording
+  assert.equal(isFolderSearchCardAnswer("搜索文件夹"), false) // K3 title only
+  assert.equal(isFolderSearchCardAnswer(`${zhRaw}\n允许`), false) // K4 extra button line
+  assert.equal(isFolderSearchCardAnswer(`任务已停止。我没有搜索设备文件夹，也没有批准「${zhBody}」这个请求。`), false) // K5 long answer quoting the sentence
+  assert.equal(isFolderSearchCardAnswer(`前言\n${zhRaw}`), false) // N1-zh
+  assert.equal(isFolderSearchCardAnswer(`${zhRaw}\n允许一次`), false) // N2-zh
+  assert.equal(isFolderSearchCardAnswer(`\`\`\`\n${zhRaw}\n\`\`\``), false) // N5-zh
+  assert.equal(isFolderSearchCardAnswer(`> 搜索文件夹\n> ${zhBody}`), false) // N6-zh
+})
+
+test("gemini driver rejects folder-search permission at all four entries and releases live jobs", async (t) => {
+  const dir = makeTempDir(t)
+  const cardAnswer = "### Search Folders\n\nAllow Gemini to search file and folder names on your device to find relevant folders?"
+  const fixed = (jobId) => `Gemini Task ${jobId} requested folder-search permission; the harness does not approve it. Review the attached folder against the target path in the task.`
+
+  const scenario = async (responders, { signal } = {}) => {
+    const calls = []
+    const logs = []
+    const driver = createGeminiDriver({
+      pollIntervalMs: 5,
+      workDir: dir,
+      log: (m) => logs.push(m),
+      runBridge: async (args, opts) => {
+        calls.push({ args, opts })
+        const r = responders[args[0]]
+        if (typeof r === "function") return r(args, opts)
+        if (r) return r
+        throw new Error(`unexpected bridge call: ${args.join(" ")}`)
+      },
+    })
+    const session = await driver.createSession()
+    let error = null
+    let result = null
+    try {
+      result = await driver.runTurn({ sessionId: `s-fs-${calls.length}-${Math.random()}`, session, prompt: "task", cwd: dir, signal: signal ?? new AbortController().signal })
+    } catch (err) {
+      error = err
+    }
+    return { error, result, calls, logs }
+  }
+  const detached = { status: "detached" }
+
+  // Entry 1: submit returns needs_confirmation with the reason; detach before throw.
+  const e1 = await scenario({
+    task: { job_id: "gd-fs1", status: "needs_confirmation", reason: "folder_search_permission" },
+    detach: detached,
+  })
+  assert.equal(e1.error?.message, fixed("gd-fs1"))
+  assert.deepEqual(e1.calls.map((c) => c.args[0]), ["task", "detach"])
+  assert.equal(e1.calls[1].args[1], "gd-fs1")
+  assert.equal(e1.calls[1].opts.timeoutMs, 45000)
+  assert.ok(e1.logs.some((m) => m.includes("folder-search-permission job=gd-fs1 source=submit detach=ok")))
+
+  // Entry 2: get returns the same state.
+  const e2 = await scenario({
+    task: { job_id: "gd-fs2", status: "running" },
+    get: { job_id: "gd-fs2", status: "needs_confirmation", reason: "folder_search_permission" },
+    detach: detached,
+  })
+  assert.equal(e2.error?.message, fixed("gd-fs2"))
+  assert.ok(e2.logs.some((m) => m.includes("folder-search-permission job=gd-fs2 source=poll detach=ok")))
+
+  // Entry 2 via stop on cancellation.
+  const controller = new AbortController()
+  let getCalls = 0
+  const e2stop = await scenario({
+    task: { job_id: "gd-fs3", status: "running" },
+    get: () => {
+      getCalls += 1
+      if (getCalls === 1) {
+        controller.abort()
+        return { job_id: "gd-fs3", status: "running" }
+      }
+      return { job_id: "gd-fs3", status: "needs_confirmation", reason: "folder_search_permission" }
+    },
+    stop: { job_id: "gd-fs3", status: "needs_confirmation", reason: "folder_search_permission" },
+    detach: detached,
+  }, { signal: controller.signal })
+  assert.equal(e2stop.error?.message, fixed("gd-fs3"))
+  assert.ok(e2stop.logs.some((m) => m.includes("folder-search-permission job=gd-fs3 source=poll detach=ok")))
+
+  // Entry 3: terminal completed whose answer is the card (old bridge process). No detach.
+  const e3 = await scenario({ task: { job_id: "gd-fs4", status: "completed", answer: cardAnswer } })
+  assert.equal(e3.error?.message, fixed("gd-fs4"))
+  assert.deepEqual(e3.calls.map((c) => c.args[0]), ["task"])
+  assert.ok(e3.logs.some((m) => m.includes("folder-search-permission job=gd-fs4 source=completed_fallback detach=skipped")))
+
+  // Entry 4: terminal detached with the reason (released by bridge or someone else). No detach.
+  const e4 = await scenario({
+    task: { job_id: "gd-fs5", status: "running" },
+    get: { job_id: "gd-fs5", status: "detached", reason: "folder_search_permission" },
+  })
+  assert.equal(e4.error?.message, fixed("gd-fs5"))
+  assert.deepEqual(e4.calls.map((c) => c.args[0]), ["task", "get"])
+  assert.ok(e4.logs.some((m) => m.includes("folder-search-permission job=gd-fs5 source=released detach=skipped")))
+
+  // Boundary 1: needs_confirmation without the reason keeps the onboarding guidance, no detach.
+  const b1 = await scenario({ task: { job_id: "gd-fs6", status: "needs_confirmation" } })
+  assert.match(b1.error?.message ?? "", /requires confirmation/)
+  assert.match(b1.error?.message ?? "", /confirm-task-onboarding gd-fs6/)
+  assert.deepEqual(b1.calls.map((c) => c.args[0]), ["task"])
+
+  // Boundary 2: detach failure still rejects with the fixed message.
+  const b2 = await scenario({
+    task: { job_id: "gd-fs7", status: "needs_confirmation", reason: "folder_search_permission" },
+    detach: () => { throw new Error("detach exploded") },
+  })
+  assert.equal(b2.error?.message, fixed("gd-fs7"))
+  assert.ok(b2.logs.some((m) => m.includes("folder-search-permission job=gd-fs7 source=submit detach=failed")))
+
+  // A normal completed answer mentioning the phrase passes through untouched.
+  const ok = await scenario({ task: { job_id: "gd-fs8", status: "completed", answer: "The Search Folders card did not appear; I only used the attached folder." } })
+  assert.equal(ok.error, null)
+  assert.equal(ok.result.finalText, "The Search Folders card did not appear; I only used the attached folder.")
+  assert.equal(ok.logs.some((m) => m.includes("folder-search-permission")), false)
+})
+
+test("harness surfaces folder-search rejection as JSON-RPC -32000 without delivering a comment", async (t) => {
+  const dir = makeTempDir(t)
+  const sent = []
+  const logs = []
+  const delivered = []
+  const driver = createGeminiDriver({
+    pollIntervalMs: 5,
+    workDir: dir,
+    runBridge: async (args) => {
+      if (args[0] === "task") {
+        return { job_id: "gd-fs-h", status: "completed", answer: "### Search Folders\n\nAllow Gemini to search file and folder names on your device to find relevant folders?" }
+      }
+      throw new Error(`unexpected bridge call: ${args.join(" ")}`)
+    },
+  })
+  const harness = createDesktopHarness({
+    send: (m) => sent.push(m),
+    log: (m) => logs.push(m),
+    issueBridge: {
+      prepare: async () => ({ isIssue: true, issueId: "i-fs", prompt: "task" }),
+      deliver: async (args) => delivered.push(args),
+    },
+    driver,
+  })
+  await harness.handleMessage({ id: 1, method: "session/new", params: { cwd: dir } })
+  const sessionId = sent[0].result.sessionId
+  await harness.handleMessage({ id: 2, method: "session/prompt", params: { sessionId, prompt: [{ type: "text", text: "task" }] } })
+  const err = sent.find((m) => m.id === 2)?.error
+  assert.equal(err?.code, -32000)
+  assert.equal(err?.message, "Gemini Task gd-fs-h requested folder-search permission; the harness does not approve it. Review the attached folder against the target path in the task.")
+  assert.equal(delivered.length, 0)
+  assert.ok(logs.some((m) => m.includes("task error") && m.includes("requested folder-search permission")))
+})
+
+test("gemini driver persistent bridge translates detach and rejects the folder-search card", async (t) => {
+  const dir = makeTempDir(t)
+  const calls = []
+  const makeChild = () => {
+    const child = new EventEmitter()
+    child.stdin = new PassThrough()
+    child.stdout = new PassThrough()
+    child.stderr = new PassThrough()
+    child.exitCode = null
+    child.kill = () => { child.exitCode = 0; child.emit("exit", 0) }
+    child.stdin.on("end", () => { if (child.exitCode === null) { child.exitCode = 0; child.emit("exit", 0) } })
+    child.stdin.on("data", (buf) => {
+      for (const line of buf.toString().split(/\r?\n/).filter(Boolean)) {
+        const msg = JSON.parse(line)
+        if (msg.method === "initialize") {
+          child.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-11-25" } }) + "\n")
+        } else if (msg.method === "tools/call") {
+          const { name, arguments: args } = msg.params
+          calls.push({ name, args })
+          let payload
+          if (name === "start_task") {
+            payload = { job_id: "gd-fs-p", status: "needs_confirmation", reason: "folder_search_permission" }
+          } else if (name === "detach_job") {
+            payload = { job_id: args.job_id, status: "detached" }
+          }
+          child.stdout.write(JSON.stringify({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: { content: [{ type: "text", text: JSON.stringify(payload) }], isError: false },
+          }) + "\n")
+        }
+      }
+    })
+    return child
+  }
+  const driver = createGeminiDriver({
+    bridgeDir: dir,
+    workDir: dir,
+    pollIntervalMs: 5,
+    persistentBridge: true,
+    spawnImpl: () => makeChild(),
+  })
+  const session = await driver.createSession()
+  await assert.rejects(
+    driver.runTurn({ sessionId: "s-fs-p", session, prompt: "task", cwd: dir, signal: new AbortController().signal }),
+    (err) => err.message === "Gemini Task gd-fs-p requested folder-search permission; the harness does not approve it. Review the attached folder against the target path in the task.",
+  )
+  const detachCall = calls.find((c) => c.name === "detach_job")
+  assert.equal(detachCall?.args?.job_id, "gd-fs-p")
+  await driver.close()
 })
 
 test("doubao driver scrubs MULTICA_CLI_PATH and MULTICA_API_TOKEN from child env", async () => {
@@ -774,6 +1251,7 @@ test("external bridge config loads from JSON and issue mode injects project/repo
 
   const prep = await bridge.prepare({ cwd: dir, rawPrompt: "开始执行" })
   assert.equal(prep.isIssue, true)
+  assert.deepEqual(prep.projectPaths, [])
   assert.equal(fetchedDocIds.includes(sshDocId), true)
   assert.equal(fetchedDocIds.includes(specDocId), true)
   assert.equal(fetchedDocIds.includes(storageDocId), true)

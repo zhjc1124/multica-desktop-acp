@@ -631,6 +631,45 @@ ACTION_STATES = {
     "confirm_task_onboarding": {"running", "error"},
 }
 
+FOLDER_SEARCH_REASON = "folder_search_permission"
+FOLDER_SEARCH_MESSAGE = ("Gemini is asking to search folders on this device. The harness does not "
+                         "approve this. Release the job with detach.")
+FOLDER_SEARCH_ONBOARDING_REFUSAL = ("This job is waiting for a folder-search permission decision, not task "
+                                    "onboarding. The harness does not approve it. Release the job with detach.")
+# The permission card can be rendered as the reply body. Compare the whole body after
+# dropping heading levels, blank lines and layout whitespace.
+FOLDER_SEARCH_PROMPTS = (
+    "Search Folders\nAllow Gemini to search file and folder names on your device to find relevant folders?",
+    "搜索文件夹\n要允许 Gemini 在你的设备上搜索文件和文件夹名称以查找相关文件夹吗？",
+)
+_INVISIBLE = dict.fromkeys(map(ord, "\u200b\ufeff\ufffc"))
+
+
+def normalize_prompt_text(value):
+    if not isinstance(value, str):
+        return ""
+    lines = []
+    for line in (value.translate(_INVISIBLE).replace("\u00a0", " ")
+                 .replace("\r\n", "\n").replace("\r", "\n").split("\n")):
+        line = re.sub(r"[ \t]+", " ", line).strip(" \t")
+        line = re.sub(r"^#{1,6} ?", "", line)
+        if line:
+            lines.append(line)
+    return "\n".join(lines)
+
+
+def is_folder_search_permission_text(value):
+    normalized = normalize_prompt_text(value)
+    return bool(normalized) and any(normalize_prompt_text(entry) == normalized
+                                    for entry in FOLDER_SEARCH_PROMPTS)
+
+
+def folder_search_reply(job, status, reply):
+    """True when a Task worker reports a finished turn whose body is the folder-search card."""
+    answer = reply.get("answer")
+    return (status == "completed" and job["mode"] == "task" and isinstance(answer, str)
+            and is_folder_search_permission_text(answer))
+
 
 class UnverifiedConversation(DesktopError):
     pass
@@ -683,6 +722,8 @@ def job_action(job, action, **arguments):
     if not isinstance(status, str) or status not in ACTION_STATES[action]:
         raise DesktopError(f"Unexpected worker response during {action}. Keep the original job ID.")
     result = {"status": status}
+    # Only a marker: every guard below still sees the worker's raw status.
+    card = folder_search_reply(job, status, reply)
     if (action == "submit" and job.get("requested_model")
             and status in ("running", "completed", "needs_confirmation")
             and reply.get("selected_model") != job["requested_model"]):
@@ -704,7 +745,7 @@ def job_action(job, action, **arguments):
             raise UnverifiedConversation("The repeated prompt has no verified new address.")
     if address and status in {"running", "completed", "needs_confirmation", "cancelled", "cancellation_pending"}:
         result["conversation"] = address
-        if job.get("scope") and status in {"running", "completed"}:
+        if job.get("scope") and status in {"running", "completed"} and not card:
             save_scope_conversation(
                 job["scope"],
                 address,
@@ -715,7 +756,13 @@ def job_action(job, action, **arguments):
         answer = reply.get("answer")
         if not isinstance(answer, str) or not answer.strip():
             raise DesktopError("Worker reported completion without an answer. Tracking retained.")
-        result["answer"] = answer
+        if card:
+            # The guards above have accepted this completion. It is a permission request,
+            # so nothing is delivered and the job waits like any other pending decision.
+            result.update(status="needs_confirmation", reason=FOLDER_SEARCH_REASON,
+                          message=FOLDER_SEARCH_MESSAGE)
+        else:
+            result["answer"] = answer
     if status == "running" and reply.get("awaiting_conversation") is True:
         result["awaiting_conversation"] = True
     return result
@@ -837,6 +884,22 @@ def start(mode, prompt, model=None, reasoning_effort=None, *, folder=None, scope
     return get_job(job_id)
 
 
+def release_folder_search(job):
+    """Release a job that asked for folder-search permission. Call only from advance().
+
+    advance() already holds desktop_lock. detach_job() and stop_job() take that lock again,
+    and a second lock on the same byte from this process only ends in DesktopBusy.
+    """
+    job.update(status="detached",
+               message="Local tracking released. The original Gemini request may still execute.")
+    job.pop("prompt", None)
+    if job.get("scope"):
+        clear_scope_conversation(job["scope"], job.get("continue_conversation") or job.get("conversation") or None)
+    with queue_lock():
+        save_job(job)
+    return job
+
+
 def advance(job_id):
     """Under desktop_lock, refresh at most one running job and submit at most one."""
     with queue_lock():
@@ -845,8 +908,16 @@ def advance(job_id):
     if active:
         # Also recovers 'submitting' after a process exit by polling, never replaying.
         active = refresh(active)
-        if active["job_id"] == job_id or active["status"] not in TERMINAL:
+        if active["job_id"] == job_id:
             return
+        if active["status"] not in TERMINAL:
+            # Only the folder-search card is released here. The caller that hit it
+            # rejects the turn, and nothing else can clear it. Any other pending
+            # decision still belongs to its own window and keeps the queue waiting.
+            if not (active["status"] == "needs_confirmation"
+                    and active.get("reason") == FOLDER_SEARCH_REASON):
+                return
+            release_folder_search(active)
     with queue_lock():
         waiting = waiting_jobs()
         if not waiting or active_job() or read_job(job_id)["status"] != "queued":
@@ -955,6 +1026,8 @@ def confirm_task_onboarding(job_id):
         job = read_job(job_id)
         if job["mode"] != "task" or job["status"] != "needs_confirmation":
             raise DesktopError("This job is not waiting for task onboarding confirmation.")
+        if job.get("reason") == FOLDER_SEARCH_REASON:
+            raise DesktopError(FOLDER_SEARCH_ONBOARDING_REFUSAL)
         result = job_action(job, "confirm_task_onboarding", prompt=job["prompt"])
         if result["status"] != "running":
             raise DesktopError(result.get("message", "The exact task onboarding dialog was not confirmed."))

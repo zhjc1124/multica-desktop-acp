@@ -494,6 +494,7 @@ export function createDesktopHarness({
                 prompt: effectivePrompt,
                 cwd: session.cwd,
                 scopeKey,
+                projectPaths: issueCtx?.projectPaths ?? [],
                 signal: turnSignal,
                 onChunk: (chunk) => delivery.onChunk(chunk),
               }),
