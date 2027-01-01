@@ -22,6 +22,8 @@ foreach ($statement in $ast.EndBlock.Statements) {
         . ([scriptblock]::Create($statement.Extent.Text))
     }
 }
+# Script-level default that the extracted poll budget reads (set at the top of desktop.ps1).
+$script:jobViewTimeoutSeconds = 6
 
 function New-TestNode($type, $class, $name, $children = @()) {
     $node = [pscustomobject]@{ Current = @{ControlType=$type; ClassName=$class; Name=$name; IsEnabled=$true}; Children=$children }
@@ -604,4 +606,234 @@ if (!$active.has_input_control -or !$active.busy) {
 $empty = Get-WindowSummary @()
 if ($empty.node_count -ne 0 -or $empty.conversation_documents -ne 0 -or $empty.has_input_control -or $empty.busy) {
     throw 'An empty tree gave a positive summary.'
+}
+
+# Parallel turns in one window: while another conversation is generating, the
+# worker switches back to a job's own conversation, retries a failed switch once,
+# and never resends into a saved conversation until that target is ready.
+foreach ($statement in $ast.EndBlock.Statements) {
+    if ($statement -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+        $statement.Name -in @('Get-JobView', 'Get-Conversation', 'Find-ConversationLink', 'Open-SavedConversation', 'Get-ReuseBlocker', 'Get-QueryCount', 'Submit-Prompt')) {
+        . ([scriptblock]::Create($statement.Extent.Text))
+    }
+}
+function Start-Sleep { param($Seconds, $Milliseconds) [Threading.Thread]::Sleep(1) }
+$script:jobViewTimeoutSeconds = 6
+function New-ComposerNode([string]$className = 'ql-editor ql-blank', [string]$value = '') {
+    $node = New-TestNode $types::Edit $className ''
+    $valuePattern = [pscustomobject]@{ Current = @{ Value = $value } }
+    $node | Add-Member -MemberType ScriptMethod -Name TryGetCurrentPattern -Value {
+        param($pattern, [ref]$resolved)
+        $resolved.Value = $valuePattern; return $true
+    }.GetNewClosure()
+    return $node
+}
+function New-LinkNode([string]$url) {
+    $node = New-TestNode $types::Hyperlink '' ''
+    $valuePattern = [pscustomobject]@{ Current = @{ Value = $url } }
+    $node | Add-Member -MemberType ScriptMethod -Name TryGetCurrentPattern -Value {
+        param($pattern, [ref]$resolved)
+        $resolved.Value = $valuePattern; return $true
+    }.GetNewClosure()
+    return $node
+}
+function New-SidebarButton([string]$name) {
+    $node = New-TestNode $types::Button '' $name
+    $state = [pscustomobject]@{ Current = @{ ExpandCollapseState = [System.Windows.Automation.ExpandCollapseState]::Collapsed } }
+    $state | Add-Member -MemberType ScriptMethod -Name Expand -Value { $script:sidebarActions.Add('Expand') }
+    $state | Add-Member -MemberType ScriptMethod -Name Collapse -Value { $script:sidebarActions.Add('Collapse') }
+    $node | Add-Member -MemberType ScriptMethod -Name TryGetCurrentPattern -Value {
+        param($pattern, [ref]$resolved)
+        $resolved.Value = $state; return $true
+    }.GetNewClosure()
+    return $node
+}
+$ownUrl = 'https://gemini.google.com/app/own'
+$otherUrl = 'https://gemini.google.com/app/other'
+$stopButton = New-TestNode $types::Button '' 'Stop response'
+
+# a. Reuse conditions are judged on the target conversation only.
+$ownIdle = @((New-ValueDocument $ownUrl), (New-ComposerNode)) + $query
+if ((Get-ReuseBlocker $ownIdle $ownUrl '') -cne '') { throw 'A ready conversation was reported blocked.' }
+if ((Get-ReuseBlocker @((New-ValueDocument $otherUrl), (New-ComposerNode)) $ownUrl '') -notlike '*address*') {
+    throw 'A different visible conversation was accepted for reuse.'
+}
+if ((Get-ReuseBlocker ($ownIdle + @($stopButton)) $ownUrl '') -notlike '*still generating*') {
+    throw 'A generating target conversation was accepted for reuse.'
+}
+if ((Get-ReuseBlocker @((New-ValueDocument $ownUrl), (New-ComposerNode 'ql-editor' 'draft')) $ownUrl '') -notlike '*draft*') {
+    throw 'An unsent draft in the target conversation was ignored.'
+}
+if ((Get-ReuseBlocker ($ownIdle + @((New-TestNode $types::Button '' 'Allow once'))) $ownUrl '') -notlike '*confirmation card*') {
+    throw 'A pending confirmation card in the target conversation was ignored.'
+}
+if ((Get-ReuseBlocker $ownIdle $ownUrl 'C:\work\demo') -notlike '*folder*') {
+    throw 'A missing folder attachment was ignored.'
+}
+
+# b. Open-SavedConversation switches while the visible conversation generates,
+#    but not past a draft or a confirmation card.
+$script:invoked = [System.Collections.Generic.List[object]]::new()
+$script:sidebarActions = [System.Collections.Generic.List[string]]::new()
+function Invoke-Control($control) { $script:invoked.Add($control) }
+$sidebarLink = New-LinkNode $ownUrl
+$openButton = New-SidebarButton 'Open sidebar'
+$generatingOther = @((New-ValueDocument $otherUrl), (New-ComposerNode), $stopButton)
+$script:afterExpand = $generatingOther + @($sidebarLink)
+function Get-Nodes { return $script:afterExpand }
+if (!(Open-SavedConversation @($openButton) $ownUrl)) { throw 'Sidebar switch was refused while another conversation generated.' }
+if ($script:invoked.Count -ne 1 -or $script:invoked[0] -ne $sidebarLink -or 'Expand' -notin $script:sidebarActions) {
+    throw 'The saved conversation link was not opened from the sidebar.'
+}
+$script:invoked.Clear()
+$script:afterExpand = @((New-ValueDocument $otherUrl), (New-ComposerNode 'ql-editor' 'draft'), $stopButton, $sidebarLink)
+if (Open-SavedConversation @($openButton) $ownUrl) { throw 'A draft was abandoned by the sidebar switch.' }
+$script:afterExpand = $generatingOther + @($sidebarLink, (New-TestNode $types::Button '' 'Allow once'))
+if (Open-SavedConversation @($openButton) $ownUrl) { throw 'A confirmation card was abandoned by the sidebar switch.' }
+if ($script:invoked.Count -ne 0) { throw 'A blocked sidebar switch still clicked a link.' }
+
+# c. Get-JobView switches back to the job's conversation while another one generates.
+$script:navigations = 0
+$script:navigated = $false
+function Open-SavedConversation($nodes, [string]$url) { $script:navigations++; $script:navigated = $true; return $true }
+function Get-Nodes { if ($script:navigated) { return $ownIdle } else { return $generatingOther } }
+function Get-Response { return '' }
+$view = Get-JobView $prompt 'task' $ownUrl $generatingOther
+if ($view.status -ne 'running' -or $view.conversation -cne $ownUrl -or $script:navigations -ne 1) {
+    throw "Polling did not switch back to its own conversation while another one generated (navigations=$script:navigations)."
+}
+
+# d. A failed switch is retried once and then succeeds.
+$script:navigations = 0
+$script:navigated = $false
+function Open-SavedConversation($nodes, [string]$url) {
+    $script:navigations++
+    if ($script:navigations -lt 2) { return $false }
+    $script:navigated = $true
+    return $true
+}
+$view = Get-JobView $prompt 'task' $ownUrl $generatingOther
+if ($view.status -ne 'running' -or $view.conversation -cne $ownUrl -or $script:navigations -ne 2) {
+    throw "A failed switch was not retried exactly once (navigations=$script:navigations)."
+}
+
+# e. Two failed switches retain tracking once the poll budget runs out.
+$script:jobViewTimeoutSeconds = 0.6
+$script:navigations = 0
+$script:navigated = $false
+function Open-SavedConversation($nodes, [string]$url) { $script:navigations++; return $false }
+$view = Get-JobView $prompt 'task' $ownUrl $generatingOther
+$script:jobViewTimeoutSeconds = 6
+$switchMessage = "The job's conversation could not be opened yet. Tracking is retained. Poll the same job ID."
+if ($view.status -ne 'unavailable' -or $view.reason -ne 'conversation_switch_failed' -or
+    $view.message -cne $switchMessage -or $script:navigations -ne 2) {
+    throw "A failed switch did not retain tracking ($($view | ConvertTo-Json -Compress); navigations=$script:navigations)."
+}
+
+# f. Submit-Prompt keeps the prompt instead of starting a new conversation when
+#    the saved conversation is still generating after the switch.
+$script:navigations = 0
+function Open-SavedConversation($nodes, [string]$url) { $script:navigations++; return $true }
+function Wait-AuthSettled($nodes, $maxAttempts = 20, $sleepMs = 500, [switch]$RequireComposer) { return $nodes }
+function Find-ModelSelector($nodes) { return $null }
+$targetBusy = @((New-ValueDocument $ownUrl), (New-ComposerNode), $stopButton)
+function Get-Nodes { return $targetBusy }
+$result = Submit-Prompt $prompt 'task' '' '' $ownUrl '' $generatingOther
+if ($result.status -ne 'unavailable' -or $result.reason -ne 'conversation_unavailable' -or $result.message -notlike '*still generating*') {
+    throw "A busy saved conversation did not report why the prompt was withheld ($($result | ConvertTo-Json -Compress))."
+}
+if ($script:navigations -ne 1) { throw "The saved conversation was not opened before judging reuse (navigations=$script:navigations)." }
+
+# g. Once the target conversation is ready the prompt continues down the reuse path.
+function Get-Nodes { return $ownIdle }
+$reachedComposer = $false
+try {
+    [void](Submit-Prompt $prompt 'task' '' '' $ownUrl '' $generatingOther)
+} catch {
+    $reachedComposer = $_.Exception.Message -like 'Could not write prompt into Gemini composer*'
+    if (!$reachedComposer) { throw "Unexpected reuse-path failure: $($_.Exception.Message)" }
+}
+if (!$reachedComposer) { throw 'A ready saved conversation did not reach the composer on the reuse path.' }
+
+# h. An unbound job keeps the original release behavior when its prompt is not visible.
+$script:jobViewTimeoutSeconds = 0
+$script:navigations = 0
+$unboundView = Get-JobView $prompt 'task' '' $generatingOther
+if ($unboundView.status -ne 'detached' -or $unboundView.reason -ne 'session_changed' -or $script:navigations -ne 0) {
+    throw "An unbound job changed its release behavior ($($unboundView | ConvertTo-Json -Compress))."
+}
+
+# i. A matching address with mismatched content is not mislabeled as a failed switch.
+$ownWithoutQuery = @((New-ValueDocument $ownUrl), (New-ComposerNode))
+$mismatchView = Get-JobView $prompt 'task' $ownUrl $ownWithoutQuery
+$script:jobViewTimeoutSeconds = 6
+if ($mismatchView.status -ne 'detached' -or $mismatchView.reason -ne 'session_changed' -or $script:navigations -ne 0) {
+    throw "Content mismatch in the job's own conversation was misclassified ($($mismatchView | ConvertTo-Json -Compress))."
+}
+
+# j. Sign-in failures remain unavailable without a conversation-switch reason.
+$loginView = Get-JobView $prompt 'task' $ownUrl @($loginBtn)
+if ($loginView.status -ne 'unavailable' -or $loginView.ContainsKey('reason') -or
+    $loginView.message -cne 'Gemini sign-in is unavailable. Tracking is retained.') {
+    throw "Sign-in failure was conflated with a conversation switch ($($loginView | ConvertTo-Json -Compress))."
+}
+
+# k. Stop converts a failed switch to the original terminal result without clicking Stop.
+function Get-JobView { return @{status='unavailable'; reason='conversation_switch_failed'; message=$switchMessage} }
+$script:invoked.Clear()
+$stopView = Stop-JobView $prompt 'task' $ownUrl
+$sessionChangedMessage = 'The previous Gemini conversation could not be verified after retrying. Local tracking was released. The original request may still execute in Gemini.'
+if ($stopView.status -ne 'detached' -or $stopView.reason -ne 'session_changed' -or
+    $stopView.message -cne $sessionChangedMessage -or $script:invoked.Count -ne 0) {
+    throw "Stop did not preserve its original release behavior ($($stopView | ConvertTo-Json -Compress); clicks=$($script:invoked.Count))."
+}
+
+# l. Confirmation cards belong only to the conversation in which they are visible.
+foreach ($statement in $ast.EndBlock.Statements) {
+    if ($statement -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $statement.Name -eq 'Get-JobView') {
+        . ([scriptblock]::Create($statement.Extent.Text))
+    }
+}
+$script:navigations = 0
+function Open-SavedConversation($nodes, [string]$url) { $script:navigations++; return $true }
+$cardNode = New-TestNode $types::Button '' 'Allow once'
+$otherWithCard = @((New-ValueDocument $otherUrl), (New-ComposerNode), $cardNode)
+$otherCardMessage = 'Gemini is awaiting confirmation in another conversation. This job is still tracked. Handle the confirmation in the Gemini desktop app, then poll the same job ID.'
+$cardView = Get-JobView $prompt 'task' $ownUrl $otherWithCard
+if ($cardView.status -ne 'unavailable' -or $cardView.reason -ne 'confirmation_in_other_conversation' -or
+    $cardView.message -cne $otherCardMessage -or $cardView.ContainsKey('conversation') -or
+    $cardView.ContainsKey('answer') -or $script:navigations -ne 0) {
+    throw "Another conversation's confirmation card was attributed incorrectly ($($cardView | ConvertTo-Json -Compress))."
+}
+
+$ownWithCard = @((New-ValueDocument $ownUrl), (New-ComposerNode), $cardNode)
+$confirmationMessage = 'Gemini is awaiting confirmation. Review the request in the Gemini desktop app.'
+$ownCardView = Get-JobView $prompt 'task' $ownUrl $ownWithCard
+if ($ownCardView.status -ne 'needs_confirmation' -or $ownCardView.message -cne $confirmationMessage -or $script:navigations -ne 0) {
+    throw "A job's own confirmation card was not preserved ($($ownCardView | ConvertTo-Json -Compress))."
+}
+
+$unboundCardView = Get-JobView $prompt 'task' '' $otherWithCard
+if ($unboundCardView.status -ne 'needs_confirmation' -or $script:navigations -ne 0) {
+    throw "An unbound job changed its confirmation behavior ($($unboundCardView | ConvertTo-Json -Compress))."
+}
+
+$unknownCardView = Get-JobView $prompt 'task' $ownUrl @((New-ComposerNode), $cardNode)
+if ($unknownCardView.status -ne 'needs_confirmation' -or $script:navigations -ne 0) {
+    throw "An unreadable conversation address changed confirmation ownership ($($unknownCardView | ConvertTo-Json -Compress))."
+}
+
+function Get-JobView { return @{status='unavailable'; reason='confirmation_in_other_conversation'; message=$otherCardMessage} }
+$script:invoked.Clear()
+$otherCardStop = Stop-JobView $prompt 'task' $ownUrl
+$otherCardStopMessage = 'Stop was not clicked. Another conversation is awaiting confirmation in Gemini. Local tracking was released; the original request may still execute in Gemini.'
+if ($otherCardStop.status -ne 'detached' -or $otherCardStop.reason -ne 'confirmation_in_other_conversation' -or
+    $otherCardStop.message -cne $otherCardStopMessage -or $script:invoked.Count -ne 0) {
+    throw "Stop did not release tracking for another conversation's card ($($otherCardStop | ConvertTo-Json -Compress); clicks=$($script:invoked.Count))."
+}
+
+function Get-JobView { return @{status='needs_confirmation'; message=$confirmationMessage} }
+$ownCardStop = Stop-JobView $prompt 'task' $ownUrl
+if ($ownCardStop.status -ne 'needs_confirmation' -or $ownCardStop.message -cne $confirmationMessage -or $script:invoked.Count -ne 0) {
+    throw "Stop changed the job's own confirmation result ($($ownCardStop | ConvertTo-Json -Compress); clicks=$($script:invoked.Count))."
 }

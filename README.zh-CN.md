@@ -77,7 +77,7 @@ flowchart TD
   - **前置 Git 快照**：命中本地 Git 仓库时自动预取分支、HEAD、`git status`、近期 log、`git diff`（洁净审查单自动附 `git show HEAD`）。
   - **白名单命令代理（`[[HARNESS_EXEC]]`）**：支持 `git_status`、`git_diff`、`git_show`、`git_log`、`rg_search`、`list_files`、`run_verify`（严禁任意 shell，最多 3 轮，回复前自动剥离协议标签）。
   - **后置校验与自动自修闭环**：仅当本轮实际改动了文件时触发 `git diff --stat` 与自动识别/配置的本地测试；失败自动回喂同一 `scopeKey` 会话自修（最多 2 轮），并在最终回复附带 `[Harness 本地校验回执]`。
-- **并行回合**：不支持。桥接只驱动一个窗口、一次一个回合；下方注册示例中的 runtime concurrency 保持为 1。
+- **并行回合**：不同工作的回合可以同时运行，各自使用独立会话。启动时加 `--concurrency N`（1 到 4 的整数）；桥接最多同时运行 4 个回合。`--concurrency 1` 回到一次一个回合。
 - **能力边界**：仅限本地文件读写与上述 Harness 白名单代理（请勿将需要 SSH、远端门禁或 Git 推送/提 MR 的任务派给 Gemini Desktop）。
 
 ## 环境要求
@@ -111,10 +111,11 @@ flowchart TD
    # N = 启动命令里 --concurrency 的值（默认 4；2..4 时不同工作的回合可同时运行）
    & $multicaCli --profile <your-profile> runtime concurrency <doubao-runtime-id> 4
 
-   # Gemini Desktop（Win32 隔离桌面；一次一个回合）
+   # Gemini Desktop（Win32 隔离桌面；同时回合数随 --concurrency）
    & $multicaCli --profile <your-profile> runtime profile create --protocol-family hermes --command-name gemini-acp --display-name "Gemini Desktop" --description "Gemini Desktop via multica-desktop-acp"
    & $multicaCli --profile <your-profile> runtime profile set-path <gemini-profile-id> --path "$repoRoot\scripts\gemini-acp.cmd"
-   & $multicaCli --profile <your-profile> runtime concurrency <gemini-runtime-id> 1
+   # N = 启动命令里 --concurrency 的值（默认 4；2..4 时不同工作的回合可同时运行）
+   & $multicaCli --profile <your-profile> runtime concurrency <gemini-runtime-id> 4
    ```
 
 3. **纯净 ACP v1 模式（不启用 Multica 适配层，实验性/未实测）**：

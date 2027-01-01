@@ -77,7 +77,7 @@ The Multica-specific protocol logic is cleanly isolated in `adapters/multica/` s
   - **Pre-turn Git snapshot**: when a local Git repo is resolved, automatically injects branch, HEAD, `git status`, recent log, and `git diff` (plus `git show HEAD` for clean review turns).
   - **Whitelisted command proxy (`[[HARNESS_EXEC]]`)**: supports `git_status`, `git_diff`, `git_show`, `git_log`, `rg_search`, `list_files`, and `run_verify` (no arbitrary shell; up to 3 rounds; protocol tags are stripped before delivery).
   - **Post-turn verification & auto self-heal**: only when files were actually modified during the turn, runs `git diff --stat` plus auto-detected/configured local tests, feeds failures back to the same `scopeKey` session (up to 2 rounds), and appends a factual `[Harness 本地校验回执]` footer.
-- **Parallel turns**: not supported. The bridge drives one window and runs one turn at a time. Keep the runtime concurrency setting in the registration below at 1.
+- **Parallel turns**: turns of different works can run at the same time, each in its own conversation. Start the runtime with `--concurrency N` (an integer from 1 to 4); the bridge runs at most 4 turns at once. `--concurrency 1` returns to one turn at a time.
 - **Capability boundary**: limited to local file read/write and the Harness whitelisted proxy above (do not route SSH, remote gates, or Git push/MR creation tasks to Gemini Desktop).
 
 ## Requirements
@@ -111,10 +111,11 @@ The Multica-specific protocol logic is cleanly isolated in `adapters/multica/` s
    # N = the --concurrency value of the launch command (default 4; 2..4 runs turns of different works at once)
    & $multicaCli --profile <your-profile> runtime concurrency <doubao-runtime-id> 4
 
-   # Gemini Desktop (isolated Win32 desktop; one turn at a time)
+   # Gemini Desktop (isolated Win32 desktop; turns at once follow --concurrency)
    & $multicaCli --profile <your-profile> runtime profile create --protocol-family hermes --command-name gemini-acp --display-name "Gemini Desktop" --description "Gemini Desktop via multica-desktop-acp"
    & $multicaCli --profile <your-profile> runtime profile set-path <gemini-profile-id> --path "$repoRoot\scripts\gemini-acp.cmd"
-   & $multicaCli --profile <your-profile> runtime concurrency <gemini-runtime-id> 1
+   # N = the --concurrency value of the launch command (default 4; 2..4 runs turns of different works at once)
+   & $multicaCli --profile <your-profile> runtime concurrency <gemini-runtime-id> 4
    ```
 
 3. **Pure ACP v1 mode (without Multica adapter, experimental/untested)**:

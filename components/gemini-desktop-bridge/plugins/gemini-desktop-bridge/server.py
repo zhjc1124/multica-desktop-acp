@@ -38,6 +38,21 @@ _PERSISTENT_WORKER_LOCK = threading.Lock()
 QUEUE_TTL = 600
 EMPTY_CHAT_TIMEOUT = 120
 IDENTITY_GRACE = 15
+MAX_RUNNING_DEFAULT = 1
+MAX_RUNNING_LIMIT = 4
+# A new turn can stay without a conversation address while Gemini opens it. Polling
+# another job in that window would switch the visible conversation away from it.
+BIND_TIMEOUT = 60
+CONTINUE_RETRIES = 3
+# A poll that could not switch the visible conversation back to this job's own one keeps
+# the job tracked. Only a run of hits that also spans the grace period releases it.
+SWITCH_FAILED_REASON = "conversation_switch_failed"
+SWITCH_FAILED_CHECKS = 3
+SWITCH_FAILED_GRACE = 30
+# A confirmation card that belongs to another conversation is not this job's decision. The
+# result is kept like any other, never counted and never released by time; it only holds
+# new turns back, because sending would be refused while the card is visible.
+CARD_WAIT_REASON = "confirmation_in_other_conversation"
 
 
 class DesktopError(RuntimeError):
@@ -54,6 +69,20 @@ class InvalidRecord(DesktopError):
 
 class StateWriteError(DesktopError):
     pass
+
+
+def parse_max_running(raw):
+    """The capacity switch: how many jobs may run at once, an integer 1..4."""
+    if raw is None or raw == "":
+        return MAX_RUNNING_DEFAULT
+    if not re.fullmatch(r"[0-9]+", raw) or not 1 <= int(raw) <= MAX_RUNNING_LIMIT:
+        raise DesktopError("Invalid argument: GEMINI_BRIDGE_MAX_RUNNING must be an integer 1..4, "
+                           f"received {raw}")
+    return int(raw)
+
+
+def max_running():
+    return parse_max_running(os.environ.get("GEMINI_BRIDGE_MAX_RUNNING"))
 
 
 def gemini_executable():
@@ -359,7 +388,8 @@ def load_record(path, job_id, pending=False):
                 or not isinstance(job["folder"], str) or not Path(job["folder"]).is_absolute()))
             or not isinstance(job.get("conversation", ""), str)
             or any(type(job.get(key, 0)) is not int for key in
-                   ("empty_since_ns", "empty_checks", "identity_since_ns", "identity_checks"))
+                   ("empty_since_ns", "empty_checks", "identity_since_ns", "identity_checks",
+                    "switch_fail_since_ns", "switch_fail_checks", "continue_retries"))
             or (job["status"] == "queued") != pending
             or (pending and type(job.get("queued_ns")) is not int)
             or (job["status"] not in TERMINAL and
@@ -405,7 +435,7 @@ def address_key(address):
 def scan_jobs():
     """Skip only unchanged terminal files. The index never holds prompts or replies."""
     if not STATE.is_dir():
-        return None, {}
+        return [], {}
     index = STATE / "history-index.json"
     try:
         cached = json.loads(index.read_bytes())
@@ -414,7 +444,7 @@ def scan_jobs():
     except (OSError, ValueError, RecursionError):
         cached = {}
     history = {}
-    active = None
+    outstanding = []
     # Windows supplies size and timestamps with the directory listing.
     with os.scandir(STATE) as entries:
         for entry in entries:
@@ -433,8 +463,7 @@ def scan_jobs():
                 except InvalidRecord:
                     continue
                 if job["status"] not in TERMINAL:
-                    if active is None:
-                        active = job
+                    outstanding.append(job)
                     continue
                 history[key] = [*signature, address_key(job.get("conversation"))]
     if history != cached:
@@ -445,11 +474,20 @@ def scan_jobs():
             os.replace(temp, index)
         except OSError:
             pass
-    return active, history
+    outstanding.sort(key=lambda item: (item["queued_ns"] if type(item.get("queued_ns")) is int else 0,
+                                       item["job_id"]))
+    return outstanding, history
+
+
+def outstanding_jobs():
+    """Every job that is not finished yet, oldest first. Call under queue_lock."""
+    return scan_jobs()[0]
 
 
 def active_job():
-    return scan_jobs()[0]
+    """The first unfinished job. Call under queue_lock."""
+    jobs = scan_jobs()[0]
+    return jobs[0] if jobs else None
 
 
 def scope_map_file():
@@ -571,6 +609,67 @@ def waiting_jobs():
     return sorted(waiting, key=lambda item: (item["queued_ns"], item["job_id"]))
 
 
+def normalized_folder(folder):
+    """Compare folders by their canonical form; a job without one never shares a turn."""
+    if not folder or not isinstance(folder, str):
+        return ""
+    return os.path.normcase(os.path.abspath(folder))
+
+
+def blocking_job(job, running):
+    """The running job that holds this queued job back: a pending decision, a confirmation
+    card that belongs to another conversation, the same scope or another folder. None means
+    only the capacity keeps it waiting."""
+    for other in running:
+        if other["status"] == "needs_confirmation":
+            return other
+        if other["status"] == "unavailable" and other.get("reason") == CARD_WAIT_REASON:
+            return other
+    scope = job.get("scope")
+    folder = normalized_folder(job.get("folder"))
+    for other in running:
+        if scope and other.get("scope") == scope:
+            return other
+        if normalized_folder(other.get("folder")) != folder:
+            return other
+    return None
+
+
+def first_submittable(waiting, running, capacity):
+    """The first queued job that may be sent now. Call under queue_lock."""
+    if len(running) >= capacity:
+        return None
+    for job in waiting:
+        if blocking_job(job, running) is None:
+            return job
+    return None
+
+
+def refresh_stamp(job):
+    stamp = job.get("last_refresh_ns")
+    return stamp if type(stamp) is int else 0
+
+
+def unbound_task_expired(job):
+    """A task whose conversation address never appeared. Call under queue_lock."""
+    submitted = job.get("submitted_ns")
+    return (job["mode"] == "task" and job["status"] == "running" and not job.get("conversation")
+            and type(submitted) is int and time.time_ns() - submitted >= BIND_TIMEOUT * 10**9)
+
+
+def release_unbound(job):
+    """Stop tracking a task that never reported an address; Gemini may still answer it."""
+    job.update(status="detached", reason="no_conversation",
+               message="No conversation address appeared for this task. Tracking released. "
+                       "Gemini may still process the original request. Do not resend it automatically.")
+    job.pop("prompt", None)
+    if job.get("scope"):
+        clear_scope_conversation(job["scope"], job.get("continue_conversation") or job.get("conversation") or None)
+    with queue_lock():
+        save_job(job)
+    return job
+
+
 def public_job(job):
     fields = ("job_id", "status", "mode", "reason", "message", "requested_model", "selected_model", "folder", "quota_notice")
     if job["status"] == "completed":
@@ -585,13 +684,18 @@ def snapshot(job_id):
     """Report only the caller's job. Never expose the answer or title of the blocker."""
     with queue_lock():
         waiting = waiting_jobs()
-        job = public_job(read_job(job_id))
+        record = read_job(job_id)
+        job = public_job(record)
         if job["status"] == "queued":
             job["queue_position"] = [j["job_id"] for j in waiting].index(job_id) + 1
-            active = active_job()
-            if active:
-                job["waiting_for"] = active["status"]
-            job["message"] = "Waiting for Gemini. Poll this job ID with get_job in a few seconds. Do not resubmit."
+            running = outstanding_jobs()
+            capacity = max_running()
+            blocker = running[0] if capacity == 1 and running else blocking_job(record, running)
+            if blocker:
+                job["waiting_for"] = blocker["status"]
+            job["message"] = ("Waiting for a free turn. Poll this job ID with get_job in a few seconds. Do not resubmit."
+                              if capacity > 1 and blocker is None and len(running) >= capacity
+                              else "Waiting for Gemini. Poll this job ID with get_job in a few seconds. Do not resubmit.")
         elif job["status"] == "submitting":
             job["message"] = "Submission in progress. Poll this job ID with get_job. Do not resubmit."
         return job
@@ -601,6 +705,28 @@ def release_changed_session(observed):
     if observed["status"] == "session_changed":
         return {"status": "detached", "reason": "session_changed",
                 "message": "The previous Gemini conversation could not be recovered. Local tracking was automatically released; the original request may still execute in Gemini."}
+    return observed
+
+
+def track_switch_failure(job, observed):
+    """Keep a job tracked while its polls cannot switch back to its own conversation.
+
+    A hit is a poll that reported the dedicated reason. Only a run of hits that also spans
+    the grace period releases the job, the same way a changed session does. Any other poll
+    result restarts the count, and a poll that never happened leaves it alone.
+    """
+    if observed.get("status") != "unavailable" or observed.get("reason") != SWITCH_FAILED_REASON:
+        job.pop("switch_fail_checks", None)
+        job.pop("switch_fail_since_ns", None)
+        return observed
+    now = time.time_ns()
+    since = job.setdefault("switch_fail_since_ns", now)
+    job["switch_fail_checks"] = job.get("switch_fail_checks", 0) + 1
+    if (job["switch_fail_checks"] >= SWITCH_FAILED_CHECKS
+            and now - since >= SWITCH_FAILED_GRACE * 10**9):
+        job.pop("switch_fail_checks", None)
+        job.pop("switch_fail_since_ns", None)
+        return release_changed_session({"status": "session_changed"})
     return observed
 
 
@@ -625,7 +751,7 @@ def check_chat_progress(job, observed):
 
 POLL_STATES = {"running", "completed", "needs_confirmation", "unavailable", "session_changed", "detached", "error"}
 ACTION_STATES = {
-    "submit": {"running", "completed", "needs_confirmation", "submission_unknown", "error"},
+    "submit": {"running", "completed", "needs_confirmation", "submission_unknown", "unavailable", "error"},
     "poll": POLL_STATES,
     "stop": POLL_STATES | {"cancelled", "cancellation_pending"},
     "confirm_task_onboarding": {"running", "error"},
@@ -782,7 +908,12 @@ def refresh(job):
     if observed["status"] == "error":
         observed["status"] = "unavailable"
     observed = check_chat_progress(job, observed)
+    # Before the message is replaced: a hit still reports the worker's own text.
+    observed = track_switch_failure(job, observed)
+    # The previous result's reason belongs to that poll alone: a plain result must not
+    # keep reporting a reason, such as a confirmation card elsewhere, that is no longer seen.
     job.pop("message", None)
+    job.pop("reason", None)
     job.update(release_changed_session(observed))
     if job.get("conversation") or job["status"] in TERMINAL:
         for key in ("unconfirmed_send", "expect_checkpoint", "identity_checks", "identity_since_ns"):
@@ -791,6 +922,7 @@ def refresh(job):
         job.pop("prompt", None)
     if job["status"] == "detached" and job.get("scope"):
         clear_scope_conversation(job["scope"], job.get("continue_conversation") or job.get("conversation") or None)
+    job["last_refresh_ns"] = time.time_ns()
     with queue_lock():
         save_job(job)
     return job
@@ -815,6 +947,13 @@ def choose_model(model=None, reasoning_effort=None):
 
 
 def get_quota():
+    with queue_lock():
+        unbound = [job for job in outstanding_jobs() if not job.get("conversation")]
+    if unbound:
+        # Opening the usage page would switch the visible conversation away from a turn
+        # that still waits for its own address.
+        return {"status": "busy", "version": VERSION,
+                "message": "Another job is waiting for its conversation address. Quota was not read; try again."}
     try:
         with desktop_lock(timeout=0):
             result = desktop("quota")
@@ -863,8 +1002,7 @@ def start(mode, prompt, model=None, reasoning_effort=None, *, folder=None, scope
     norm_scope = scope.strip() if isinstance(scope, str) and scope.strip() else None
     with queue_lock():
         waiting = waiting_jobs()
-        active = active_job()
-        for item in [active, *waiting]:
+        for item in [*outstanding_jobs(), *waiting]:
             if (item and item["mode"] == mode and item["prompt"] == prompt
                     and item.get("requested_model") == selected and item.get("folder") == folder
                     and item.get("scope") == norm_scope):
@@ -901,28 +1039,62 @@ def release_folder_search(job):
 
 
 def advance(job_id):
-    """Under desktop_lock, refresh at most one running job and submit at most one."""
+    """Under desktop_lock, spend at most two worker actions: one or two refreshes, then one submit."""
+    capacity = max_running()
     with queue_lock():
         target = expire_waiting(read_job(job_id))
-        active = active_job() if target["status"] == "queued" else target
-    if active:
+        running = outstanding_jobs()
+        waiting = waiting_jobs()
+    if capacity > 1:
+        for job in running:
+            if unbound_task_expired(job):
+                # Nothing is polled: the turn never showed an address in time.
+                release_unbound(job)
+                return
+        for job in running:
+            if not job.get("conversation"):
+                # Polling another job would switch the visible conversation away from
+                # the turn that still needs its own address.
+                job = refresh(job)
+                if (job["job_id"] != job_id and job["status"] == "needs_confirmation"
+                        and job.get("reason") == FOLDER_SEARCH_REASON):
+                    release_folder_search(job)
+                return
+    candidate = first_submittable(waiting, running, capacity)
+    if capacity == 1:
+        order = [target] if target["status"] != "queued" else running[:1]
+    else:
+        order = [target] if target["status"] != "queued" else []
+        order += sorted((job for job in running if job["job_id"] != target["job_id"]),
+                        key=refresh_stamp)
+    plan = order[:1 if candidate else 2]
+    refreshed = 0
+    for position, job in enumerate(plan, start=1):
         # Also recovers 'submitting' after a process exit by polling, never replaying.
-        active = refresh(active)
-        if active["job_id"] == job_id:
-            return
-        if active["status"] not in TERMINAL:
+        job = refresh(job)
+        refreshed = position
+        if (job["job_id"] != job_id and job["status"] == "needs_confirmation"
+                and job.get("reason") == FOLDER_SEARCH_REASON):
             # Only the folder-search card is released here. The caller that hit it
             # rejects the turn, and nothing else can clear it. Any other pending
             # decision still belongs to its own window and keeps the queue waiting.
-            if not (active["status"] == "needs_confirmation"
-                    and active.get("reason") == FOLDER_SEARCH_REASON):
-                return
-            release_folder_search(active)
+            release_folder_search(job)
+        if position < len(plan):
+            with queue_lock():
+                freed = first_submittable(waiting_jobs(), outstanding_jobs(), capacity) is not None
+            if freed:
+                # A slot opened up: the second action is the submit, not another refresh.
+                break
     with queue_lock():
         waiting = waiting_jobs()
-        if not waiting or active_job() or read_job(job_id)["status"] != "queued":
+        running = outstanding_jobs()
+        candidate = first_submittable(waiting, running, capacity)
+        if candidate is None or refreshed >= 2:
             return
-        job = expire_waiting(waiting[0])
+        try:
+            job = expire_waiting(read_job(candidate["job_id"]))
+        except DesktopError:
+            return
         if job["status"] != "queued":
             return
         job["status"] = "submitting"
@@ -934,13 +1106,34 @@ def advance(job_id):
         result = {"status": "submission_unknown", "message": str(error)}
     if result["status"] == "error":
         result["status"] = "failed"
-    job.update(result)
-    if job["status"] in TERMINAL:
-        job.pop("prompt", None)
-    if job["status"] == "failed" and job.get("scope") and job.get("continue_conversation"):
-        clear_scope_conversation(job["scope"], job["continue_conversation"])
+    job["submitted_ns"] = time.time_ns()
+    if result["status"] == "unavailable":
+        # The worker refused to resend: the saved conversation could not be reused yet.
+        attempts = (job["continue_retries"] if type(job.get("continue_retries")) is int else 0) + 1
+        if attempts >= CONTINUE_RETRIES:
+            job.update(status="failed", reason="conversation_unavailable",
+                       message=result.get("message") or "The saved conversation could not be reused.")
+            job.pop("prompt", None)
+            job.pop("continue_retries", None)
+            if job.get("scope"):
+                clear_scope_conversation(job["scope"], job.get("continue_conversation"))
+        else:
+            job.update(status="queued", reason="conversation_unavailable",
+                       message=result.get("message") or "The saved conversation could not be reused yet.")
+            job["continue_retries"] = attempts
+            job["queued_ns"] = time.time_ns()
+    else:
+        job.pop("continue_retries", None)
+        job.update(result)
+        if job["status"] in TERMINAL:
+            job.pop("prompt", None)
+        if job["status"] == "failed" and job.get("scope") and job.get("continue_conversation"):
+            clear_scope_conversation(job["scope"], job["continue_conversation"])
     with queue_lock():
         save_job(job)
+        if job["status"] == "queued":
+            # The queue record is authoritative from here on; drop the finished attempt.
+            job_file(job["job_id"]).unlink(missing_ok=True)
 
 
 def get_job(job_id):
@@ -986,6 +1179,17 @@ def stop_job(job_id):
         job = read_job(job_id)
         if job["status"] in TERMINAL:
             return public_job(job)
+        with queue_lock():
+            unbound = [other for other in outstanding_jobs()
+                       if other["job_id"] != job_id and not other.get("conversation")]
+        if unbound:
+            # Stopping would switch the visible conversation away from a turn that
+            # still waits for its own address.
+            other = refresh(unbound[0])
+            if not other.get("conversation") and other["status"] not in TERMINAL:
+                return {**public_job(job), "status": "unavailable",
+                        "message": "Another job is waiting for its conversation address. "
+                                   "Stop was not clicked; try again."}
         if not job.get("conversation"):
             job = refresh(job)
             if job["status"] not in ("running", "cancellation_pending"):
@@ -1047,9 +1251,12 @@ def status():
     result["version"] = VERSION
     with queue_lock():
         result["queue_length"] = len(waiting_jobs())
-        active = active_job()
+        outstanding = outstanding_jobs()
+        active = outstanding[0] if outstanding else None
         if active:
             result["active_job"] = {key: active[key] for key in ("job_id", "mode", "status")}
+        result["running_jobs"] = [job["job_id"] for job in outstanding if job["status"] == "running"]
+        result["max_running"] = max_running()
         return result
 
 
@@ -1062,7 +1269,7 @@ def shutdown(force=False):
     """Close an idle isolated app explicitly; never close the user's ordinary app."""
     with desktop_lock():
         with queue_lock():
-            if active_job() or waiting_jobs():
+            if outstanding_jobs() or waiting_jobs():
                 raise DesktopError("Finish or release all outstanding jobs before shutting down Gemini.")
         if gemini_windows("Default"):
             raise DesktopError("Gemini is open on the ordinary desktop; refusing to close it.")
@@ -1265,6 +1472,11 @@ def serve():
 
 
 def main():
+    try:
+        max_running()
+    except DesktopError as error:
+        print(str(error), file=sys.stderr)
+        raise SystemExit(2)
     if len(sys.argv) == 1:
         serve()
         return

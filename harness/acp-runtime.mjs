@@ -142,6 +142,32 @@ export function buildDoubaoEnv(env = process.env) {
   return { ...env, DOUBAO_LOCAL_PARALLEL: env.DOUBAO_LOCAL_PARALLEL === "0" ? "0" : "1" }
 }
 
+// Hard ceiling on Gemini bridge turns driven at once. The bridge runs one turn
+// at a time unless it is told otherwise, and it refuses anything outside 1..4.
+export const GEMINI_BRIDGE_CAPACITY_LIMIT = 4
+
+// Reads a GEMINI_BRIDGE_MAX_RUNNING value: an integer 1..4. null means the
+// variable is absent, which is not an error.
+export function parseGeminiBridgeCapacity(raw) {
+  if (raw === undefined || raw === null || raw === "") return null
+  const text = String(raw)
+  if (!/^[0-9]+$/.test(text) || Number(text) < 1 || Number(text) > GEMINI_BRIDGE_CAPACITY_LIMIT) {
+    throw new Error(`Invalid argument: GEMINI_BRIDGE_MAX_RUNNING must be an integer 1..${GEMINI_BRIDGE_CAPACITY_LIMIT}, received ${raw}`)
+  }
+  return Number(text)
+}
+
+// Environment for the Gemini bridge child process. A usable value already in
+// the environment is replaced by --concurrency so the queue and the bridge
+// never admit a different number of turns; an unusable one throws, so the
+// runtime can stop before any child starts.
+export function buildGeminiBridgeEnv(env = process.env, concurrency = undefined) {
+  parseGeminiBridgeCapacity(env?.GEMINI_BRIDGE_MAX_RUNNING)
+  const requested = Number.isInteger(concurrency) ? concurrency : 1
+  const capacity = Math.min(Math.max(1, requested), GEMINI_BRIDGE_CAPACITY_LIMIT)
+  return { ...env, GEMINI_BRIDGE_MAX_RUNNING: String(capacity) }
+}
+
 function resolveDefaultGeminiFolder(explicitFolder = "") {
   const candidate = explicitFolder || process.env.GEMINI_DEFAULT_FOLDER || path.join(os.homedir(), "Documents", "multica")
   if (!candidate) return ""
@@ -152,7 +178,7 @@ function resolveDefaultGeminiFolder(explicitFolder = "") {
   }
 }
 
-function buildDriver(options, log) {
+function buildDriver(options, log, geminiBridgeEnv = null) {
   if (options.driver === "doubao") {
     return createDoubaoDriver({ args: buildDoubaoArgs(options), env: buildDoubaoEnv(process.env), log })
   }
@@ -178,6 +204,7 @@ function buildDriver(options, log) {
       defaultEffort: options.effort || "auto",
       quotaGuard,
       assistConfig,
+      bridgeEnv: geminiBridgeEnv ?? process.env,
       log,
     })
   }
@@ -193,10 +220,20 @@ async function main() {
     process.stderr.write(`${err?.message ?? err}\n`)
     process.exit(2)
   }
+  let geminiBridgeEnv = null
+  if (options.driver === "gemini") {
+    try {
+      geminiBridgeEnv = buildGeminiBridgeEnv(process.env, options.concurrency)
+    } catch (err) {
+      // An unusable bridge capacity in the environment: stop before any child starts.
+      process.stderr.write(`${err?.message ?? err}\n`)
+      process.exit(2)
+    }
+  }
   const log = (...parts) =>
     process.stderr.write(`[acp-runtime:${options.driver || "unknown"} ${new Date().toISOString()}] ${parts.join(" ")}\n`)
 
-  const driver = buildDriver(options, log)
+  const driver = buildDriver(options, log, geminiBridgeEnv)
   const adapter =
     options.adapter === "multica"
       ? createMulticaAdapter({ env: process.env, log, driverName: options.driver })

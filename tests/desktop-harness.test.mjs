@@ -15,7 +15,7 @@ import {
   formatDoubaoStatusTag,
 } from "../harness/drivers/doubao-driver.mjs"
 import { checkGeminiHealth, checkDoubaoHealth } from "../harness/desktop-health.mjs"
-import { parseRuntimeArgs, buildDoubaoArgs, buildDoubaoEnv } from "../harness/acp-runtime.mjs"
+import { parseRuntimeArgs, buildDoubaoArgs, buildDoubaoEnv, buildGeminiBridgeEnv, parseGeminiBridgeCapacity, GEMINI_BRIDGE_CAPACITY_LIMIT } from "../harness/acp-runtime.mjs"
 import { MAX_CONCURRENCY } from "../components/doubao-desktop-bridge/src/concurrency.mjs"
 import {
   computeDynamicWeeklyCap,
@@ -180,6 +180,138 @@ test("doubao driver child env carries the local-parallel default and the opt-out
   await off.initialize()
   assert.equal(capturedEnv.DOUBAO_LOCAL_PARALLEL, "0")
   await off.close()
+})
+
+test("buildGeminiBridgeEnv gives the bridge min(--concurrency, 4), overrides a usable inherited value and refuses an unusable one", () => {
+  const byDefault = parseRuntimeArgs(["--driver", "gemini"]).concurrency
+  const explicitOne = parseRuntimeArgs(["--driver", "gemini", "--concurrency", "1"]).concurrency
+  assert.equal(byDefault, GEMINI_BRIDGE_CAPACITY_LIMIT)
+  assert.equal(explicitOne, 1)
+
+  assert.equal(buildGeminiBridgeEnv({}, byDefault).GEMINI_BRIDGE_MAX_RUNNING, String(GEMINI_BRIDGE_CAPACITY_LIMIT))
+  assert.equal(buildGeminiBridgeEnv({}, explicitOne).GEMINI_BRIDGE_MAX_RUNNING, "1")
+  assert.equal(buildGeminiBridgeEnv({}, 3).GEMINI_BRIDGE_MAX_RUNNING, "3")
+  assert.equal(
+    buildGeminiBridgeEnv({}, GEMINI_BRIDGE_CAPACITY_LIMIT + 2).GEMINI_BRIDGE_MAX_RUNNING,
+    String(GEMINI_BRIDGE_CAPACITY_LIMIT),
+    "the bridge never receives more than its own ceiling",
+  )
+
+  // The queue and the bridge must admit the same number of turns, so a usable
+  // value already in the environment never wins over the flag.
+  assert.equal(buildGeminiBridgeEnv({ GEMINI_BRIDGE_MAX_RUNNING: "2" }, byDefault).GEMINI_BRIDGE_MAX_RUNNING, String(GEMINI_BRIDGE_CAPACITY_LIMIT))
+  assert.equal(buildGeminiBridgeEnv({ GEMINI_BRIDGE_MAX_RUNNING: String(GEMINI_BRIDGE_CAPACITY_LIMIT) }, explicitOne).GEMINI_BRIDGE_MAX_RUNNING, "1")
+
+  assert.equal(parseGeminiBridgeCapacity(undefined), null, "an absent variable is not an error")
+  assert.equal(parseGeminiBridgeCapacity(""), null, "an empty variable is not an error")
+  for (const raw of ["0", "5", "2.5", "abc"]) {
+    assert.throws(
+      () => buildGeminiBridgeEnv({ GEMINI_BRIDGE_MAX_RUNNING: raw }, byDefault),
+      { message: `Invalid argument: GEMINI_BRIDGE_MAX_RUNNING must be an integer 1..${GEMINI_BRIDGE_CAPACITY_LIMIT}, received ${raw}` },
+    )
+  }
+
+  const source = { PATH: "C:\\Windows", GEMINI_BRIDGE_MAX_RUNNING: "2" }
+  const built = buildGeminiBridgeEnv(source, 3)
+  assert.equal(built.PATH, "C:\\Windows")
+  assert.equal(source.GEMINI_BRIDGE_MAX_RUNNING, "2", "the input environment is not mutated")
+})
+
+test("runtime process exits with code 2 on an unusable bridge capacity in the environment and starts no bridge", () => {
+  const entry = fileURLToPath(new URL("../harness/acp-runtime.mjs", import.meta.url))
+  for (const raw of ["0", "5", "2.5", "abc"]) {
+    const res = spawnSync(process.execPath, [entry, "--driver", "gemini", "acp"], {
+      encoding: "utf8",
+      timeout: 30000,
+      env: { ...process.env, GEMINI_BRIDGE_MAX_RUNNING: raw },
+    })
+    assert.equal(res.status, 2, `exit code for ${raw}`)
+    assert.ok(
+      res.stderr.includes(`Invalid argument: GEMINI_BRIDGE_MAX_RUNNING must be an integer 1..${GEMINI_BRIDGE_CAPACITY_LIMIT}, received ${raw}`),
+      `stderr for ${raw}: ${res.stderr}`,
+    )
+    assert.ok(!res.stderr.includes("ready driver="), "no driver may start on an unusable capacity")
+    assert.equal(res.stdout, "")
+  }
+})
+
+test("gemini bridge child env carries the runtime capacity on the persistent and the one-shot bridge path", async (t) => {
+  const dir = makeTempDir(t)
+  const explicitOne = parseRuntimeArgs(["--driver", "gemini", "--concurrency", "1"]).concurrency
+  const byDefault = parseRuntimeArgs(["--driver", "gemini"]).concurrency
+
+  // Persistent bridge: the child is spawned once and keeps the injected value.
+  let persistentEnv
+  const makeChild = () => {
+    const child = new EventEmitter()
+    child.stdin = new PassThrough()
+    child.stdout = new PassThrough()
+    child.stderr = new PassThrough()
+    child.exitCode = null
+    child.kill = () => { child.exitCode = 0; child.emit("exit", 0) }
+    child.stdin.on("end", () => { if (child.exitCode === null) { child.exitCode = 0; child.emit("exit", 0) } })
+    child.stdin.on("data", (buf) => {
+      for (const line of buf.toString().split(/\r?\n/).filter(Boolean)) {
+        const msg = JSON.parse(line)
+        if (msg.method === "initialize") {
+          child.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-11-25" } }) + "\n")
+        } else if (msg.method === "tools/call") {
+          const payload = { job_id: "gd-env-persistent", status: "completed", answer: "ok" }
+          child.stdout.write(JSON.stringify({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: { content: [{ type: "text", text: JSON.stringify(payload) }], isError: false },
+          }) + "\n")
+        }
+      }
+    })
+    return child
+  }
+  const persistent = createGeminiDriver({
+    bridgeDir: dir,
+    workDir: dir,
+    pollIntervalMs: 5,
+    submitTimeoutMs: 5000,
+    persistentBridge: true,
+    bridgeEnv: buildGeminiBridgeEnv({ PATH: "C:\\Windows", MULTICA_API_TOKEN: "secret" }, explicitOne),
+    spawnImpl: (cmd, args, opts) => { persistentEnv = opts.env; return makeChild() },
+  })
+  const persistentSession = await persistent.createSession()
+  await persistent.runTurn({ sessionId: "s-env-persistent", session: persistentSession, prompt: "hi", cwd: dir, signal: new AbortController().signal })
+  assert.equal(persistentEnv.GEMINI_BRIDGE_MAX_RUNNING, "1", "--concurrency 1 reaches the persistent bridge child")
+  assert.equal(persistentEnv.MULTICA_API_TOKEN, undefined, "platform variables stay scrubbed")
+  await persistent.close()
+
+  // One-shot bridge: the environment is built per call and still carries the
+  // capacity, which replaces a usable value inherited from the caller.
+  let oneShotEnv
+  const oneShot = createGeminiDriver({
+    bridgeDir: dir,
+    workDir: dir,
+    pollIntervalMs: 5,
+    submitTimeoutMs: 5000,
+    persistentBridge: false,
+    bridgeEnv: buildGeminiBridgeEnv({ PATH: "C:\\Windows", MULTICA_API_TOKEN: "secret", GEMINI_BRIDGE_MAX_RUNNING: "2" }, byDefault),
+    spawnImpl: (cmd, args, opts) => {
+      oneShotEnv = opts.env
+      const child = new EventEmitter()
+      child.stdout = new PassThrough()
+      child.stderr = new PassThrough()
+      child.exitCode = null
+      child.kill = () => { child.exitCode = 0; child.emit("exit", 0) }
+      setImmediate(() => {
+        child.stdout.write(JSON.stringify({ job_id: "gd-env-oneshot", status: "completed", answer: "ok" }) + "\n")
+        child.exitCode = 0
+        child.emit("exit", 0)
+      })
+      return child
+    },
+  })
+  const oneShotSession = await oneShot.createSession()
+  await oneShot.runTurn({ sessionId: "s-env-oneshot", session: oneShotSession, prompt: "hi", cwd: dir, signal: new AbortController().signal })
+  assert.equal(oneShotEnv.GEMINI_BRIDGE_MAX_RUNNING, String(GEMINI_BRIDGE_CAPACITY_LIMIT), "the default capacity reaches the one-shot bridge child")
+  assert.equal(oneShotEnv.MULTICA_API_TOKEN, undefined, "platform variables stay scrubbed")
+  await oneShot.close()
 })
 
 function writeIssueContext(dir, issueId) {

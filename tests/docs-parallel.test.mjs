@@ -4,7 +4,7 @@ import fs from "node:fs"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
 import { MAX_CONCURRENCY } from "../components/doubao-desktop-bridge/src/concurrency.mjs"
-import { parseRuntimeArgs, buildDoubaoArgs } from "../harness/acp-runtime.mjs"
+import { parseRuntimeArgs, buildDoubaoArgs, buildGeminiBridgeEnv, GEMINI_BRIDGE_CAPACITY_LIMIT } from "../harness/acp-runtime.mjs"
 
 // The README files must describe the concurrency the code implements.
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..")
@@ -19,6 +19,13 @@ const adapterArgsByDefault = buildDoubaoArgs({ mode: "local", project: "p", conc
 const adapterDefault = Number(adapterArgsByDefault[adapterArgsByDefault.indexOf("--concurrency") + 1])
 assert.equal(adapterDefault, runtimeDefault, "without the flag the adapter receives the default of the runtime")
 assert.equal(runtimeDefault, MAX_CONCURRENCY, "the default is the ceiling, so the README states the maximum when it states the default")
+
+// The Gemini bridge is told how many turns it may run at once through its
+// environment, so the registration example states that same number. It is read
+// from the code here instead of being written down.
+const geminiBridgeCapacity = Number(
+  buildGeminiBridgeEnv({}, parseRuntimeArgs(["--driver", "gemini"]).concurrency).GEMINI_BRIDGE_MAX_RUNNING,
+)
 
 function section(text, heading) {
   const lines = text.split("\n")
@@ -46,8 +53,11 @@ const cases = [
     queue: new RegExp(`up to ${runtimeDefault} turns`),
     pages: new RegExp(`up to ${adapterDefault} chat pages`),
     invalid: /exit code 2/,
-    unsupported: /not supported/,
-    oneTurn: /one turn at a time/,
+    geminiRange: new RegExp(`(?:1\\.\\.${GEMINI_BRIDGE_CAPACITY_LIMIT}|an integer from 1 to ${GEMINI_BRIDGE_CAPACITY_LIMIT})`),
+    geminiRunsAtOnce: /turns of different works[^]*?run at the same time/,
+    geminiOwnConversation: /own conversation/,
+    geminiCapacity: new RegExp(`at most ${GEMINI_BRIDGE_CAPACITY_LIMIT} turns at once`),
+    geminiOneTurn: /`--concurrency 1`[^]*?one turn at a time/,
   },
   {
     file: "README.zh-CN.md",
@@ -60,8 +70,11 @@ const cases = [
     queue: new RegExp(`最多同时放行 ${runtimeDefault} 个回合`),
     pages: new RegExp(`最多在 ${adapterDefault} 个对话页上`),
     invalid: /退出码 2/,
-    unsupported: /不支持/,
-    oneTurn: /一次一个回合/,
+    geminiRange: new RegExp(`(?:1\\.\\.${GEMINI_BRIDGE_CAPACITY_LIMIT}|1 到 ${GEMINI_BRIDGE_CAPACITY_LIMIT})`),
+    geminiRunsAtOnce: /不同工作的回合[^]*?同时运行/,
+    geminiOwnConversation: /独立会话/,
+    geminiCapacity: new RegExp(`最多同时运行 ${GEMINI_BRIDGE_CAPACITY_LIMIT} 个回合`),
+    geminiOneTurn: /`--concurrency 1`[^]*?一次一个回合/,
   },
 ]
 
@@ -75,7 +88,11 @@ for (const c of cases) {
     }
 
     assert.doesNotMatch(text, /runtime concurrency <doubao-runtime-id> 1\b/, "the Doubao example still fixes the client setting at 1")
-    assert.match(text, /runtime concurrency <gemini-runtime-id> 1\b/, "the Gemini example keeps its setting of 1")
+    assert.match(
+      text,
+      new RegExp(`runtime concurrency <gemini-runtime-id> ${geminiBridgeCapacity}\\b`),
+      "the Gemini example states the capacity the bridge receives",
+    )
   })
 
   test(`${c.file}: the Doubao Work bullet states the implemented behaviour`, () => {
@@ -92,11 +109,13 @@ for (const c of cases) {
     assert.match(line, c.invalid, "the bullet states the exit code of an invalid value")
   })
 
-  test(`${c.file}: the Gemini Desktop bullet says that parallel turns are not supported`, () => {
+  test(`${c.file}: the Gemini Desktop bullet describes the implemented behaviour`, () => {
     const line = bullet(section(readme(c.file), c.geminiHeading), c.parallelLabel)
 
-    assert.match(line, c.unsupported, "the bullet says that parallel turns are not supported")
-    assert.match(line, /one window|一个窗口/, "the bullet says that the bridge drives one window")
-    assert.match(line, c.oneTurn, "the bullet says that one turn runs at a time")
+    assert.match(line, new RegExp(`--concurrency N[^]*?[（(]${c.geminiRange.source}`), `the bullet names --concurrency and the range 1..${GEMINI_BRIDGE_CAPACITY_LIMIT}`)
+    assert.match(line, c.geminiRunsAtOnce, "the bullet says that turns of different works run at the same time")
+    assert.match(line, c.geminiOwnConversation, "the bullet says that each turn uses its own conversation")
+    assert.match(line, c.geminiCapacity, `the bullet states the ceiling of ${GEMINI_BRIDGE_CAPACITY_LIMIT} turns at once`)
+    assert.match(line, c.geminiOneTurn, "the bullet says that --concurrency 1 returns to one turn at a time")
   })
 }

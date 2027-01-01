@@ -274,6 +274,8 @@ foreach ($prop in @(
 }
 $script:window = [IntPtr]::Zero
 $script:sendAttempted = $false
+# Wall-clock budget for one worker poll to find its own conversation again.
+$script:jobViewTimeoutSeconds = 6
 $inputNames = @('为 Gemini 输入提示', 'Enter a prompt for Gemini', 'Enter prompt for Gemini', 'Ask Gemini')
 $blankValues = @('', '问问 Gemini', '描述任务', '接着提问', '输入 @ 可使用关联应用、skill 等更多功能', 'Ask Gemini', 'Describe your task', 'Describe task', 'Ask a follow-up', 'Follow up')
 $newNames = @('发起新对话', 'New chat', 'Gemini – 发起新对话', 'Gemini – New chat')
@@ -676,7 +678,10 @@ function Open-SavedConversation($nodes, [string]$url) {
             $link = Find-ConversationLink $nodes $url
             if (!$link) { continue }
             $edit = Find-Composer $nodes
-            if (!$edit -or !(Is-Blank $edit) -or (Get-Busy $nodes) -or (Get-Confirmation $nodes)) { return $false }
+            # Another conversation may still be generating on this view; switching
+            # away does not interrupt it. Only an unsent draft or a pending
+            # confirmation card blocks the switch.
+            if (!$edit -or !(Is-Blank $edit) -or (Get-Confirmation $nodes)) { return $false }
             Invoke-Control $link
             return $true
         }
@@ -1187,23 +1192,35 @@ function Get-Response($nodes) {
 function Get-JobView([string]$prompt, [string]$mode, [string]$conversation, $initialNodes = $null) {
     # Navigation briefly removes the query from the accessibility tree.
     $timer = [Diagnostics.Stopwatch]::StartNew()
-    $navigationAttempted = $false
+    # The visible conversation may be another one that is still generating in
+    # the background; switching back does not interrupt it. A switch that fails
+    # is retried once within the same budget.
+    $navigationAttempts = 0
     while ($true) {
         $nodes = if ($null -ne $initialNodes) { $initialNodes } else { @(Get-Nodes) }
         $initialNodes = $null
-        if (Get-Confirmation $nodes) { return @{status='needs_confirmation'; message='Gemini is awaiting confirmation. Review the request in the Gemini desktop app.'} }
+        if (Get-Confirmation $nodes) {
+            $visibleIdentity = Get-Conversation $nodes
+            if ($conversation -and $visibleIdentity.conversation -and $visibleIdentity.conversation -cne $conversation) {
+                return @{status='unavailable'; reason='confirmation_in_other_conversation'; message='Gemini is awaiting confirmation in another conversation. This job is still tracked. Handle the confirmation in the Gemini desktop app, then poll the same job ID.'}
+            }
+            return @{status='needs_confirmation'; message='Gemini is awaiting confirmation. Review the request in the Gemini desktop app.'}
+        }
         if ((Get-Login $nodes) -or (Get-LoginPending $nodes)) {
             return @{status='unavailable'; message='Gemini sign-in is unavailable. Tracking is retained.'}
         }
         $identity = Get-Conversation $nodes
         if ((!$conversation -or $identity.conversation -ceq $conversation) -and (Query-Matches $nodes $prompt)) { break }
-        if ($timer.Elapsed.TotalSeconds -ge 6) {
+        if ($timer.Elapsed.TotalSeconds -ge $script:jobViewTimeoutSeconds) {
+            if ($conversation -and $identity.conversation -cne $conversation) {
+                return @{status='unavailable'; reason='conversation_switch_failed'; message="The job's conversation could not be opened yet. Tracking is retained. Poll the same job ID."}
+            }
             return @{status='detached'; reason='session_changed'; message='The previous Gemini conversation could not be verified after retrying. Local tracking was released. The original request may still execute in Gemini.'}
         }
-        if ($conversation -and !$navigationAttempted -and $identity.conversation -cne $conversation -and !(Get-Busy $nodes)) {
+        if ($conversation -and $identity.conversation -cne $conversation -and $navigationAttempts -lt 2) {
             $edit = Find-Composer $nodes
             if ($edit -and (Is-Blank $edit)) {
-                $navigationAttempted = $true
+                $navigationAttempts++
                 if (Open-SavedConversation $nodes $conversation) { $timer.Restart() }
             }
         }
@@ -1667,6 +1684,20 @@ function Get-QueryCount($nodes) {
     return $contents
 }
 
+function Get-ReuseBlocker($nodes, [string]$url, [string]$folder) {
+    # Returns the first reason the saved conversation cannot take a follow-up
+    # prompt, or an empty string when it can. The conditions are judged on the
+    # target conversation only; other conversations may generate in the background.
+    if ((Get-Conversation $nodes).conversation -cne $url) { return 'the conversation address does not match the saved one' }
+    if (Get-Busy $nodes) { return 'the conversation is still generating' }
+    if (Get-Confirmation $nodes) { return 'a confirmation card is shown' }
+    $edit = Find-Composer $nodes
+    if (!$edit) { return 'the input box is not available' }
+    if (!(Is-Blank $edit)) { return 'the input box has an unsent draft' }
+    if ($folder -and !(Test-FolderAttached $nodes $folder)) { return 'the requested folder is not attached' }
+    return ''
+}
+
 function Submit-Prompt([string]$prompt, [string]$mode, [string]$requestedModel, [string]$folder, [string]$continueUrl = '', [string]$jobId = '', $initialNodes = $null) {
     $nodes = if ($null -ne $initialNodes) { $initialNodes } else { @(Get-Nodes) }
     $nodes = @(Wait-AuthSettled $nodes -MaxAttempts 24)
@@ -1707,24 +1738,25 @@ function Submit-Prompt([string]$prompt, [string]$mode, [string]$requestedModel, 
     if ($existing -and !(Is-Blank $existing)) { throw 'Gemini has an unsent draft. Complete or clear it before submitting another prompt.' }
 
     # Best-effort reuse of the saved conversation for the same chat/issue scope.
+    # The visible conversation may be another one that is still generating;
+    # switching to the saved conversation does not interrupt it. The reuse
+    # conditions are judged on the target conversation and re-checked for up to
+    # three seconds. When they never hold, nothing is sent and the caller keeps
+    # the prompt for a later attempt: starting a new conversation would lose the context.
     $reusing = $false
     $previousUrl = (Get-Conversation $nodes).conversation
-    if ($continueUrl -and (Conversation-Url $continueUrl) -and !(Get-Busy $nodes) -and !(Get-Confirmation $nodes)) {
-        if ($previousUrl -cne $continueUrl) {
-            if (Open-SavedConversation $nodes $continueUrl) {
-                $navTimer = [Diagnostics.Stopwatch]::StartNew()
-                while ($navTimer.Elapsed.TotalSeconds -lt 3) {
-                    Start-Sleep -Milliseconds 150
-                    $nodes = @(Get-Nodes)
-                    if ((Get-Conversation $nodes).conversation -ceq $continueUrl) { break }
-                }
-            }
+    if ($continueUrl -and (Conversation-Url $continueUrl)) {
+        if ($previousUrl -cne $continueUrl) { [void](Open-SavedConversation $nodes $continueUrl) }
+        $reuseTimer = [Diagnostics.Stopwatch]::StartNew()
+        $blocker = ''
+        while ($reuseTimer.Elapsed.TotalSeconds -lt 3) {
+            $nodes = @(Get-Nodes)
+            $blocker = Get-ReuseBlocker $nodes $continueUrl $folder
+            if (!$blocker) { $reusing = $true; break }
+            Start-Sleep -Milliseconds 150
         }
-        $curConv = (Get-Conversation $nodes).conversation
-        $curEdit = Find-Composer $nodes
-        $folderOk = (!$folder) -or (Test-FolderAttached $nodes $folder)
-        if ($curConv -ceq $continueUrl -and !(Get-Busy $nodes) -and !(Get-Confirmation $nodes) -and $curEdit -and (Is-Blank $curEdit) -and $folderOk) {
-            $reusing = $true
+        if (!$reusing) {
+            return @{status='unavailable'; reason='conversation_unavailable'; message="The saved conversation could not be reused within 3 seconds because $blocker. No prompt was sent."}
         }
     }
 
@@ -2043,6 +2075,12 @@ function Submit-Prompt([string]$prompt, [string]$mode, [string]$requestedModel, 
 function Stop-JobView([string]$prompt, [string]$mode, [string]$conversation) {
     if (!$conversation) { return @{status='unavailable'; message='No verified conversation address. Stop was not clicked.'} }
     $view = Get-JobView $prompt $mode $conversation
+    if ($view.status -eq 'unavailable' -and $view.reason -eq 'conversation_switch_failed') {
+        return @{status='detached'; reason='session_changed'; message='The previous Gemini conversation could not be verified after retrying. Local tracking was released. The original request may still execute in Gemini.'}
+    }
+    if ($view.status -eq 'unavailable' -and $view.reason -eq 'confirmation_in_other_conversation') {
+        return @{status='detached'; reason='confirmation_in_other_conversation'; message='Stop was not clicked. Another conversation is awaiting confirmation in Gemini. Local tracking was released; the original request may still execute in Gemini.'}
+    }
     if ($view.status -ne 'running') { return $view }
     $nodes = @(Get-Nodes)
     $current = Get-Conversation $nodes

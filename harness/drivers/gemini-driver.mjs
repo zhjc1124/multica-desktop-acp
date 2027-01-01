@@ -327,7 +327,7 @@ export function readScopeConversation(stateDir, scope, folder = null) {
   return url
 }
 
-function defaultRunBridge(bridgeDir, bridgeCmd, args, { timeoutMs = 90000 } = {}) {
+function defaultRunBridge(bridgeDir, bridgeCmd, args, { timeoutMs = 90000, env = process.env, spawnImpl = spawn } = {}) {
   return new Promise((resolve, reject) => {
     const serverPy = path.join(bridgeDir, "server.py")
     const useDirectPython = existsSync(serverPy)
@@ -337,10 +337,10 @@ function defaultRunBridge(bridgeDir, bridgeCmd, args, { timeoutMs = 90000 } = {}
     const spawnArgs = useDirectPython
       ? [...(isPyLauncher ? ["-3"] : []), "-X", "utf8", serverPy, ...args.map(String)]
       : ["/d", "/c", bridgeCmd, ...args.map(String)]
-    const child = spawn(command, spawnArgs, {
+    const child = spawnImpl(command, spawnArgs, {
       cwd: bridgeDir,
       env: {
-        ...scrubMulticaEnv(process.env),
+        ...scrubMulticaEnv(env),
         PYTHONUTF8: "1",
         PYTHONIOENCODING: "utf-8",
       },
@@ -646,18 +646,19 @@ export function createGeminiDriver({
   // Where the bridge keeps its state; the bridge's own resolution when unset.
   stateDir,
   spawnImpl = spawn,
+  bridgeEnv = process.env,
   runBridge,
   log = () => {},
 } = {}) {
   const bridgeCmd = path.join(bridgeDir, "gemini-desktop.cmd")
   const usePersistent = !runBridge && persistentBridge && (spawnImpl !== spawn || existsSync(path.join(bridgeDir, "server.py")))
   const persistentClient = usePersistent
-    ? createPersistentGeminiBridge({ bridgeDir, spawnImpl, log })
+    ? createPersistentGeminiBridge({ bridgeDir, spawnImpl, log, env: bridgeEnv })
     : null
   const callBridge = runBridge
     ?? (persistentClient
       ? (args, opts) => persistentClient.call(args, opts)
-      : (args, opts) => defaultRunBridge(bridgeDir, bridgeCmd, args, opts))
+      : (args, opts) => defaultRunBridge(bridgeDir, bridgeCmd, args, { ...opts, env: bridgeEnv, spawnImpl }))
   const resolvedStateDir = stateDir !== undefined
     ? (stateDir ? path.resolve(stateDir) : "")
     : resolveBridgeStateDir(process.env)

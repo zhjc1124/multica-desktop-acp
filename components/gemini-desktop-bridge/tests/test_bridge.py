@@ -1,6 +1,7 @@
 import importlib
 from concurrent.futures import ThreadPoolExecutor
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -1047,6 +1048,963 @@ class FolderSearchPermissionTests(unittest.TestCase):
         calls = self.worker({"submit": [{"status": "running", "conversation": self.NEXT_URL}]})
         self.bridge.start("task", "next job", scope=self.SCOPE)
         self.assertEqual(calls[0][1].get("continue_conversation"), elsewhere)
+
+
+class ConcurrentTurnTests(unittest.TestCase):
+    """Several turns may run at once; the bridge decides which one the worker may touch next."""
+
+    A = "https://gemini.google.com/app/turnaaaaaaaa"
+    B = "https://gemini.google.com/app/turnbbbbbbbb"
+    C = "https://gemini.google.com/app/turncccccccc"
+    D = "https://gemini.google.com/app/turndddddddd"
+    E = "https://gemini.google.com/app/turneeeeeeee"
+    UNBOUND_MESSAGE = ("Another job is waiting for its conversation address. "
+                       "Stop was not clicked; try again.")
+    RELEASED_MESSAGE = ("No conversation address appeared for this task. Tracking released. "
+                        "Gemini may still process the original request. Do not resend it automatically.")
+    SWITCH_FAILED_REASON = "conversation_switch_failed"
+    SWITCH_FAILED_MESSAGE = ("The job's conversation could not be opened yet. "
+                             "Tracking is retained. Poll the same job ID.")
+    CHANGED_MESSAGE = ("The previous Gemini conversation could not be recovered. Local tracking was "
+                       "automatically released; the original request may still execute in Gemini.")
+    CARD_WAIT_REASON = "confirmation_in_other_conversation"
+    CARD_WAIT_MESSAGE = ("Gemini is awaiting confirmation in another conversation. This job is still "
+                         "tracked. Handle the confirmation in the Gemini desktop app, then poll the same job ID.")
+    CARD_STOP_MESSAGE = ("Stop was not clicked. Another conversation is awaiting confirmation in Gemini. "
+                         "Local tracking was released; the original request may still execute in Gemini.")
+
+    @classmethod
+    def setUpClass(cls):
+        sys.path.insert(0, str(PLUGIN))
+        cls.bridge = importlib.import_module("server")
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.state = Path(self.tmp.name) / "state"
+        self.state.mkdir()
+        patcher = patch.object(self.bridge, "STATE", self.state)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def capacity(self, value):
+        patcher = patch.dict(os.environ, {"GEMINI_BRIDGE_MAX_RUNNING": value})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def record(self, index, **fields):
+        job = {"job_id": "gd-" + format(index, "032x"), "mode": "task", "status": "running",
+               "prompt": f"prompt {index}", "queued_ns": time.time_ns() + index}
+        job.update(fields)
+        return job
+
+    def save(self, *jobs):
+        for job in jobs:
+            self.bridge.save_job(job)
+
+    def worker(self, replies):
+        """Answer worker actions from a callable; every call is recorded in order."""
+        calls = []
+
+        def desktop(action, **arguments):
+            calls.append((action, dict(arguments)))
+            reply = replies(action, arguments)
+            if not isinstance(reply, dict):
+                raise AssertionError(f"unexpected worker action: {action}")
+            return dict(reply)
+
+        patcher = patch.object(self.bridge, "desktop", desktop)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return calls
+
+    @staticmethod
+    def actions(calls):
+        return [action for action, _ in calls]
+
+    def folder(self, name):
+        path = Path(self.tmp.name) / name
+        path.mkdir()
+        return str(path)
+
+    def reset_state(self):
+        """Drop every record so the next scenario starts from an empty state directory."""
+        for path in self.state.iterdir():
+            if path.is_file():
+                path.unlink()
+
+    def switch_failed(self):
+        return {"status": "unavailable", "reason": self.SWITCH_FAILED_REASON,
+                "message": self.SWITCH_FAILED_MESSAGE}
+
+    def card_wait(self):
+        return {"status": "unavailable", "reason": self.CARD_WAIT_REASON,
+                "message": self.CARD_WAIT_MESSAGE}
+
+    # ---- the capacity switch
+    def test_capacity_switch_defaults_and_rejects_invalid_values(self):
+        self.assertEqual(self.bridge.parse_max_running(None), 1)
+        self.assertEqual(self.bridge.parse_max_running(""), 1)
+        for value in ("1", "2", "3", "4"):
+            self.assertEqual(self.bridge.parse_max_running(value), int(value))
+        for value in ("0", "5", "2.5", "abc"):
+            with self.subTest(value=value):
+                with self.assertRaises(self.bridge.DesktopError) as caught:
+                    self.bridge.parse_max_running(value)
+                self.assertEqual(str(caught.exception), "Invalid argument: GEMINI_BRIDGE_MAX_RUNNING "
+                                 f"must be an integer 1..4, received {value}")
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("GEMINI_BRIDGE_MAX_RUNNING", None)
+            self.assertEqual(self.bridge.max_running(), 1)
+
+    def test_invalid_capacity_stops_the_bridge_before_reading_stdin(self):
+        script = str(PLUGIN / "server.py")
+        for value in ("0", "5", "2.5", "abc"):
+            with self.subTest(value=value):
+                done = subprocess.run([sys.executable, script], input="", timeout=120,
+                                      env={**os.environ, "GEMINI_BRIDGE_MAX_RUNNING": value},
+                                      capture_output=True, text=True)
+                self.assertEqual(done.returncode, 2)
+                self.assertIn("Invalid argument: GEMINI_BRIDGE_MAX_RUNNING must be an integer 1..4, "
+                              f"received {value}", done.stderr)
+                self.assertEqual(done.stdout, "")
+
+    # ---- one job per conversation scope
+    def test_same_scope_turn_waits_and_continues_on_the_first_address(self):
+        self.capacity("4")
+        polls = {"count": 0}
+
+        def replies(action, arguments):
+            if action == "submit":
+                return {"status": "running", "conversation": self.A}
+            if action == "poll":
+                polls["count"] += 1
+                if polls["count"] == 1:
+                    return {"status": "running", "conversation": arguments["conversation"]}
+                return {"status": "completed", "answer": "done", "conversation": arguments["conversation"]}
+            raise AssertionError(action)
+
+        calls = self.worker(replies)
+        first = self.bridge.start("task", "turn one", scope="scope-a")
+        second = self.bridge.start("task", "turn two", scope="scope-a")
+        self.assertEqual(first["status"], "running")
+        self.assertEqual((second["status"], second["waiting_for"]), ("queued", "running"))
+        self.assertTrue(self.bridge.pending_file(second["job_id"]).exists())
+        self.assertFalse(self.bridge.job_file(second["job_id"]).exists())
+        self.assertEqual(self.actions(calls), ["submit", "poll"])
+        self.bridge.get_job(first["job_id"])
+        self.assertEqual(self.actions(calls)[-1], "submit")
+        self.assertEqual(calls[-1][1]["continue_conversation"], self.A)
+        self.assertEqual(self.bridge.read_job(second["job_id"])["continue_conversation"], self.A)
+
+    def test_cancelling_one_turn_leaves_the_other_running(self):
+        self.capacity("4")
+
+        def replies(action, arguments):
+            if action == "submit":
+                return {"status": "running", "conversation": self.A if arguments["prompt"] == "alpha" else self.B}
+            if action == "stop":
+                return {"status": "cancelled", "conversation": arguments["conversation"]}
+            if action == "poll":
+                if arguments.get("conversation") == self.B:
+                    return {"status": "completed", "answer": "beta answer", "conversation": self.B}
+                return {"status": "running", "conversation": arguments["conversation"]}
+            raise AssertionError(action)
+
+        self.worker(replies)
+        first = self.bridge.start("task", "alpha", scope="scope-a")
+        second = self.bridge.start("task", "beta", scope="scope-b")
+        self.assertEqual((first["status"], second["status"]), ("running", "running"))
+        self.assertEqual(self.bridge.stop_job(first["job_id"])["status"], "cancelled")
+        finished = self.bridge.get_job(second["job_id"])
+        self.assertEqual((finished["status"], finished["answer"]), ("completed", "beta answer"))
+
+    # ---- pending decisions, changed sessions and refused resumes stay local
+    def test_pending_decision_blocks_new_turns(self):
+        self.capacity("4")
+
+        def replies(action, arguments):
+            if action == "submit":
+                return {"status": "needs_confirmation", "conversation": self.A}
+            if action == "poll":
+                return {"status": "needs_confirmation", "conversation": arguments["conversation"]}
+            raise AssertionError(action)
+
+        calls = self.worker(replies)
+        first = self.bridge.start("task", "alpha", scope="scope-a")
+        second = self.bridge.start("task", "beta", scope="scope-b")
+        self.assertEqual(first["status"], "needs_confirmation")
+        self.assertEqual((second["status"], second["waiting_for"]), ("queued", "needs_confirmation"))
+        self.assertEqual(self.actions(calls).count("submit"), 1)
+
+    def test_a_changed_session_releases_only_its_own_turn(self):
+        self.capacity("4")
+        polls = {"count": 0}
+
+        def replies(action, arguments):
+            if action == "submit":
+                return {"status": "running", "conversation": self.A if arguments["prompt"] == "alpha" else self.B}
+            if action == "poll":
+                polls["count"] += 1
+                if polls["count"] == 2:
+                    return {"status": "session_changed"}
+                return {"status": "running", "conversation": arguments["conversation"]}
+            raise AssertionError(action)
+
+        self.worker(replies)
+        first = self.bridge.start("task", "alpha", scope="scope-a")
+        second = self.bridge.start("task", "beta", scope="scope-b")
+        released = self.bridge.get_job(first["job_id"])
+        self.assertEqual((released["status"], released["reason"]), ("detached", "session_changed"))
+        self.assertEqual(self.bridge.read_job(second["job_id"])["status"], "running")
+        self.assertEqual(self.bridge.load_scope_conversation("scope-b"), self.B)
+
+    def test_refused_resume_returns_to_the_queue_and_fails_after_three_attempts(self):
+        self.capacity("4")
+        submits = {"count": 0}
+
+        def replies(action, arguments):
+            if action == "submit":
+                submits["count"] += 1
+                if submits["count"] == 1:
+                    return {"status": "completed", "conversation": self.A, "answer": "first"}
+                return {"status": "unavailable", "reason": "conversation_unavailable",
+                        "message": "The saved conversation is still generating."}
+            raise AssertionError(action)
+
+        self.worker(replies)
+        first = self.bridge.start("task", "turn one", scope="resume")
+        self.assertEqual(first["status"], "completed")
+        second = self.bridge.start("task", "turn two", scope="resume")
+        self.assertEqual(second["status"], "queued")
+        record = self.bridge.read_job(second["job_id"])
+        self.assertEqual(record["prompt"], "turn two")
+        self.assertEqual(record["continue_conversation"], self.A)
+        self.assertTrue(self.bridge.pending_file(second["job_id"]).exists())
+        self.assertFalse(self.bridge.job_file(second["job_id"]).exists())
+        self.assertEqual(self.bridge.get_job(second["job_id"])["status"], "queued")
+        failed = self.bridge.get_job(second["job_id"])
+        self.assertEqual((failed["status"], failed["reason"]), ("failed", "conversation_unavailable"))
+        self.assertIn("still generating", failed["message"])
+        self.assertEqual(self.bridge.load_scope_conversation("resume"), "")
+        self.assertEqual(submits["count"], 4)
+
+    def test_a_refused_resume_count_that_is_not_an_integer_rejects_the_queue_record(self):
+        queued = self.record(1, status="queued", continue_conversation=self.A, continue_retries="1")
+        self.bridge.save_job(queued)
+        with self.assertRaises(self.bridge.InvalidRecord):
+            self.bridge.read_job(queued["job_id"])
+
+    # ---- shutting down and repeating a request
+    def test_shutdown_refuses_while_any_turn_is_unfinished(self):
+        self.capacity("4")
+        self.save(self.record(1, conversation=self.A), self.record(2, conversation=self.B))
+        calls = self.worker(lambda action, arguments: None)
+        for force in (False, True):
+            with self.subTest(force=force):
+                with self.assertRaises(self.bridge.DesktopError) as caught:
+                    self.bridge.shutdown(force)
+                self.assertEqual(str(caught.exception),
+                                 "Finish or release all outstanding jobs before shutting down Gemini.")
+        self.assertEqual(calls, [])
+        # Only the pending decision is left here: the two running turns above must not be
+        # the reason this refuses.
+        self.reset_state()
+        self.save(self.record(3, status="needs_confirmation", conversation=self.C))
+        with self.assertRaises(self.bridge.DesktopError):
+            self.bridge.shutdown()
+        self.assertEqual(calls, [])
+
+    def test_a_repeated_request_matches_any_unfinished_turn(self):
+        self.capacity("4")
+
+        def replies(action, arguments):
+            if action == "submit":
+                return {"status": "running", "conversation": self.A if arguments["prompt"] == "alpha" else self.B}
+            if action == "poll":
+                return {"status": "running", "conversation": arguments["conversation"]}
+            raise AssertionError(action)
+
+        self.worker(replies)
+        first = self.bridge.start("task", "alpha", scope="scope-a")
+        second = self.bridge.start("task", "beta", scope="scope-b")
+        again = self.bridge.start("task", "beta", scope="scope-b")
+        self.assertEqual(again["job_id"], second["job_id"])
+        self.assertNotEqual(again["job_id"], first["job_id"])
+        self.assertEqual(len(list(self.state.glob("gd-*.json"))), 2)
+        self.assertEqual(len(list(self.state.glob("pending-gd-*.json"))), 0)
+
+    # ---- folders
+    def test_turns_in_different_folders_never_interleave(self):
+        self.capacity("4")
+        first_folder, second_folder = self.folder("one"), self.folder("two")
+        polls = {"count": 0}
+
+        def replies(action, arguments):
+            if action == "submit":
+                return {"status": "running", "conversation": self.A}
+            if action == "poll":
+                polls["count"] += 1
+                if polls["count"] <= 2:
+                    return {"status": "running", "conversation": arguments["conversation"]}
+                return {"status": "completed", "answer": "done", "conversation": arguments["conversation"]}
+            raise AssertionError(action)
+
+        calls = self.worker(replies)
+        first = self.bridge.start("task", "alpha", folder=first_folder)
+        second = self.bridge.start("task", "beta", folder=second_folder)
+        third = self.bridge.start("task", "gamma")
+        self.assertEqual(first["status"], "running")
+        self.assertEqual((second["status"], second["waiting_for"]), ("queued", "running"))
+        self.assertEqual((third["status"], third["waiting_for"]), ("queued", "running"))
+        self.assertTrue(self.bridge.pending_file(second["job_id"]).exists())
+        self.assertEqual(self.actions(calls).count("submit"), 1)
+        self.bridge.get_job(first["job_id"])
+        self.assertEqual(self.actions(calls)[-1], "submit")
+        self.assertEqual(calls[-1][1]["prompt"], "beta")
+
+    def test_turns_in_the_same_folder_run_together(self):
+        self.capacity("4")
+        folder = self.folder("shared")
+
+        def replies(action, arguments):
+            if action == "submit":
+                return {"status": "running", "conversation": self.A if arguments["prompt"] == "alpha" else self.B}
+            if action == "poll":
+                return {"status": "running", "conversation": arguments["conversation"]}
+            raise AssertionError(action)
+
+        self.worker(replies)
+        first = self.bridge.start("task", "alpha", folder=folder)
+        second = self.bridge.start("task", "beta", folder=folder)
+        self.assertEqual((first["status"], second["status"]), ("running", "running"))
+        self.assertNotEqual(self.bridge.read_job(first["job_id"])["conversation"],
+                            self.bridge.read_job(second["job_id"])["conversation"])
+
+    # ---- how many worker actions one poll may spend
+    def test_one_advance_spends_at_most_two_worker_actions(self):
+        self.capacity("4")
+
+        def replies(action, arguments):
+            if action == "submit":
+                return {"status": "running", "conversation": self.C}
+            if action == "poll":
+                return {"status": "running", "conversation": arguments.get("conversation", "")}
+            raise AssertionError(action)
+
+        self.save(self.record(1, conversation=self.A), self.record(2, conversation=self.B),
+                  self.record(3, conversation=self.C), self.record(4, status="queued"))
+        calls = self.worker(replies)
+        self.bridge.get_job(self.record(4)["job_id"])
+        self.assertEqual(self.actions(calls).count("poll"), 1)
+        self.assertEqual(self.actions(calls).count("submit"), 1)
+
+        self.save(self.record(5, conversation=self.A), self.record(6, conversation=self.B),
+                  self.record(7, conversation=self.C))
+        calls.clear()
+        self.bridge.get_job(self.record(5)["job_id"])
+        self.assertEqual(self.actions(calls), ["poll", "poll"])
+
+    # ---- a turn that has not reported its conversation address yet
+    def test_an_unbound_turn_is_polled_alone_until_it_reports_an_address(self):
+        self.capacity("4")
+        bind = {"ready": False}
+
+        def replies(action, arguments):
+            if action == "submit":
+                return {"status": "running", "conversation": self.C}
+            if action == "poll":
+                if not arguments.get("conversation"):
+                    if bind["ready"]:
+                        return {"status": "running", "conversation": self.A}
+                    return {"status": "running"}
+                return {"status": "running", "conversation": arguments["conversation"]}
+            raise AssertionError(action)
+
+        waiting = self.record(1, submitted_ns=time.time_ns(), scope="scope-x")
+        bound = self.record(2, conversation=self.B)
+        queued = self.record(3, status="queued")
+        self.save(waiting, bound, queued)
+        calls = self.worker(replies)
+        for job in (waiting, bound, queued):
+            before = len(calls)
+            self.bridge.get_job(job["job_id"])
+            self.assertEqual(self.actions(calls[before:]), ["poll"])
+            self.assertEqual(calls[-1][1]["conversation"], "")
+        self.assertEqual(self.actions(calls).count("submit"), 0)
+
+        bind["ready"] = True
+        view = self.bridge.get_job(waiting["job_id"])
+        self.assertEqual(view["status"], "running")
+        self.assertNotIn("submitted_ns", view)
+        self.assertEqual(self.bridge.read_job(waiting["job_id"])["conversation"], self.A)
+        self.assertEqual(self.bridge.load_scope_conversation("scope-x"), self.A)
+        before = len(calls)
+        self.bridge.get_job(queued["job_id"])
+        self.assertIn("submit", self.actions(calls[before:]))
+
+    def test_a_submitting_turn_binds_on_its_first_poll(self):
+        self.capacity("4")
+
+        def replies(action, arguments):
+            if action == "poll":
+                return {"status": "running", "conversation": self.A}
+            raise AssertionError(action)
+
+        turn = self.record(1, status="submitting")
+        self.save(turn)
+        self.worker(replies)
+        self.assertEqual(self.bridge.get_job(turn["job_id"])["status"], "running")
+        record = self.bridge.read_job(turn["job_id"])
+        self.assertEqual((record["status"], record["conversation"]), ("running", self.A))
+
+    def test_an_unbound_turn_is_released_after_the_bind_timeout(self):
+        self.capacity("4")
+
+        def replies(action, arguments):
+            if action == "submit":
+                return {"status": "running", "conversation": self.C}
+            if action == "poll":
+                return {"status": "running"}
+            raise AssertionError(action)
+
+        waiting = self.record(1, submitted_ns=time.time_ns())
+        queued = self.record(2, status="queued")
+        self.save(waiting, queued)
+        calls = self.worker(replies)
+        self.assertEqual(self.bridge.get_job(waiting["job_id"])["status"], "running")
+        later = time.time_ns() + (self.bridge.BIND_TIMEOUT + 1) * 10**9
+        before = len(calls)
+        with patch.object(self.bridge.time, "time_ns", return_value=later):
+            released = self.bridge.get_job(waiting["job_id"])
+        self.assertEqual((released["status"], released["reason"]), ("detached", "no_conversation"))
+        self.assertEqual(released["message"], self.RELEASED_MESSAGE)
+        self.assertEqual(calls[before:], [])
+        before = len(calls)
+        self.bridge.get_job(queued["job_id"])
+        self.assertIn("submit", self.actions(calls[before:]))
+
+    def test_capacity_one_and_a_pending_decision_never_release_an_unbound_turn(self):
+        def replies(action, arguments):
+            if action == "poll":
+                if arguments["prompt"] == "prompt 2":
+                    return {"status": "needs_confirmation"}
+                return {"status": "running"}
+            raise AssertionError(action)
+
+        self.capacity("1")
+        turn = self.record(1, submitted_ns=time.time_ns())
+        self.save(turn)
+        calls = self.worker(replies)
+        later = time.time_ns() + (self.bridge.BIND_TIMEOUT + 1) * 10**9
+        with patch.object(self.bridge.time, "time_ns", return_value=later):
+            self.assertEqual(self.bridge.get_job(turn["job_id"])["status"], "running")
+
+        # The expired unbound turn above must not be the reason the pending decision survives.
+        self.reset_state()
+        self.capacity("4")
+        pending = self.record(2, status="needs_confirmation", submitted_ns=time.time_ns())
+        self.save(pending)
+        before = len(calls)
+        with patch.object(self.bridge.time, "time_ns", return_value=later):
+            self.assertEqual(self.bridge.get_job(pending["job_id"])["status"], "needs_confirmation")
+        self.assertEqual(self.actions(calls[before:]), ["poll"])
+        self.assertEqual(calls[-1][1]["prompt"], "prompt 2")
+
+    def test_stop_and_quota_wait_for_an_unbound_turn(self):
+        self.capacity("4")
+        bind = {"ready": False}
+
+        def replies(action, arguments):
+            if action == "stop":
+                return {"status": "cancelled", "conversation": arguments["conversation"]}
+            if action == "quota":
+                return {"status": "ready"}
+            if action == "poll":
+                if not arguments.get("conversation"):
+                    if bind["ready"]:
+                        return {"status": "running", "conversation": self.A}
+                    return {"status": "running"}
+                return {"status": "running", "conversation": arguments["conversation"]}
+            raise AssertionError(action)
+
+        waiting = self.record(1, submitted_ns=time.time_ns())
+        bound = self.record(2, conversation=self.B)
+        self.save(waiting, bound)
+        calls = self.worker(replies)
+        self.assertEqual(self.bridge.get_quota()["status"], "busy")
+        self.assertNotIn("quota", self.actions(calls))
+        refused = self.bridge.stop_job(bound["job_id"])
+        self.assertEqual(refused["status"], "unavailable")
+        self.assertEqual(refused["message"], self.UNBOUND_MESSAGE)
+        self.assertEqual(self.actions(calls), ["poll"])
+        self.assertEqual(calls[0][1]["conversation"], "")
+        bind["ready"] = True
+        stopped = self.bridge.stop_job(bound["job_id"])
+        self.assertEqual(self.actions(calls)[-1], "stop")
+        self.assertEqual(calls[-1][1]["conversation"], self.B)
+        self.assertEqual(stopped["status"], "cancelled")
+
+    def test_status_reports_running_turns_and_the_capacity(self):
+        self.capacity("4")
+
+        def replies(action, arguments):
+            if action == "status":
+                return {"status": "ready"}
+            raise AssertionError(action)
+
+        self.save(self.record(1, conversation=self.A), self.record(2, status="queued"),
+                  self.record(3, status="completed", answer="done"))
+        self.worker(replies)
+        result = self.bridge.status()
+        self.assertEqual(result["running_jobs"], [self.record(1)["job_id"]])
+        self.assertEqual(result["max_running"], 4)
+        self.assertEqual(result["active_job"]["job_id"], self.record(1)["job_id"])
+        self.assertEqual(result["queue_length"], 1)
+
+    # ---- a poll that cannot switch back to this job's own conversation
+    def switch_failure_worker(self, hits):
+        """Polls answer from `hits`, keyed by the polled prompt; everything else keeps running."""
+        def replies(action, arguments):
+            if action != "poll":
+                raise AssertionError(action)
+            if arguments["prompt"] in hits:
+                return dict(hits[arguments["prompt"]]())
+            return {"status": "running", "conversation": arguments["conversation"]}
+        return self.worker(replies)
+
+    def test_a_poll_that_cannot_switch_back_keeps_the_turn_tracked(self):
+        self.capacity("4")
+        first = self.record(1, conversation=self.A, scope="scope-x")
+        second = self.record(2, conversation=self.B)
+        self.save(first, second)
+        self.bridge.save_scope_conversation("scope-x", self.A)
+        calls = self.switch_failure_worker({"prompt 1": self.switch_failed})
+        view = self.bridge.get_job(first["job_id"])
+        self.assertEqual((view["status"], view["reason"]), ("unavailable", self.SWITCH_FAILED_REASON))
+        self.assertEqual(view["message"], self.SWITCH_FAILED_MESSAGE)
+        self.assertNotIn("switch_fail_checks", view)
+        self.assertNotIn("switch_fail_since_ns", view)
+        self.assertEqual(self.actions(calls), ["poll", "poll"])
+        record = self.bridge.read_job(first["job_id"])
+        self.assertEqual((record["status"], record["conversation"]), ("unavailable", self.A))
+        self.assertEqual(record["switch_fail_checks"], 1)
+        self.assertEqual(self.bridge.load_scope_conversation("scope-x"), self.A)
+        self.assertEqual(self.bridge.read_job(second["job_id"])["status"], "running")
+
+    def test_three_hits_inside_the_grace_period_do_not_release_the_turn(self):
+        self.capacity("4")
+        first = self.record(1, conversation=self.A, scope="scope-x")
+        second = self.record(2, conversation=self.B)
+        self.save(first, second)
+        self.bridge.save_scope_conversation("scope-x", self.A)
+        self.switch_failure_worker({"prompt 1": self.switch_failed})
+        now = time.time_ns()
+        with patch.object(self.bridge.time, "time_ns", return_value=now):
+            for _ in range(3):
+                view = self.bridge.get_job(first["job_id"])
+        self.assertEqual((view["status"], view["reason"]), ("unavailable", self.SWITCH_FAILED_REASON))
+        self.assertEqual(self.bridge.read_job(first["job_id"])["switch_fail_checks"], 3)
+        self.assertEqual(self.bridge.load_scope_conversation("scope-x"), self.A)
+        self.assertEqual(self.bridge.read_job(second["job_id"])["status"], "running")
+
+    def test_three_hits_past_the_grace_period_release_the_turn(self):
+        self.capacity("4")
+        first = self.record(1, conversation=self.A, scope="scope-x")
+        second = self.record(2, conversation=self.B)
+        self.save(first, second)
+        self.bridge.save_scope_conversation("scope-x", self.A)
+        self.switch_failure_worker({"prompt 1": self.switch_failed})
+        now = time.time_ns()
+        with patch.object(self.bridge.time, "time_ns", return_value=now):
+            self.bridge.get_job(first["job_id"])
+            self.bridge.get_job(first["job_id"])
+        with patch.object(self.bridge.time, "time_ns", return_value=now + 31 * 10**9):
+            view = self.bridge.get_job(first["job_id"])
+        self.assertEqual((view["status"], view["reason"]), ("detached", "session_changed"))
+        self.assertEqual(view["message"], self.CHANGED_MESSAGE)
+        record = self.bridge.read_job(first["job_id"])
+        self.assertNotIn("switch_fail_checks", record)
+        self.assertNotIn("switch_fail_since_ns", record)
+        self.assertNotIn("prompt", record)
+        self.assertEqual(self.bridge.load_scope_conversation("scope-x"), "")
+        self.assertEqual(self.bridge.read_job(second["job_id"])["status"], "running")
+
+    def test_a_running_poll_restarts_the_switch_failure_count(self):
+        self.capacity("4")
+        first = self.record(1, conversation=self.A)
+        second = self.record(2, conversation=self.B)
+        self.save(first, second)
+        mode = {"hit": True}
+
+        def replies(action, arguments):
+            if action != "poll":
+                raise AssertionError(action)
+            if arguments["prompt"] == "prompt 1" and mode["hit"]:
+                return self.switch_failed()
+            return {"status": "running", "conversation": arguments["conversation"]}
+
+        self.worker(replies)
+        now = time.time_ns()
+        with patch.object(self.bridge.time, "time_ns", return_value=now):
+            self.bridge.get_job(first["job_id"])
+            self.bridge.get_job(first["job_id"])
+            mode["hit"] = False
+            self.assertEqual(self.bridge.get_job(first["job_id"])["status"], "running")
+        record = self.bridge.read_job(first["job_id"])
+        self.assertNotIn("switch_fail_checks", record)
+        self.assertNotIn("switch_fail_since_ns", record)
+        mode["hit"] = True
+        with patch.object(self.bridge.time, "time_ns", return_value=now + 31 * 10**9):
+            view = self.bridge.get_job(first["job_id"])
+            self.assertEqual((view["status"], view["reason"]), ("unavailable", self.SWITCH_FAILED_REASON))
+            self.bridge.get_job(first["job_id"])
+            self.assertEqual(self.bridge.read_job(first["job_id"])["switch_fail_checks"], 2)
+        with patch.object(self.bridge.time, "time_ns", return_value=now + 61 * 10**9):
+            view = self.bridge.get_job(first["job_id"])
+        self.assertEqual((view["status"], view["reason"]), ("detached", "session_changed"))
+        self.assertEqual(view["message"], self.CHANGED_MESSAGE)
+
+    def test_a_plain_unavailable_poll_restarts_the_switch_failure_count(self):
+        self.capacity("4")
+        first = self.record(1, conversation=self.A)
+        second = self.record(2, conversation=self.B)
+        self.save(first, second)
+        mode = {"hit": True}
+
+        def replies(action, arguments):
+            if action != "poll":
+                raise AssertionError(action)
+            if arguments["prompt"] == "prompt 1":
+                if mode["hit"]:
+                    return self.switch_failed()
+                return {"status": "unavailable", "message": "Gemini is not signed in."}
+            return {"status": "running", "conversation": arguments["conversation"]}
+
+        self.worker(replies)
+        now = time.time_ns()
+        with patch.object(self.bridge.time, "time_ns", return_value=now):
+            self.bridge.get_job(first["job_id"])
+            self.bridge.get_job(first["job_id"])
+            mode["hit"] = False
+            self.bridge.get_job(first["job_id"])
+        record = self.bridge.read_job(first["job_id"])
+        self.assertNotIn("switch_fail_checks", record)
+        self.assertNotIn("switch_fail_since_ns", record)
+        mode["hit"] = True
+        with patch.object(self.bridge.time, "time_ns", return_value=now + 31 * 10**9):
+            view = self.bridge.get_job(first["job_id"])
+            self.assertEqual(view["status"], "unavailable")
+            record = self.bridge.read_job(first["job_id"])
+            self.assertEqual(record["switch_fail_checks"], 1)
+            self.assertEqual(record["switch_fail_since_ns"], now + 31 * 10**9)
+            self.bridge.get_job(first["job_id"])
+        with patch.object(self.bridge.time, "time_ns", return_value=now + 61 * 10**9):
+            view = self.bridge.get_job(first["job_id"])
+        self.assertEqual((view["status"], view["reason"]), ("detached", "session_changed"))
+
+    def test_plain_unavailable_polls_never_release_the_turn(self):
+        self.capacity("4")
+        first = self.record(1, conversation=self.A, scope="scope-x")
+        second = self.record(2, conversation=self.B)
+        self.save(first, second)
+        self.bridge.save_scope_conversation("scope-x", self.A)
+        self.switch_failure_worker({"prompt 1": lambda: {"status": "unavailable",
+                                                         "message": "Gemini is not signed in."}})
+        now = time.time_ns()
+        for extra in (0, 0, 0, 31):
+            with patch.object(self.bridge.time, "time_ns", return_value=now + extra * 10**9):
+                view = self.bridge.get_job(first["job_id"])
+        self.assertEqual(view["status"], "unavailable")
+        self.assertNotIn("reason", view)
+        self.assertEqual(view["message"], "Gemini is not signed in.")
+        self.assertNotIn("switch_fail_checks", self.bridge.read_job(first["job_id"]))
+        self.assertEqual(self.bridge.load_scope_conversation("scope-x"), self.A)
+        self.assertEqual(self.bridge.read_job(second["job_id"])["status"], "running")
+
+    def test_capacity_one_releases_a_turn_after_the_switch_failure_run(self):
+        self.capacity("1")
+        first = self.record(1, conversation=self.A, scope="scope-x")
+        self.save(first)
+        self.bridge.save_scope_conversation("scope-x", self.A)
+        calls = self.switch_failure_worker({"prompt 1": self.switch_failed})
+        now = time.time_ns()
+        with patch.object(self.bridge.time, "time_ns", return_value=now):
+            self.bridge.get_job(first["job_id"])
+            self.bridge.get_job(first["job_id"])
+        with patch.object(self.bridge.time, "time_ns", return_value=now + 31 * 10**9):
+            view = self.bridge.get_job(first["job_id"])
+        self.assertEqual((view["status"], view["reason"]), ("detached", "session_changed"))
+        self.assertEqual(view["message"], self.CHANGED_MESSAGE)
+        self.assertEqual(self.actions(calls), ["poll", "poll", "poll"])
+        self.assertEqual(self.bridge.load_scope_conversation("scope-x"), "")
+
+    # ---- a confirmation card that belongs to another conversation
+    def test_a_card_wait_poll_keeps_the_turn_tracked_and_the_others_refreshed(self):
+        self.capacity("4")
+        first = self.record(1, conversation=self.A, scope="scope-x")
+        second = self.record(2, conversation=self.B)
+        self.save(first, second)
+        self.bridge.save_scope_conversation("scope-x", self.A)
+        calls = self.switch_failure_worker({"prompt 1": self.card_wait})
+        view = self.bridge.get_job(first["job_id"])
+        self.assertEqual((view["status"], view["reason"]), ("unavailable", self.CARD_WAIT_REASON))
+        self.assertEqual(view["message"], self.CARD_WAIT_MESSAGE)
+        record = self.bridge.read_job(first["job_id"])
+        self.assertEqual((record["status"], record["conversation"]), ("unavailable", self.A))
+        self.assertNotIn(record["status"], self.bridge.TERMINAL)
+        self.assertNotIn("switch_fail_checks", record)
+        self.assertNotIn("switch_fail_since_ns", record)
+        self.assertEqual(self.bridge.load_scope_conversation("scope-x"), self.A)
+        # The card waits elsewhere: the other turn is still polled, with its own address.
+        self.assertEqual(self.actions(calls), ["poll", "poll"])
+        self.assertEqual([arguments["conversation"] for action, arguments in calls], [self.A, self.B])
+        other = self.bridge.get_job(second["job_id"])
+        self.assertEqual(other["status"], "running")
+        self.assertEqual(self.bridge.read_job(second["job_id"])["conversation"], self.B)
+
+    def test_card_wait_polls_never_release_the_turn(self):
+        self.capacity("4")
+        first = self.record(1, conversation=self.A, scope="scope-x")
+        second = self.record(2, conversation=self.B)
+        self.save(first, second)
+        self.bridge.save_scope_conversation("scope-x", self.A)
+        calls = self.switch_failure_worker({"prompt 1": self.card_wait})
+        now = time.time_ns()
+        for extra in (0, 0, 0, 31):
+            with patch.object(self.bridge.time, "time_ns", return_value=now + extra * 10**9):
+                view = self.bridge.get_job(first["job_id"])
+        self.assertEqual((view["status"], view["reason"]), ("unavailable", self.CARD_WAIT_REASON))
+        self.assertEqual(view["message"], self.CARD_WAIT_MESSAGE)
+        record = self.bridge.read_job(first["job_id"])
+        self.assertEqual((record["status"], record["conversation"]), ("unavailable", self.A))
+        self.assertNotIn("switch_fail_checks", record)
+        self.assertNotIn("switch_fail_since_ns", record)
+        self.assertEqual(self.bridge.load_scope_conversation("scope-x"), self.A)
+        self.assertEqual(self.bridge.read_job(second["job_id"])["status"], "running")
+        self.assertEqual(self.actions(calls), ["poll"] * 8)
+
+    def test_a_card_wait_poll_restarts_the_switch_failure_count(self):
+        self.capacity("4")
+        first = self.record(1, conversation=self.A)
+        second = self.record(2, conversation=self.B)
+        self.save(first, second)
+        results = [self.switch_failed, self.switch_failed, self.card_wait,
+                   self.switch_failed, self.switch_failed]
+
+        def replies(action, arguments):
+            if action != "poll":
+                raise AssertionError(action)
+            if arguments["prompt"] == "prompt 1":
+                return results.pop(0)()
+            return {"status": "running", "conversation": arguments["conversation"]}
+
+        self.worker(replies)
+        now = time.time_ns()
+        with patch.object(self.bridge.time, "time_ns", return_value=now):
+            self.bridge.get_job(first["job_id"])
+            self.bridge.get_job(first["job_id"])
+        self.assertEqual(self.bridge.read_job(first["job_id"])["switch_fail_checks"], 2)
+        with patch.object(self.bridge.time, "time_ns", return_value=now + 20 * 10**9):
+            view = self.bridge.get_job(first["job_id"])
+        self.assertEqual((view["status"], view["reason"]), ("unavailable", self.CARD_WAIT_REASON))
+        record = self.bridge.read_job(first["job_id"])
+        self.assertNotIn("switch_fail_checks", record)
+        self.assertNotIn("switch_fail_since_ns", record)
+        # Without the restart the next hit would be the third one, past the grace period.
+        with patch.object(self.bridge.time, "time_ns", return_value=now + 31 * 10**9):
+            view = self.bridge.get_job(first["job_id"])
+            self.assertEqual((view["status"], view["reason"]), ("unavailable", self.SWITCH_FAILED_REASON))
+            record = self.bridge.read_job(first["job_id"])
+            self.assertEqual(record["switch_fail_checks"], 1)
+            self.assertEqual(record["switch_fail_since_ns"], now + 31 * 10**9)
+            view = self.bridge.get_job(first["job_id"])
+        self.assertEqual((view["status"], view["reason"]), ("unavailable", self.SWITCH_FAILED_REASON))
+        record = self.bridge.read_job(first["job_id"])
+        self.assertEqual((record["status"], record["switch_fail_checks"], record["conversation"]),
+                         ("unavailable", 2, self.A))
+        self.assertEqual(results, [])
+
+    def test_a_card_wait_turn_holds_new_turns_back_until_the_card_is_handled(self):
+        self.capacity("4")
+        first = self.record(1, conversation=self.A)
+        second = self.record(2, conversation=self.B)
+        queued = self.record(3, status="queued")
+        self.save(first, second, queued)
+        card = {"waiting": True}
+
+        def replies(action, arguments):
+            if action == "submit":
+                return {"status": "running", "conversation": self.C}
+            if action == "poll":
+                if arguments["prompt"] == "prompt 1" and card["waiting"]:
+                    return self.card_wait()
+                return {"status": "running", "conversation": arguments["conversation"]}
+            raise AssertionError(action)
+
+        calls = self.worker(replies)
+        self.assertEqual(self.bridge.get_job(first["job_id"])["status"], "unavailable")
+        before = len(calls)
+        view = self.bridge.get_job(queued["job_id"])
+        self.assertEqual((view["status"], view["waiting_for"]), ("queued", "unavailable"))
+        self.assertNotIn("submit", self.actions(calls))
+        # Nothing is sent while the card waits, and the other turn is still refreshed.
+        self.assertEqual(self.actions(calls[before:]), ["poll", "poll"])
+        self.assertIn("prompt 2", [arguments["prompt"] for action, arguments in calls[before:]])
+        card["waiting"] = False
+        for _ in range(2):
+            view = self.bridge.get_job(queued["job_id"])
+            if view["status"] != "queued":
+                break
+        self.assertEqual(self.actions(calls).count("submit"), 1)
+        self.assertNotEqual(view["status"], "queued")
+        self.assertEqual(self.bridge.read_job(queued["job_id"])["conversation"], self.C)
+
+    def test_a_card_wait_ends_when_a_later_poll_no_longer_sees_the_card(self):
+        self.capacity("4")
+        first = self.record(1, conversation=self.A)
+        second = self.record(2, conversation=self.B)
+        queued = self.record(3, status="queued")
+        self.save(first, second, queued)
+        card = {"waiting": True}
+
+        def replies(action, arguments):
+            if action == "submit":
+                return {"status": "running", "conversation": self.C}
+            if action == "poll":
+                if arguments["prompt"] == "prompt 1":
+                    if card["waiting"]:
+                        return self.card_wait()
+                    return {"status": "unavailable", "message": "Gemini is not signed in."}
+                return {"status": "running", "conversation": arguments["conversation"]}
+            raise AssertionError(action)
+
+        calls = self.worker(replies)
+        view = self.bridge.get_job(first["job_id"])
+        self.assertEqual((view["status"], view["reason"]), ("unavailable", self.CARD_WAIT_REASON))
+        self.assertEqual((self.bridge.get_job(queued["job_id"])["status"],), ("queued",))
+        self.assertNotIn("submit", self.actions(calls))
+        card["waiting"] = False
+        view = self.bridge.get_job(first["job_id"])
+        self.assertEqual(view["status"], "unavailable")
+        # The reason belongs to the poll that saw the card; a plain result drops it.
+        self.assertNotIn("reason", view)
+        self.assertNotIn("reason", self.bridge.read_job(first["job_id"]))
+        # The card no longer blocks: only the refresh budget keeps one call from submitting.
+        for _ in range(2):
+            before = len(calls)
+            view = self.bridge.get_job(queued["job_id"])
+            if view["status"] != "queued":
+                break
+            self.assertEqual(self.actions(calls[before:]), ["poll", "poll"])
+        self.assertEqual(self.actions(calls).count("submit"), 1)
+        self.assertNotEqual(view["status"], "queued")
+        self.assertEqual(self.bridge.read_job(queued["job_id"])["conversation"], self.C)
+
+    def test_stopping_a_card_wait_turn_releases_it_with_the_card_reason(self):
+        self.capacity("4")
+        first = self.record(1, conversation=self.A, scope="scope-x")
+        second = self.record(2, conversation=self.B)
+        self.save(first, second)
+        self.bridge.save_scope_conversation("scope-x", self.A)
+
+        def replies(action, arguments):
+            if action == "poll":
+                if arguments["prompt"] == "prompt 1":
+                    return self.card_wait()
+                return {"status": "running", "conversation": arguments["conversation"]}
+            if action == "stop":
+                return {"status": "detached", "reason": self.CARD_WAIT_REASON,
+                        "message": self.CARD_STOP_MESSAGE}
+            raise AssertionError(action)
+
+        calls = self.worker(replies)
+        self.assertEqual(self.bridge.get_job(first["job_id"])["status"], "unavailable")
+        stopped = self.bridge.stop_job(first["job_id"])
+        self.assertEqual((stopped["status"], stopped["reason"]), ("detached", self.CARD_WAIT_REASON))
+        self.assertEqual(stopped["message"], self.CARD_STOP_MESSAGE)
+        self.assertEqual(self.actions(calls)[-1], "stop")
+        self.assertEqual(calls[-1][1]["conversation"], self.A)
+        record = self.bridge.read_job(first["job_id"])
+        self.assertNotIn("prompt", record)
+        self.assertEqual(self.bridge.load_scope_conversation("scope-x"), "")
+        self.assertEqual(self.bridge.read_job(second["job_id"])["status"], "running")
+
+    # ---- how many worker actions one poll may spend when a refresh frees a slot
+    def full_queue(self):
+        self.capacity("4")
+        jobs = [self.record(index, conversation=address, last_refresh_ns=index * 100)
+                for index, address in ((1, self.A), (2, self.B), (3, self.C), (4, self.D))]
+        queued = self.record(5, status="queued")
+        self.save(*jobs, queued)
+        return jobs, queued
+
+    def test_a_slot_freed_by_the_first_refresh_is_filled_in_the_same_call(self):
+        jobs, queued = self.full_queue()
+
+        def replies(action, arguments):
+            if action == "submit":
+                return {"status": "running", "conversation": self.E}
+            if action == "poll":
+                if arguments["prompt"] == "prompt 1":
+                    return {"status": "completed", "answer": "done",
+                            "conversation": arguments["conversation"]}
+                return {"status": "running", "conversation": arguments["conversation"]}
+            raise AssertionError(action)
+
+        calls = self.worker(replies)
+        view = self.bridge.get_job(queued["job_id"])
+        self.assertEqual(self.actions(calls), ["poll", "submit"])
+        self.assertEqual(view["status"], "running")
+        self.assertEqual(self.bridge.read_job(jobs[0]["job_id"])["status"], "completed")
+        self.assertEqual(self.bridge.read_job(jobs[1]["job_id"])["status"], "running")
+
+    def test_a_slot_freed_by_the_second_refresh_waits_for_the_next_call(self):
+        jobs, queued = self.full_queue()
+
+        def replies(action, arguments):
+            if action == "submit":
+                return {"status": "running", "conversation": self.E}
+            if action == "poll":
+                if arguments["prompt"] == "prompt 2":
+                    return {"status": "completed", "answer": "done",
+                            "conversation": arguments["conversation"]}
+                return {"status": "running", "conversation": arguments["conversation"]}
+            raise AssertionError(action)
+
+        calls = self.worker(replies)
+        view = self.bridge.get_job(queued["job_id"])
+        self.assertEqual(self.actions(calls), ["poll", "poll"])
+        self.assertEqual(view["status"], "queued")
+        self.assertEqual(self.bridge.read_job(jobs[1]["job_id"])["status"], "completed")
+        calls.clear()
+        view = self.bridge.get_job(queued["job_id"])
+        self.assertEqual(self.actions(calls), ["poll", "submit"])
+        self.assertEqual(view["status"], "running")
+
+    def test_refreshes_start_with_the_polled_turn_then_the_least_recently_refreshed(self):
+        self.capacity("4")
+        stale = self.record(1, conversation=self.A, last_refresh_ns=100)
+        middle = self.record(2, conversation=self.B, last_refresh_ns=200)
+        fresh = self.record(3, conversation=self.C, last_refresh_ns=300)
+        self.save(stale, middle, fresh)
+        calls = self.worker(lambda action, arguments: {"status": "running",
+                                                       "conversation": arguments["conversation"]})
+        self.bridge.get_job(fresh["job_id"])
+        self.assertEqual([arguments["prompt"] for action, arguments in calls if action == "poll"],
+                         ["prompt 3", "prompt 1"])
+
+    def test_a_turn_that_only_waits_for_capacity_reports_no_blocker(self):
+        self.capacity("2")
+        self.save(self.record(1, conversation=self.A), self.record(2, conversation=self.B))
+        calls = self.worker(lambda action, arguments: {"status": "running",
+                                                       "conversation": arguments["conversation"]})
+        view = self.bridge.start("task", "beta")
+        self.assertEqual(view["status"], "queued")
+        self.assertNotIn("waiting_for", view)
+        self.assertEqual(view["message"], "Waiting for a free turn. Poll this job ID with get_job in "
+                                          "a few seconds. Do not resubmit.")
+        self.assertEqual(self.actions(calls), ["poll", "poll"])
 
 
 if __name__ == "__main__":
