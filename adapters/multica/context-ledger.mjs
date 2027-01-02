@@ -107,10 +107,23 @@ const optionalString = (value) => (typeof value === "string" && value ? value : 
 //
 // fsImpl defaults to node:fs and must provide mkdirSync, readFileSync,
 // writeFileSync, renameSync and unlinkSync. nowImpl supplies updatedAt.
-export function createContextLedger({ dir, fsImpl = fs, nowImpl = () => Date.now() } = {}) {
-  const ledgerDir = resolveLedgerDir({ dir })
+export function createContextLedger({ dir, env = process.env, fsImpl = fs, nowImpl = () => Date.now() } = {}) {
+  const ledgerDir = resolveLedgerDir({ dir, env })
   const fileOf = (scopeKey) => path.join(ledgerDir, ledgerFileName(scopeKey))
   const forceFullFileOf = (scopeKey) => path.join(ledgerDir, `${createHash("sha256").update(scopeKey).digest("hex")}.force-full.json`)
+
+  const retryWin32 = (fn) => {
+    const canRetry = fsImpl === fs && process.platform === "win32"
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return fn()
+      } catch (error) {
+        const transient = error?.code === "EPERM" || error?.code === "EBUSY" || error?.code === "EACCES"
+        if (!canRetry || !transient || attempt >= 3) throw error
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15 * (attempt + 1))
+      }
+    }
+  }
 
   // writeAtomic writes JSON to a temporary file next to the target and renames
   // it over the target; a failure leaves the target as it was.
@@ -119,7 +132,7 @@ export function createContextLedger({ dir, fsImpl = fs, nowImpl = () => Date.now
     try {
       fsImpl.mkdirSync(ledgerDir, { recursive: true, mode: 0o700 })
       fsImpl.writeFileSync(tmp, JSON.stringify(value), { mode: 0o600 })
-      fsImpl.renameSync(tmp, file)
+      retryWin32(() => fsImpl.renameSync(tmp, file))
     } catch (error) {
       try { fsImpl.unlinkSync(tmp) } catch {}
       throw error
@@ -127,7 +140,7 @@ export function createContextLedger({ dir, fsImpl = fs, nowImpl = () => Date.now
   }
   const removeIfExists = (file) => {
     try {
-      fsImpl.unlinkSync(file)
+      retryWin32(() => fsImpl.unlinkSync(file))
       return true
     } catch (error) {
       if (error?.code === "ENOENT") return false

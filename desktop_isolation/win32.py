@@ -17,7 +17,13 @@ CREATE_NEW_PROCESS_GROUP = 0x00000200
 CREATE_BREAKAWAY_FROM_JOB = 0x01000000
 STARTF_USESTDHANDLES = 0x00000100
 EXTENDED_STARTUPINFO_PRESENT = 0x00080000
+PROC_THREAD_ATTRIBUTE_PARENT_PROCESS = 0x00020000
 PROC_THREAD_ATTRIBUTE_HANDLE_LIST = 0x00020002
+PROCESS_CREATE_PROCESS = 0x0080
+PROCESS_DUP_HANDLE = 0x0040
+DUPLICATE_CLOSE_SOURCE = 0x00000001
+DUPLICATE_SAME_ACCESS = 0x00000002
+TH32CS_SNAPPROCESS = 0x00000002
 GENERIC_READ = 0x80000000
 GENERIC_WRITE = 0x40000000
 FILE_SHARE_READ = 0x00000001
@@ -71,6 +77,21 @@ class ProcessInformation(ctypes.Structure):
     ]
 
 
+class ProcessEntry32W(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", wintypes.DWORD),
+        ("cntUsage", wintypes.DWORD),
+        ("th32ProcessID", wintypes.DWORD),
+        ("th32DefaultHeapID", ctypes.c_void_p),
+        ("th32ModuleID", wintypes.DWORD),
+        ("cntThreads", wintypes.DWORD),
+        ("th32ParentProcessID", wintypes.DWORD),
+        ("pcPriClassBase", wintypes.LONG),
+        ("dwFlags", wintypes.DWORD),
+        ("szExeFile", wintypes.WCHAR * 260),
+    ]
+
+
 def _apis():
     if os.name != "nt":
         raise OSError("Win32 desktop isolation is available only on Windows.")
@@ -92,6 +113,8 @@ def _apis():
     user32.GetWindowTextW.restype = ctypes.c_int
     user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
     user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    user32.GetShellWindow.argtypes = []
+    user32.GetShellWindow.restype = wintypes.HWND
     kernel32.CreateProcessW.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, ctypes.c_void_p, ctypes.c_void_p, wintypes.BOOL, wintypes.DWORD, ctypes.c_void_p, wintypes.LPCWSTR, ctypes.POINTER(StartupInfoEx), ctypes.POINTER(ProcessInformation)]
     kernel32.CreateProcessW.restype = wintypes.BOOL
     kernel32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(SecurityAttributes), wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
@@ -114,7 +137,138 @@ def _apis():
     kernel32.TerminateProcess.restype = wintypes.BOOL
     kernel32.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
     kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+    kernel32.GetCurrentProcess.argtypes = []
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel32.DuplicateHandle.argtypes = [
+        wintypes.HANDLE, wintypes.HANDLE, wintypes.HANDLE,
+        ctypes.POINTER(wintypes.HANDLE), wintypes.DWORD, wintypes.BOOL, wintypes.DWORD,
+    ]
+    kernel32.DuplicateHandle.restype = wintypes.BOOL
+    kernel32.GetCurrentProcessId.argtypes = []
+    kernel32.GetCurrentProcessId.restype = wintypes.DWORD
+    kernel32.ProcessIdToSessionId.argtypes = [wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
+    kernel32.ProcessIdToSessionId.restype = wintypes.BOOL
+    kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    kernel32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(ProcessEntry32W)]
+    kernel32.Process32FirstW.restype = wintypes.BOOL
+    kernel32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(ProcessEntry32W)]
+    kernel32.Process32NextW.restype = wintypes.BOOL
     return user32, kernel32
+
+
+def _find_shell_parent_pid(user32, kernel32):
+    """Find same-session explorer.exe PID to inherit its jobless parent context."""
+    hwnd = user32.GetShellWindow()
+    if hwnd:
+        pid = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if pid.value:
+            return int(pid.value)
+    my_session = wintypes.DWORD()
+    if not kernel32.ProcessIdToSessionId(kernel32.GetCurrentProcessId(), ctypes.byref(my_session)):
+        return 0
+    snap = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+    if not snap or snap == INVALID_HANDLE_VALUE:
+        return 0
+    try:
+        entry = ProcessEntry32W()
+        entry.dwSize = ctypes.sizeof(ProcessEntry32W)
+        ok = kernel32.Process32FirstW(snap, ctypes.byref(entry))
+        while ok:
+            if str(entry.szExeFile).casefold() == "explorer.exe":
+                sess = wintypes.DWORD()
+                if kernel32.ProcessIdToSessionId(entry.th32ProcessID, ctypes.byref(sess)) and sess.value == my_session.value:
+                    return int(entry.th32ProcessID)
+            ok = kernel32.Process32NextW(snap, ctypes.byref(entry))
+    finally:
+        kernel32.CloseHandle(snap)
+    return 0
+
+
+def _launch_via_parent_process(user32, kernel32, command, workdir, desktop_name, nul_handle=None):
+    """Spawn on the isolated desktop under explorer.exe so nested KILL_ON_JOB_CLOSE jobs never kill the app."""
+    parent_pid = _find_shell_parent_pid(user32, kernel32)
+    if not parent_pid:
+        return None
+    can_dup = True
+    parent_handle = kernel32.OpenProcess(PROCESS_CREATE_PROCESS | PROCESS_DUP_HANDLE, False, parent_pid)
+    if not parent_handle:
+        can_dup = False
+        parent_handle = kernel32.OpenProcess(PROCESS_CREATE_PROCESS, False, parent_pid)
+    if not parent_handle:
+        return None
+    attr_buf = None
+    attr_initialized = False
+    remote_nul = wintypes.HANDLE()
+    has_remote_nul = False
+    handle_list = None
+    info = ProcessInformation()
+    try:
+        if nul_handle and can_dup:
+            cur_proc = kernel32.GetCurrentProcess()
+            if kernel32.DuplicateHandle(
+                cur_proc, nul_handle, parent_handle, ctypes.byref(remote_nul),
+                0, True, DUPLICATE_SAME_ACCESS,
+            ) and remote_nul.value:
+                has_remote_nul = True
+        attr_count = 2 if has_remote_nul else 1
+        attr_size = SIZE_T(0)
+        kernel32.InitializeProcThreadAttributeList(None, attr_count, 0, ctypes.byref(attr_size))
+        if attr_size.value == 0:
+            return None
+        attr_buf = ctypes.create_string_buffer(attr_size.value)
+        if not kernel32.InitializeProcThreadAttributeList(attr_buf, attr_count, 0, ctypes.byref(attr_size)):
+            return None
+        attr_initialized = True
+        parent_val = wintypes.HANDLE(parent_handle)
+        if not kernel32.UpdateProcThreadAttribute(
+            attr_buf,
+            0,
+            PROC_THREAD_ATTRIBUTE_PARENT_PROCESS,
+            ctypes.byref(parent_val),
+            ctypes.sizeof(parent_val),
+            None,
+            None,
+        ):
+            return None
+        startup_ex = StartupInfoEx()
+        startup_ex.StartupInfo.cb = ctypes.sizeof(StartupInfoEx)
+        startup_ex.StartupInfo.lpDesktop = "WinSta0\\" + desktop_name
+        inherit_handles = False
+        if has_remote_nul:
+            handle_list = (wintypes.HANDLE * 1)(remote_nul.value)
+            if not kernel32.UpdateProcThreadAttribute(
+                attr_buf,
+                0,
+                PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                handle_list,
+                ctypes.sizeof(handle_list),
+                None,
+                None,
+            ):
+                return None
+            startup_ex.StartupInfo.dwFlags = STARTF_USESTDHANDLES
+            startup_ex.StartupInfo.hStdInput = remote_nul.value
+            startup_ex.StartupInfo.hStdOutput = remote_nul.value
+            startup_ex.StartupInfo.hStdError = remote_nul.value
+            inherit_handles = True
+        startup_ex.lpAttributeList = ctypes.cast(attr_buf, ctypes.c_void_p)
+        line = ctypes.create_unicode_buffer(subprocess.list2cmdline(command))
+        flags = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | EXTENDED_STARTUPINFO_PRESENT
+        if not kernel32.CreateProcessW(
+            command[0], line, None, None, inherit_handles, flags, None, workdir,
+            ctypes.byref(startup_ex), ctypes.byref(info),
+        ):
+            return None
+        kernel32.CloseHandle(info.hThread)
+        return IsolatedProcess(kernel32, info.hProcess, info.dwProcessId, launch_method="breakaway_parent")
+    finally:
+        if has_remote_nul:
+            kernel32.DuplicateHandle(parent_handle, remote_nul.value, None, None, 0, False, DUPLICATE_CLOSE_SOURCE)
+        if attr_initialized:
+            kernel32.DeleteProcThreadAttributeList(attr_buf)
+        kernel32.CloseHandle(parent_handle)
 
 
 def _object_name(user32, handle):
@@ -235,6 +389,13 @@ class IsolatedDesktop:
         workdir = str(Path(cwd).resolve()) if cwd else None
         launch_method = "breakaway"
         try:
+            # Prefer reparenting under same-session explorer.exe FIRST: under nested
+            # Windows Job Objects (outer KILL_ON_JOB_CLOSE without breakaway + inner
+            # SILENT_BREAKAWAY_OK), CREATE_BREAKAWAY_FROM_JOB succeeds while leaving
+            # the child trapped in the outer job.
+            parent_proc = _launch_via_parent_process(self._user32, kernel32, command, workdir, self.name, nul_handle=nul_handle)
+            if parent_proc is not None:
+                return parent_proc
             attr_size = SIZE_T(0)
             kernel32.InitializeProcThreadAttributeList(None, 1, 0, ctypes.byref(attr_size))
             if attr_size.value == 0:
@@ -268,9 +429,14 @@ class IsolatedDesktop:
                 err = ctypes.get_last_error()
                 if err != ERROR_ACCESS_DENIED:
                     raise ctypes.WinError(err)
-                # Parent Job Object may forbid breakaway; retry strictly on the SAME isolated desktop.
+                # Parent Job Object forbids breakaway (e.g. Multica daemon per-task job with
+                # KILL_ON_JOB_CLOSE). Reparent under same-session explorer.exe so the isolated app
+                # survives when this task exits, while still binding strictly to self.name.
                 if input_desktop_name() == self.name:
                     raise RuntimeError("Refusing to launch on the visible input desktop.")
+                parent_proc = _launch_via_parent_process(self._user32, kernel32, command, workdir, self.name)
+                if parent_proc is not None:
+                    return parent_proc
                 retry_flags = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | EXTENDED_STARTUPINFO_PRESENT
                 line = ctypes.create_unicode_buffer(subprocess.list2cmdline(command))
                 if not kernel32.CreateProcessW(command[0], line, None, None, True, retry_flags, None, workdir, ctypes.byref(startup_ex), ctypes.byref(info)):

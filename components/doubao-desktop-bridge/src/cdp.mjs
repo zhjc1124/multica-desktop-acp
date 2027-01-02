@@ -44,7 +44,7 @@ async function getJSON(url, ms = 1500, fetchImpl = fetch) {
 // something that isn't a DevTools endpoint) answers there.
 export async function targets(port, fetchImpl = fetch) {
   try {
-    const list = await getJSON(`http://127.0.0.1:${port}/json/list`, 1500, fetchImpl)
+    const list = await getJSON(`http://127.0.0.1:${port}/json/list`, 3000, fetchImpl)
     return Array.isArray(list) ? list : null
   } catch {
     return null
@@ -231,7 +231,7 @@ export function launchDetachedWin32(command, argv, { desktopName = "", run = exe
         encoding: "utf8", timeout: 25000, windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
       })
       const result = JSON.parse(String(output).trim().split(/\r?\n/).at(-1))
-      const validMethod = result.launch_method === "breakaway" || result.launch_method === "isolated_no_breakaway"
+      const validMethod = result.launch_method === "breakaway" || result.launch_method === "breakaway_parent" || result.launch_method === "isolated_no_breakaway"
       if (!Number.isInteger(result.pid) || result.desktop !== desktopName || result.input_desktop === desktopName || !validMethod) {
         return { method: "failed", error: "Desktop helper returned an invalid launch result." }
       }
@@ -293,6 +293,8 @@ export class App {
     this.profile = path.join(dataDir, "profile")
     this.portFile = path.join(dataDir, "port")
     this.launchedFile = path.join(dataDir, "launched")
+    this.startLockFile = path.join(dataDir, "start.lock")
+    this._startInFlight = null
   }
 
   savedPort() {
@@ -382,77 +384,144 @@ export class App {
   // single-instance app hands a second launch to it and keeps the old port
   // (#1117), and the port file is written only once a port is seen to be
   // this app's.
+  async _acquireStartLock(until, signal) {
+    fs.mkdirSync(this.dataDir, { recursive: true })
+    const lockFile = this.startLockFile
+    for (;;) {
+      try {
+        const fd = fs.openSync(lockFile, "wx")
+        fs.writeSync(fd, JSON.stringify({ pid: process.pid, at: Date.now() }))
+        fs.closeSync(fd)
+        return () => {
+          try {
+            const j = JSON.parse(fs.readFileSync(lockFile, "utf8"))
+            if (j?.pid === process.pid) fs.unlinkSync(lockFile)
+          } catch {}
+        }
+      } catch (e) {
+        if (e.code !== "EEXIST") return () => {}
+        let stale = false
+        try {
+          const j = JSON.parse(fs.readFileSync(lockFile, "utf8"))
+          if (j?.pid && j.pid !== process.pid) {
+            try { process.kill(j.pid, 0) } catch { stale = true }
+          }
+          if (!stale && Date.now() - fs.statSync(lockFile).mtimeMs > 60000) stale = true
+        } catch {
+          try { if (Date.now() - fs.statSync(lockFile).mtimeMs > 60000) stale = true } catch { stale = true }
+        }
+        if (stale) {
+          try { fs.unlinkSync(lockFile) } catch {}
+          continue
+        }
+      }
+      signal?.throwIfAborted()
+      if (Date.now() >= until) return null
+      await sleep(250, signal)
+    }
+  }
+
   async start({ timeout = 45000, signal } = {}) {
     const up = await this.running()
     if (up) {
       if (this.staleCopy(up)) throw this.staleError()
       return up
     }
-    if (!fs.existsSync(this.binary)) throw Object.assign(Error(`${this.binary} is not installed`), { code: "app_missing" })
+    if (this._startInFlight) return this._startInFlight
+    const task = this._startSerialized({ timeout, signal })
+    this._startInFlight = task
+    try {
+      return await task
+    } finally {
+      if (this._startInFlight === task) this._startInFlight = null
+    }
+  }
+
+  async _startSerialized({ timeout = 45000, signal } = {}) {
     this.startedAt = Date.now()
     const until = this.startedAt + timeout
-    const mine = `--user-data-dir=${this.profile}`
-    const others = this.others()
-    const own = others.map(portIn).find((n, i) => n && others[i].includes(mine))
-    if (own) {
-      this.assertDesktop(own)
-      if (this.staleCopy(own)) throw this.staleError()
-      return this.waitOn(own, until, signal)
-    }
-    // A copy the user opened themselves takes the new one's launch and
-    // the new one quits: there would be nothing to wait for. Its profile
-    // can't be driven either (Chromium allows debugging only off the
-    // default profile), so the user has to quit it. Windows keeps a copy
-    // per profile, so there it is no hindrance.
-    if (this.platform !== "win32" && others.some((c) => !c.includes(mine)))
-      throw Object.assign(Error(`${path.basename(this.binary)} is already running from another profile`), { code: "app_busy" })
-    fs.mkdirSync(this.profile, { recursive: true })
-    const port = await freePort()
-    const args = [`--remote-debugging-port=${port}`, `--user-data-dir=${this.profile}`, ...this.args]
-    const [command, argv] = this.launch(args)
-    const bundle = this.bundle()
-    const mark = () => {
-      // the copy is started the way launch() says, whether or not it comes
-      // up: a later start may reuse it, and the port says which copy it is
-      try { fs.writeFileSync(this.launchedFile, `${this.desktopName ? `desktop=${this.desktopName} ` : ""}${bundle ? "open" : "spawn"} ${port}`) } catch {}
-    }
-    // On Windows the app must leave the caller's job object: a job with
-    // KILL_ON_JOB_CLOSE would otherwise kill the window the moment this turn
-    // ends. An injected spawn (unit tests, custom callers) keeps the old path.
-    let detached = null
-    if (this.platform === "win32" && !bundle && this.spawn === nodeSpawn) {
-      try {
-        detached = await this.launchWin32(command, argv, this.desktopName ? { desktopName: this.desktopName } : undefined)
-      } catch {
-        detached = { method: "spawn", warning: "breakaway_fallback:spawn" }
+    const releaseLock = await this._acquireStartLock(until, signal)
+    if (!releaseLock) {
+      const up = await this.running()
+      if (up) {
+        if (this.staleCopy(up)) throw this.staleError()
+        return up
       }
-      if (this.desktopName && (!detached || detached.method === "spawn" || detached.method === "failed")) {
-        throw Object.assign(Error(detached?.error || "Isolated desktop launch failed; refusing the default desktop."), { code: "isolated_launch_failed" })
-      }
-      if (detached?.warning) process.stderr.write(`[doubao-acp] warning: ${detached.warning}\n`)
-      if (detached && detached.method !== "spawn") {
-        mark()
-        return this.waitOn(port, until, signal)
-      }
+      throw Object.assign(Error(`${path.basename(this.binary)} did not open its debugging port in ${Math.round((until - this.startedAt) / 1000)}s`), { code: "app_start_timeout" })
     }
-    const child = this.spawn(command, argv, {
-      detached: true,
-      stdio: bundle ? ["ignore", "ignore", "pipe"] : "ignore",
-    })
-    child.unref?.()
-    if (bundle) {
-      try {
-        await openSettled(child, { until, startedAt: this.startedAt, what: path.basename(this.binary), signal })
-      } catch (e) {
-        // a refused bundle is over, and gets no marker; one still starting
-        // when the deadline or the signal came may still come up on port,
-        // so it is marked as this version's and the next start reuses it
-        if (e?.code !== "app_launch_failed") mark()
-        throw e
+    try {
+      const up = await this.running()
+      if (up) {
+        if (this.staleCopy(up)) throw this.staleError()
+        return up
       }
+      if (!fs.existsSync(this.binary)) throw Object.assign(Error(`${this.binary} is not installed`), { code: "app_missing" })
+      const mine = `--user-data-dir=${this.profile}`
+      const others = this.others()
+      const own = others.map(portIn).find((n, i) => n && others[i].includes(mine))
+      if (own) {
+        this.assertDesktop(own)
+        if (this.staleCopy(own)) throw this.staleError()
+        return await this.waitOn(own, until, signal)
+      }
+      // A copy the user opened themselves takes the new one's launch and
+      // the new one quits: there would be nothing to wait for. Its profile
+      // can't be driven either (Chromium allows debugging only off the
+      // default profile), so the user has to quit it. Windows keeps a copy
+      // per profile, so there it is no hindrance.
+      if (this.platform !== "win32" && others.some((c) => !c.includes(mine)))
+        throw Object.assign(Error(`${path.basename(this.binary)} is already running from another profile`), { code: "app_busy" })
+      fs.mkdirSync(this.profile, { recursive: true })
+      const port = await freePort()
+      const args = [`--remote-debugging-port=${port}`, `--user-data-dir=${this.profile}`, ...this.args]
+      const [command, argv] = this.launch(args)
+      const bundle = this.bundle()
+      const mark = () => {
+        // the copy is started the way launch() says, whether or not it comes
+        // up: a later start may reuse it, and the port says which copy it is
+        try { fs.writeFileSync(this.launchedFile, `${this.desktopName ? `desktop=${this.desktopName} ` : ""}${bundle ? "open" : "spawn"} ${port}`) } catch {}
+      }
+      // On Windows the app must leave the caller's job object: a job with
+      // KILL_ON_JOB_CLOSE would otherwise kill the window the moment this turn
+      // ends. An injected spawn (unit tests, custom callers) keeps the old path.
+      let detached = null
+      if (this.platform === "win32" && !bundle && this.spawn === nodeSpawn) {
+        try {
+          detached = await this.launchWin32(command, argv, this.desktopName ? { desktopName: this.desktopName } : undefined)
+        } catch {
+          detached = { method: "spawn", warning: "breakaway_fallback:spawn" }
+        }
+        if (this.desktopName && (!detached || detached.method === "spawn" || detached.method === "failed")) {
+          throw Object.assign(Error(detached?.error || "Isolated desktop launch failed; refusing the default desktop."), { code: "isolated_launch_failed" })
+        }
+        if (detached?.warning) process.stderr.write(`[doubao-acp] warning: ${detached.warning}\n`)
+        if (detached && detached.method !== "spawn") {
+          const readyPort = await this.waitOn(port, until, signal)
+          mark()
+          return readyPort
+        }
+      }
+      const child = this.spawn(command, argv, {
+        detached: true,
+        stdio: bundle ? ["ignore", "ignore", "pipe"] : "ignore",
+      })
+      child.unref?.()
+      if (bundle) {
+        try {
+          await openSettled(child, { until, startedAt: this.startedAt, what: path.basename(this.binary), signal })
+        } catch (e) {
+          // a refused bundle is over, and gets no marker; one still starting
+          // when the deadline or the signal came may still come up on port,
+          // so it is marked as this version's and the next start reuses it
+          if (e?.code !== "app_launch_failed") mark()
+          throw e
+        }
+      }
+      mark()
+      return await this.waitOn(port, until, signal)
+    } finally {
+      releaseLock()
     }
-    mark()
-    return this.waitOn(port, until, signal)
   }
 
   // staleError says to quit a copy started another way: it can't be

@@ -3,7 +3,7 @@ import os from "node:os"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
 import { spawn } from "node:child_process"
-import { createHash } from "node:crypto"
+import { createHash, randomUUID } from "node:crypto"
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..")
 
@@ -1283,11 +1283,21 @@ function skillNameIsSafeForPath(name) {
   return Boolean(name) && !/[/\\]|\.\./.test(name) && name !== "." && name !== ".."
 }
 
+function sameFilePath(a, b) {
+  if (!a || !b) return false
+  const ra = path.resolve(a)
+  const rb = path.resolve(b)
+  return process.platform === "win32" ? ra.toLowerCase() === rb.toLowerCase() : ra === rb
+}
+
 // Writes the cleaned skill body under the attach folder and returns the target
-// path; throws (and writes nothing) when the write probe fails.
+// path; throws (and writes nothing) when the write probe fails. Never overwrites
+// the source SKILL.md in place, and writes atomically so parallel turns do not
+// collide on the same target path.
 function materializeSkillBody({ skill, attachFolder }) {
   const dir = path.join(attachFolder, ".agents", "skills", skill.name)
   const target = path.join(dir, "SKILL.md")
+  if (sameFilePath(target, skill?.path)) return skill.path
   const body = `${String(skill.content ?? "").trim()}\n`
   fs.mkdirSync(dir, { recursive: true })
   let current = null
@@ -1296,7 +1306,25 @@ function materializeSkillBody({ skill, attachFolder }) {
   } catch {
     current = null
   }
-  if (current !== body) fs.writeFileSync(target, body, "utf8")
+  if (current !== body) {
+    const tmp = `${target}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`
+    try {
+      fs.writeFileSync(tmp, body, "utf8")
+      for (let attempt = 0; ; attempt++) {
+        try {
+          fs.renameSync(tmp, target)
+          break
+        } catch (err) {
+          const retryable = process.platform === "win32" && (err?.code === "EPERM" || err?.code === "EBUSY" || err?.code === "EACCES")
+          if (!retryable || attempt >= 3) throw err
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15 * (attempt + 1))
+        }
+      }
+    } catch (err) {
+      try { fs.unlinkSync(tmp) } catch {}
+      throw err
+    }
+  }
   return target
 }
 
@@ -1353,6 +1381,13 @@ function resolveSkillInjections({ skillDocs, mode, cfg, priorSkills, skillHashes
       sendInline()
       continue
     }
+    // Blocked or restricted skills are never materialized and never inlined for
+    // Gemini, regardless of attachFolder or directory layout; name and original
+    // path only.
+    if (geminiDriver && (isBlockedDoc("", s.name, cfg, driverName) || isRestrictedDocContent(s.content, driverName))) {
+      result.anchorSkills.push({ name: s.name, anchorPath: s.path || "", referenceOnly: true })
+      continue
+    }
     // Gemini only gets a path it can actually open; without an attach folder
     // the full text is the only way to deliver the skill.
     if (geminiDriver && !mayMaterialize) {
@@ -1368,9 +1403,7 @@ function resolveSkillInjections({ skillDocs, mode, cfg, priorSkills, skillHashes
       let reason = ""
       if (attachInRepo) reason = "attach-folder-inside-git-repo"
       else if (!skillNameIsSafeForPath(s.name)) reason = "unsafe-skill-name"
-      else if (isBlockedDoc("", s.name, cfg, driverName)) reason = "blocked-skill"
       else if (!skillDirHoldsOnlySkillMd(s.path)) reason = "skill-dir-has-extra-files"
-      else if (isRestrictedDocContent(s.content, driverName)) reason = "restricted-body"
       else {
         try {
           referencePath = materializeSkillBody({ skill: s, attachFolder })
@@ -1380,16 +1413,10 @@ function resolveSkillInjections({ skillDocs, mode, cfg, priorSkills, skillHashes
           reason = "write-failed"
         }
       }
-      const sensitive = reason === "restricted-body" || reason === "blocked-skill"
-      if (!materialized && reason && !sensitive) {
+      if (!materialized && reason) {
         // Cannot give the model a readable path: send the full text instead.
         result.inlineFallbacks.push({ name: s.name, reason })
         sendInline()
-        continue
-      }
-      if (sensitive) {
-        // Neither inlined nor written; name and original path only.
-        result.anchorSkills.push({ name: s.name, anchorPath: s.path || "", referenceOnly: true })
         continue
       }
     }
@@ -1951,10 +1978,10 @@ export function createMulticaIssueBridge({
       const taskBodyParts = taskLines.filter((line) => !line.startsWith("当前状态：") && !line.startsWith("所属父单："))
       if (parentBodyText) taskBodyParts.push(parentBodyText)
       const taskBodyText = taskBodyParts.join("\n\n")
-      const sectionHashes = hashMapOf([
-        ["project", sha256Text(projectText)],
-        ["taskBody", sha256Text(taskBodyText)],
-      ])
+      const sectionHashEntries = []
+      if (projectText.trim()) sectionHashEntries.push(["project", sha256Text(projectText)])
+      if (taskBodyText.trim()) sectionHashEntries.push(["taskBody", sha256Text(taskBodyText)])
+      const sectionHashes = hashMapOf(sectionHashEntries)
       // The ledger hashes a skill on its full inlined block, whatever the
       // injection mode sends this turn (see resolveSkillInjections).
       const skillHashes = hashMapOf(skillDocs.map((s) => [s.name, sha256Text(`## 规范：${s.name}\n${s.content}`)]))
@@ -2011,10 +2038,10 @@ export function createMulticaIssueBridge({
         pieces.push({ key: "discussion", text: `[${label}]\n${texts.join("\n")}` })
       }
 
-      if (delta.prior.sections?.project !== sectionHashes.project) {
+      if (sectionHashes.project && delta.prior.sections?.project !== sectionHashes.project) {
         pieces.push({ key: "project", text: `[项目与仓库信息]\n${projectText}` })
       }
-      if (delta.prior.sections?.taskBody !== sectionHashes.taskBody) {
+      if (sectionHashes.taskBody && delta.prior.sections?.taskBody !== sectionHashes.taskBody) {
         pieces.push({ key: "task", text: `[任务目标（不含实时状态，见锚点）]\n${taskBodyText}` })
       }
       // Skill injection modes apply only on a delta turn; a full turn always

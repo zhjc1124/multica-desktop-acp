@@ -290,7 +290,7 @@ function extractPromptPathCandidates(prompt) {
   return { highPriority, normalPriority }
 }
 
-export function resolveAssistRepoDir({ cwd = "", prompt = "", attachFolder = "", env = process.env } = {}) {
+export function resolveAssistRepoDir({ cwd = "", prompt = "", attachFolder = "", extraCandidates = [], env = process.env } = {}) {
   const allowedRoots = [
     cwd,
     attachFolder,
@@ -311,6 +311,11 @@ export function resolveAssistRepoDir({ cwd = "", prompt = "", attachFolder = "",
     if (root) return root
   }
   for (const candidate of normalPriority) {
+    const root = findGitRootWithin(candidate, allowedRoots)
+    if (root) return root
+  }
+  for (const candidate of Array.isArray(extraCandidates) ? extraCandidates : []) {
+    if (typeof candidate !== "string" || !candidate.trim()) continue
     const root = findGitRootWithin(candidate, allowedRoots)
     if (root) return root
   }

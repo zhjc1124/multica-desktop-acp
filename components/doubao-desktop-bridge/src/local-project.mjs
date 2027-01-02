@@ -484,7 +484,7 @@ async function runOnPage(db, page, borrowed, prompt, {
         const spent = spentNotice(r.text)
         if (spent) throw spentError(spent)
         if (!previous) await conversation?.record(page)
-        return { text: r.text, reasoning: r.reasoning, mode: r.mode, acts: [...acts], finished: true, images: r.images || [] }
+        return { text: r.text, reasoning: r.reasoning, mode: r.mode, acts: [...acts], finished: true, images: r.images || [], usage: r.usage || "" }
       }
       if (r.error) throw new DoubaoError("豆包任务出错: " + r.error, "doubao_failed", { status: 502 })
       // 意外终止：运行过（见过停止按钮）→ 按钮消失 + 没有 finished 标记 + 30 秒无变化

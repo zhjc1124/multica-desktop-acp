@@ -49,12 +49,135 @@ class DesktopIsolationTests(unittest.TestCase):
             process = desktop.launch([sys.executable, "-c", "raise SystemExit(23)"])
             try:
                 self.assertEqual(process.wait(20), 23)
-                self.assertIn(process.launch_method, ("breakaway", "isolated_no_breakaway"))
+                self.assertIn(process.launch_method, ("breakaway", "breakaway_parent", "isolated_no_breakaway"))
             finally:
                 process.close()
             self.assertEqual(input_desktop_name(), original_input)
             self.assertEqual(desktop.inspect(), [])
         self.assertEqual(input_desktop_name(), original_input)
+
+    @unittest.skipUnless(_has_interactive_desktop(), "requires an unlocked interactive Windows desktop")
+    def test_launch_escapes_nested_kill_on_job_close_jobs(self):
+        from ctypes import wintypes
+
+        class JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+            _fields_ = [
+                ("PerProcessUserTimeLimit", ctypes.c_longlong),
+                ("PerJobUserTimeLimit", ctypes.c_longlong),
+                ("LimitFlags", wintypes.DWORD),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", wintypes.DWORD),
+                ("Affinity", ctypes.c_size_t),
+                ("PriorityClass", wintypes.DWORD),
+                ("SchedulingClass", wintypes.DWORD),
+            ]
+
+        class IO_COUNTERS(ctypes.Structure):
+            _fields_ = [
+                (n, ctypes.c_ulonglong)
+                for n in (
+                    "ReadOperationCount",
+                    "WriteOperationCount",
+                    "OtherOperationCount",
+                    "ReadTransferCount",
+                    "WriteTransferCount",
+                    "OtherTransferCount",
+                )
+            ]
+
+        class JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+            _fields_ = [
+                ("BasicLimitInformation", JOBOBJECT_BASIC_LIMIT_INFORMATION),
+                ("IoInfo", IO_COUNTERS),
+                ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t),
+            ]
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+        k32.CreateJobObjectW.restype = wintypes.HANDLE
+        k32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+        k32.SetInformationJobObject.restype = wintypes.BOOL
+        k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        k32.AssignProcessToJobObject.restype = wintypes.BOOL
+        k32.IsProcessInJob.argtypes = [wintypes.HANDLE, wintypes.HANDLE, ctypes.POINTER(wintypes.BOOL)]
+        k32.IsProcessInJob.restype = wintypes.BOOL
+        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        k32.WaitForSingleObject.restype = wintypes.DWORD
+
+        def make_job(flags):
+            j = k32.CreateJobObjectW(None, None)
+            info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+            info.BasicLimitInformation.LimitFlags = flags
+            self.assertTrue(k32.SetInformationJobObject(j, 9, ctypes.byref(info), ctypes.sizeof(info)))
+            return j
+
+        outer = make_job(0x2000)  # KILL_ON_JOB_CLOSE without breakaway
+        inner = make_job(0x3000)  # KILL_ON_JOB_CLOSE | SILENT_BREAKAWAY_OK
+        repo_root = str(Path(__file__).resolve().parents[1])
+        helper_code = (
+            "import json, sys; input(); "
+            f"sys.path.insert(0, {repo_root!r}); "
+            "from desktop_isolation.win32 import IsolatedDesktop; "
+            "desk = IsolatedDesktop('CodexAgentTest'); "
+            "proc = desk.launch([sys.executable, '-c', 'import time; time.sleep(30)']); "
+            "print(json.dumps({'pid': proc.pid, 'method': proc.launch_method}), flush=True); "
+            "proc.close(); desk.close()"
+        )
+        child = subprocess.Popen(
+            [sys.executable, "-c", helper_code],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        ch = k32.OpenProcess(0x0100 | 0x0001 | 0x0400 | 0x1000, False, child.pid)
+        self.assertTrue(ch)
+        try:
+            self.assertTrue(k32.AssignProcessToJobObject(outer, ch))
+            self.assertTrue(k32.AssignProcessToJobObject(inner, ch))
+        finally:
+            k32.CloseHandle(ch)
+        try:
+            child.stdin.write("go\n")
+            child.stdin.flush()
+            raw = child.stdout.readline().strip()
+            err = child.stderr.read()
+            child.wait(10)
+        finally:
+            child.stdin.close()
+            child.stdout.close()
+            child.stderr.close()
+        self.assertEqual(child.returncode, 0, err)
+        data = json.loads(raw)
+        self.assertEqual(data["method"], "breakaway_parent")
+        sh = k32.OpenProcess(0x0001 | 0x1000 | 0x00100000, False, data["pid"])
+        self.assertTrue(sh)
+        try:
+            in_outer = wintypes.BOOL()
+            in_inner = wintypes.BOOL()
+            k32.IsProcessInJob(sh, outer, ctypes.byref(in_outer))
+            k32.IsProcessInJob(sh, inner, ctypes.byref(in_inner))
+            self.assertFalse(in_outer.value)
+            self.assertFalse(in_inner.value)
+            k32.CloseHandle(inner)
+            k32.CloseHandle(outer)
+            inner = outer = None
+            self.assertEqual(k32.WaitForSingleObject(sh, 300), WAIT_TIMEOUT)
+        finally:
+            k32.TerminateProcess(sh, 0)
+            k32.CloseHandle(sh)
+            if inner:
+                k32.CloseHandle(inner)
+            if outer:
+                k32.CloseHandle(outer)
 
     @unittest.skipUnless(_has_interactive_desktop(), "requires an unlocked interactive Windows desktop")
     def test_cli_inspect_does_not_require_command_json(self):
@@ -172,7 +295,9 @@ class DesktopIsolationTests(unittest.TestCase):
         desk = object.__new__(IsolatedDesktop)
         desk.name = "MulticaGemini"
         desk.handle = 42
+        desk._user32 = mock.MagicMock()
         with mock.patch("desktop_isolation.win32.input_desktop_name", return_value="Default"), \
+             mock.patch("desktop_isolation.win32._launch_via_parent_process", return_value=None), \
              mock.patch("desktop_isolation.win32._apis", return_value=(mock.MagicMock(), fake_k32)):
             proc = desk.launch(["C:\\app\\Gemini.exe"])
         self.assertEqual(proc.pid, 333)

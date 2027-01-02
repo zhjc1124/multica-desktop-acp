@@ -1196,6 +1196,7 @@ function Get-JobView([string]$prompt, [string]$mode, [string]$conversation, $ini
     # the background; switching back does not interrupt it. A switch that fails
     # is retried once within the same budget.
     $navigationAttempts = 0
+    $navCooldown = [Diagnostics.Stopwatch]::new()
     while ($true) {
         $nodes = if ($null -ne $initialNodes) { $initialNodes } else { @(Get-Nodes) }
         $initialNodes = $null
@@ -1217,11 +1218,11 @@ function Get-JobView([string]$prompt, [string]$mode, [string]$conversation, $ini
             }
             return @{status='detached'; reason='session_changed'; message='The previous Gemini conversation could not be verified after retrying. Local tracking was released. The original request may still execute in Gemini.'}
         }
-        if ($conversation -and $identity.conversation -cne $conversation -and $navigationAttempts -lt 2) {
+        if ($conversation -and $identity.conversation -cne $conversation -and $navigationAttempts -lt 2 -and (!$navCooldown.IsRunning -or $navCooldown.Elapsed.TotalMilliseconds -ge 1600)) {
             $edit = Find-Composer $nodes
             if ($edit -and (Is-Blank $edit)) {
                 $navigationAttempts++
-                if (Open-SavedConversation $nodes $conversation) { $timer.Restart() }
+                if (Open-SavedConversation $nodes $conversation) { $timer.Restart(); $navCooldown.Restart() }
             }
         }
         Start-Sleep -Milliseconds 400

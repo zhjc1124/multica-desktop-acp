@@ -3187,3 +3187,10 @@ test("issue bridge adds anti-ping-pong guidance and defangs failed agent mention
   })
   assert.equal(postedBodies[1], "正常派单 @Router 请跟进")
 })
+
+test("parseDoubaoErrorStatus classifies DevTools connection closed as retryable disconnect", () => {
+  const status = parseDoubaoErrorStatus("豆包任务失败: DevTools connection closed")
+  assert.equal(status?.kind, "disconnect")
+  assert.equal(status?.scope, "process")
+  assert.equal(status?.retryable, true)
+})

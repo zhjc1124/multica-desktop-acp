@@ -201,6 +201,43 @@ test("App.start on a non-Windows platform never calls the Windows launcher", asy
   assert.equal(launched, 0)
 })
 
+test("App.start does not write launched marker when detached waitOn times out", async (t) => {
+  const dataDir = tmpDir(t)
+  const binary = path.join(dataDir, "Fake.exe")
+  fs.writeFileSync(binary, "")
+  const previous = process.env.DOUBAO_ACP_DESKTOP
+  process.env.DOUBAO_ACP_DESKTOP = "CodexProbe"
+  t.after(() => {
+    if (previous === undefined) delete process.env.DOUBAO_ACP_DESKTOP
+    else process.env.DOUBAO_ACP_DESKTOP = previous
+  })
+  const app = new App({
+    binary, dataDir, platform: "win32", owns: () => true, others: () => [],
+    launchWin32: async () => ({ method: "breakaway_parent", pid: 4242 }),
+    fetchImpl: async () => { throw new Error("not listening") },
+  })
+  await assert.rejects(app.start({ timeout: 500 }), (error) => error.code === "app_start_timeout")
+  assert.equal(app.marker(), "")
+  assert.equal(app.savedPort(), 0)
+})
+
+test("App.start fails closed instead of launching when start.lock is held past timeout", async (t) => {
+  const dataDir = tmpDir(t)
+  const binary = path.join(dataDir, "Fake.exe")
+  fs.writeFileSync(binary, "")
+  const lockFile = path.join(dataDir, "start.lock")
+  fs.writeFileSync(lockFile, JSON.stringify({ pid: process.pid, at: Date.now() }))
+  let launched = 0
+  const app = new App({
+    binary, dataDir, platform: "win32", owns: () => true, others: () => [],
+    launchWin32: async () => { launched++; return { method: "breakaway_parent", pid: 4242 } },
+    fetchImpl: async () => { throw new Error("not listening") },
+  })
+  await assert.rejects(app.start({ timeout: 300 }), (error) => error.code === "app_start_timeout")
+  assert.equal(launched, 0)
+  assert.equal(fs.existsSync(lockFile), true)
+})
+
 // Real Windows smoke test, opt-in so the offline suite never depends on
 // PowerShell Add-Type availability. Verifies the launch really detaches and
 // the returned PID is a live, killable process.

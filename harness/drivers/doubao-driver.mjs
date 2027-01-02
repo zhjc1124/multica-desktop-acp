@@ -31,7 +31,7 @@ const DOUBAO_ERROR_RULES = [
     kind: "disconnect",
     scope: "process",
     retryable: true,
-    re: /exited with code|browser_unavailable|cdp_timeout|CDP 调用超时|DevTools connection failed|ECONNREFUSED|connection refused|target closed|websocket.{0,12}closed|disconnected|isolated_instance_unverified|did not open its debugging port|app_start_timeout|isolated_launch_failed|exited early/i,
+    re: /exited with code|browser_unavailable|cdp_timeout|CDP 调用超时|DevTools connection (?:failed|closed)|ECONNREFUSED|connection refused|target closed|websocket.{0,12}closed|disconnected|isolated_instance_unverified|did not open its debugging port|app_start_timeout|isolated_launch_failed|exited early/i,
   },
 ]
 
@@ -253,7 +253,9 @@ export function createDoubaoDriver({
     // priorGitSnapshot is passed through to the agent for interface parity; no
     // fingerprint is taken on this side.
     async runTurn({ sessionId, prompt, scopeKey, signal, onChunk, priorGitSnapshot }) {
+      if (signal?.aborted) return { stopReason: "cancelled", finalText: "" }
       await this.initialize()
+      if (signal?.aborted) return { stopReason: "cancelled", finalText: "" }
       const onAbort = () => {
         try { rpc?.notify("session/cancel", { sessionId }) } catch {}
       }

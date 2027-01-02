@@ -2006,6 +2006,37 @@ class ConcurrentTurnTests(unittest.TestCase):
                                           "a few seconds. Do not resubmit.")
         self.assertEqual(self.actions(calls), ["poll", "poll"])
 
+    def test_get_quota_releases_expired_unbound_job_and_reads_quota(self):
+        self.capacity("4")
+        stale = self.record(1, submitted_ns=time.time_ns() - (self.bridge.BIND_TIMEOUT + 5) * 10**9)
+        self.save(stale)
+        calls = self.worker(lambda action, arguments: {"status": "ready"} if action == "quota" else {"status": "running"})
+        res = self.bridge.get_quota()
+        self.assertEqual(res["status"], "ready")
+        self.assertEqual(self.actions(calls), ["quota"])
+        self.assertEqual(self.bridge.read_job(stale["job_id"])["status"], "detached")
+        self.assertEqual(self.bridge.read_job(stale["job_id"])["reason"], "no_conversation")
+
+    def test_queued_same_scope_turn_inherits_conversation_url_at_submit_time(self):
+        self.capacity("4")
+        first = self.record(1, conversation=self.A, scope="shared-scope")
+        self.save(first)
+        queued = self.bridge.start("task", "second turn", scope="shared-scope")
+        self.assertEqual(queued["status"], "queued")
+        # Turn 1 completes and saves its scope conversation URL.
+        self.bridge.save_scope_conversation("shared-scope", self.A, None, "neon")
+        def replies(action, arguments):
+            if action == "poll":
+                return {"status": "completed", "answer": "first done", "conversation": self.A}
+            if action == "submit":
+                return {"status": "running", "conversation": self.A}
+            raise AssertionError(action)
+        calls = self.worker(replies)
+        res = self.bridge.get_job(queued["job_id"])
+        self.assertEqual(res["status"], "running")
+        submit_args = [args for action, args in calls if action == "submit"][0]
+        self.assertEqual(submit_args.get("continue_conversation"), self.A)
+
 
 if __name__ == "__main__":
     unittest.main()

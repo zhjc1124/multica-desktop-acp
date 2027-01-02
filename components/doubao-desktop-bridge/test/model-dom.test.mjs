@@ -301,3 +301,19 @@ test("pickModel waits for late chat_input_action_model button", async () => {
   assert.equal(modelBtn.innerText, "均衡")
   assert.equal(rows[0].clicks, 1)
 })
+
+test("pickModel reopens a cold menu that renders rows on the second open", async () => {
+  const modelBtn = el({ "data-testid": "chat_input_action_model" }, "GLM 5.4")
+  const targetRow = item("Qwen 4 Max", { "aria-haspopup": "menu" })
+  targetRow.onClick = () => { modelBtn.innerText = "Qwen 4 Max" }
+  const ui = fixture([modelBtn])
+  let opens = 0
+  modelBtn.onClick = () => {
+    opens += 1
+    if (opens === 2) ui.document.children.push(menu([targetRow]))
+  }
+  assert.equal(await ui.run(pickModel("Qwen 4 Max")), "")
+  assert.equal(opens, 2)
+  assert.equal(modelBtn.innerText, "Qwen 4 Max")
+  assert.equal(targetRow.clicks, 1)
+})

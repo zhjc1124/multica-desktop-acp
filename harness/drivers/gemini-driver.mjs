@@ -661,7 +661,7 @@ export function createGeminiDriver({
       : (args, opts) => defaultRunBridge(bridgeDir, bridgeCmd, args, { ...opts, env: bridgeEnv, spawnImpl }))
   const resolvedStateDir = stateDir !== undefined
     ? (stateDir ? path.resolve(stateDir) : "")
-    : resolveBridgeStateDir(process.env)
+    : resolveBridgeStateDir(bridgeEnv)
   const activeJobs = new Map()
 
   // A folder-search permission card is never approved. Entries that see a live
@@ -747,7 +747,9 @@ export function createGeminiDriver({
     let stateSource = "submit"
 
     try {
+      let stopAttempts = 0
       if (signal?.aborted) {
+        stopAttempts += 1
         state = await callBridge(["stop", jobId], { timeoutMs: 60000 }).catch(() => ({ status: "cancelled" }))
         stateSource = "poll"
       }
@@ -762,15 +764,23 @@ export function createGeminiDriver({
           )
         }
         if (signal?.aborted) {
+          stopAttempts += 1
           state = await callBridge(["stop", jobId], { timeoutMs: 60000 }).catch(() => ({ status: "cancelled" }))
           stateSource = "poll"
           if (TERMINAL_STATES.has(state?.status)) break
+          if (stopAttempts >= 5) {
+            state = { status: "cancelled" }
+            break
+          }
+          await new Promise((resolve) => setTimeout(resolve, Math.min(Math.max(pollIntervalMs, 250), 1000)))
+          continue
         }
         pollCount += 1
         const delay = pollIntervalMs >= 500
           ? (pollCount <= 5 ? Math.min(pollIntervalMs, 1000) : pollCount <= 20 ? Math.max(pollIntervalMs, 1500) : Math.max(pollIntervalMs, 2500))
           : pollIntervalMs
         await sleep(delay, signal)
+        if (signal?.aborted) continue
         try {
           state = await callBridge(["get", jobId], { timeoutMs: 60000 })
           stateSource = "poll"
@@ -914,8 +924,17 @@ export function createGeminiDriver({
       }
 
       const assistCfg = getAssistConfig()
+      if (signal?.aborted) {
+        return { stopReason: "cancelled", finalText: "" }
+      }
       const repoDir = assistCfg.enabled
-        ? resolveAssistRepoDir({ cwd, prompt, attachFolder, env: process.env })
+        ? resolveAssistRepoDir({
+          cwd,
+          prompt,
+          attachFolder,
+          extraCandidates: [priorGitSnapshot?.repoDir, ...(Array.isArray(projectPaths) ? projectPaths : [])],
+          env: process.env,
+        })
         : ""
 
       // Zero extra prompt lines or subprocesses for casual chat / non-git directories.
@@ -996,7 +1015,7 @@ export function createGeminiDriver({
           return { stopReason: "cancelled", finalText: "" }
         }
         finalAnswer = turnResult.answer
-        lastConversationId = turnResult.conversationId || ""
+        if (turnResult.conversationId) lastConversationId = turnResult.conversationId
 
         // Direction 3: Whitelisted command proxy loop.
         if (assistCfg.commandProxy && proxyRounds < assistCfg.maxProxyRounds) {
@@ -1107,10 +1126,11 @@ export function createGeminiDriver({
         })
       }
       onChunk?.({ sessionUpdate: "agent_message_chunk", text: cleanedAnswer })
-      // Only a readable repository yields a snapshot to record; the key is the
-      // state before the turn, so a turn that changed files makes the next
-      // turn's state differ and the full snapshot is sent again.
-      const turnGitSnapshot = repoFingerprintKey(beforeFp)
+      // Only record a snapshot when preSnapshot actually delivered (or confirmed
+      // unchanged) a snapshot of this readable repository; the key is the state
+      // before the turn, so a turn that changed files makes the next turn's
+      // state differ and the full snapshot is sent again.
+      const turnGitSnapshot = assistCfg.preSnapshot && snapshotText ? repoFingerprintKey(beforeFp) : ""
       return {
         stopReason: "end_turn",
         finalText: cleanedAnswer,

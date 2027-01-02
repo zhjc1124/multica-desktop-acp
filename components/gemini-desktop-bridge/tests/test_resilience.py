@@ -319,3 +319,19 @@ server.serve()
 
     def test_closed_connection_does_not_sleep_through_chat_timeout(self):
         self.simulate_disconnect(False)
+
+    def test_isolation_breakaway_prefers_parent_process_launch(self):
+        import isolation
+        fake_proc = object()
+        desk = object.__new__(isolation.IsolatedDesktop)
+        desk.name = "MulticaGemini"
+        desk.handle = 42
+        with patch.object(isolation, "input_desktop_name", return_value="Default"), \
+             patch.object(isolation.kernel32, "CreateFileW", return_value=777), \
+             patch.object(isolation.kernel32, "CloseHandle", return_value=True), \
+             patch.object(isolation, "_launch_via_parent_process", return_value=fake_proc) as parent_mock, \
+             patch.object(isolation.kernel32, "CreateProcessW") as direct_mock:
+            result = desk.launch(["C:\\app\\Gemini.exe"], str(self.state), breakaway=True)
+        self.assertIs(result, fake_proc)
+        parent_mock.assert_called_once()
+        direct_mock.assert_not_called()

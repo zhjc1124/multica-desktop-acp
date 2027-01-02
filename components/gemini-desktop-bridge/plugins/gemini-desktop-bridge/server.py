@@ -949,6 +949,12 @@ def choose_model(model=None, reasoning_effort=None):
 def get_quota():
     with queue_lock():
         unbound = [job for job in outstanding_jobs() if not job.get("conversation")]
+    expired = [job for job in unbound if unbound_task_expired(job)]
+    if expired:
+        for job in expired:
+            release_unbound(job)
+        with queue_lock():
+            unbound = [job for job in outstanding_jobs() if not job.get("conversation")]
     if unbound:
         # Opening the usage page would switch the visible conversation away from a turn
         # that still waits for its own address.
@@ -1097,6 +1103,12 @@ def advance(job_id):
             return
         if job["status"] != "queued":
             return
+        if job.get("scope"):
+            saved_url = load_scope_conversation(job["scope"], job.get("folder"))
+            if saved_url:
+                job["continue_conversation"] = saved_url
+            else:
+                job.pop("continue_conversation", None)
         job["status"] = "submitting"
         job["expect_checkpoint"] = True
         save_job(job)
@@ -1124,6 +1136,8 @@ def advance(job_id):
             job["queued_ns"] = time.time_ns()
     else:
         job.pop("continue_retries", None)
+        job.pop("message", None)
+        job.pop("reason", None)
         job.update(result)
         if job["status"] in TERMINAL:
             job.pop("prompt", None)
@@ -1179,17 +1193,29 @@ def stop_job(job_id):
         job = read_job(job_id)
         if job["status"] in TERMINAL:
             return public_job(job)
+        if job["status"] == "queued":
+            with queue_lock():
+                job = expire_waiting(read_job(job_id))
+                if job["status"] == "queued":
+                    job.pop("reason", None)
+                    job.update(status="cancelled", message="Removed from the local queue. No prompt was sent.")
+                    job.pop("prompt", None)
+                    save_job(job)
+                return public_job(job)
         with queue_lock():
             unbound = [other for other in outstanding_jobs()
                        if other["job_id"] != job_id and not other.get("conversation")]
         if unbound:
-            # Stopping would switch the visible conversation away from a turn that
-            # still waits for its own address.
-            other = refresh(unbound[0])
-            if not other.get("conversation") and other["status"] not in TERMINAL:
-                return {**public_job(job), "status": "unavailable",
-                        "message": "Another job is waiting for its conversation address. "
-                                   "Stop was not clicked; try again."}
+            if unbound_task_expired(unbound[0]):
+                release_unbound(unbound[0])
+            else:
+                # Stopping would switch the visible conversation away from a turn that
+                # still waits for its own address.
+                other = refresh(unbound[0])
+                if not other.get("conversation") and other["status"] not in TERMINAL:
+                    return {**public_job(job), "status": "unavailable",
+                            "message": "Another job is waiting for its conversation address. "
+                                       "Stop was not clicked; try again."}
         if not job.get("conversation"):
             job = refresh(job)
             if job["status"] not in ("running", "cancellation_pending"):
@@ -1199,6 +1225,8 @@ def stop_job(job_id):
         result = job_action(job, "stop", mode=job["mode"], prompt=job["prompt"], conversation=job.get("conversation", ""))
         if result["status"] == "error":
             raise DesktopError(result.get("message", "Gemini stop failed."))
+        job.pop("message", None)
+        job.pop("reason", None)
         job.update(release_changed_session(result))
         if job["status"] in TERMINAL:
             job.pop("prompt", None)

@@ -45,9 +45,21 @@ const readJson = (file) => {
 }
 
 function atomicWrite(file, data, mode = 0o600) {
-  const tmp = `${file}.${process.pid}.tmp`
+  const tmp = `${file}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`
   fs.writeFileSync(tmp, data, { mode })
-  fs.renameSync(tmp, file)
+  for (let attempt = 0; ; attempt++) {
+    try {
+      fs.renameSync(tmp, file)
+      return
+    } catch (err) {
+      const retryable = err?.code === "EPERM" || err?.code === "EBUSY" || err?.code === "EACCES"
+      if (!retryable || attempt >= 3) {
+        try { fs.unlinkSync(tmp) } catch {}
+        throw err
+      }
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15 * (attempt + 1))
+    }
+  }
 }
 
 export function createPagePool(dataDir, {
@@ -83,9 +95,18 @@ export function createPagePool(dataDir, {
     if (!pid || pid === process.pid) return true
     try { kill(pid, 0); return true } catch { return false }
   }
-  const underLock = async (run) => {
-    await lock.acquire({ timeoutMs: poolLockMs })
-    try { return await run() } finally { lock.release() }
+  let inProcessMutex = Promise.resolve()
+  const underLock = async (run, lockOpts = {}) => {
+    let releaseLocal
+    const waitLocal = inProcessMutex
+    inProcessMutex = new Promise((r) => { releaseLocal = r })
+    await waitLocal
+    try {
+      await lock.acquire({ timeoutMs: poolLockMs, ...lockOpts })
+      try { return await run() } finally { lock.release() }
+    } finally {
+      releaseLocal()
+    }
   }
   // livePages lists the app's chat pages, or null while none answer.
   const livePages = async (port) => (await targetsImpl(port))?.filter((t) => t.type === "page" && isChat(t.url)) ?? null
@@ -223,8 +244,7 @@ export function createPagePool(dataDir, {
         signal?.throwIfAborted()
         let pick = null
         let creating = null
-        await lock.acquire({ signal, timeoutMs: lockTimeoutMs, pollMs: Math.min(pollMs, 200) })
-        try {
+        await underLock(async () => {
           const live = await livePages(port)
           if (live) {
             const view = reconcile(port, live)
@@ -243,9 +263,7 @@ export function createPagePool(dataDir, {
               }
             }
           }
-        } finally {
-          lock.release()
-        }
+        }, { signal, timeoutMs: lockTimeoutMs, pollMs: Math.min(pollMs, 200) })
         if (pick) {
           const page = await openByIdImpl(port, pick.targetId)
           if (page) return handleFor(port, pick, page, degraded)

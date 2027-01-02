@@ -293,6 +293,22 @@ export function createDesktopHarness({
   })
   const tasks = createTaskManager({ maxConcurrency })
   const sessions = new Map()
+  // Per-scope serialization chains across ACP sessions: different scopes run in
+  // parallel up to maxConcurrency, while concurrent sessions targeting the same
+  // scope queue cleanly before planContextDelta() so ledger/fingerprint state
+  // never races.
+  const scopeChains = new Map()
+  const runSerializedByScope = (scopeKey, fn) => {
+    if (!scopeKey) return fn()
+    const prev = scopeChains.get(scopeKey) || Promise.resolve()
+    const next = prev.then(fn, fn)
+    const tail = next.catch(() => {})
+    scopeChains.set(scopeKey, tail)
+    tail.finally(() => {
+      if (scopeChains.get(scopeKey) === tail) scopeChains.delete(scopeKey)
+    })
+    return next
+  }
 
   // ---- Incremental context (issue mode) -------------------------------------
   const deltaEnabled = resolveContextDeltaEnabled({ contextDelta, env })
@@ -303,7 +319,7 @@ export function createDesktopHarness({
       : 0.4
   let ledger = contextLedger
   const getLedger = () => {
-    if (!ledger) ledger = createContextLedger({ dir: ledgerDir || undefined })
+    if (!ledger) ledger = createContextLedger({ dir: ledgerDir || undefined, env })
     return ledger
   }
   // A scope whose ledger must not be trusted for a delta until a commit
@@ -444,14 +460,36 @@ export function createDesktopHarness({
     return plan
   }
 
+  function isDoubaoUsageDrop({ outcome, turnMode, plan }) {
+    const driverName = String(driver.name ?? "").trim()
+    const usage = outcome?.contextUsage
+    const priorUsage = plan.prior?.lastContextUsage
+    return (
+      turnMode === "delta" &&
+      driverName === "doubao" &&
+      Number.isFinite(usage) && usage > 0 &&
+      Number.isFinite(priorUsage) && priorUsage > 0 &&
+      usage <= priorUsage * (1 - usageDropRatio)
+    )
+  }
+
   // commitTurnLedger records what the conversation now holds. It runs only
   // after the answer was delivered, and only for a turn that ran in a known
   // conversation.
   function commitTurnLedger({ scopeKey, issueCtx, outcome, turnMode, plan }) {
-    // A rebuild after a dirty turn sent the full prompt into a conversation
-    // that never saw the delta, so the ledger must describe the full assembly
-    // and nothing else. A full turn's own manifest is that same text.
-    const manifest = turnMode === "reanchor" ? issueCtx?.fullContextManifest : issueCtx?.contextManifest
+    const conversationId = String(outcome?.conversationId ?? "").trim()
+    // A rebuild after a dirty turn — or a delta-overflow full turn that landed
+    // in a different conversation than prior — sent only the full prompt into
+    // that conversation, so the ledger must describe fullContextManifest alone.
+    const conversationDrifted =
+      turnMode === "full" &&
+      Boolean(plan.expectedConversationId) &&
+      Boolean(conversationId) &&
+      conversationId !== plan.expectedConversationId
+    const manifest =
+      turnMode === "reanchor" || conversationDrifted
+        ? issueCtx?.fullContextManifest
+        : issueCtx?.contextManifest
     // A turn that sent the full prompt but could not be recorded leaves the
     // ledger describing a conversation that may no longer hold it: the scope
     // sends the full prompt again until a commit succeeds.
@@ -468,7 +506,6 @@ export function createDesktopHarness({
       skip("no-driver-name")
       return
     }
-    const conversationId = String(outcome?.conversationId ?? "").trim()
     if (!conversationId) {
       // Nothing to bind the manifest to.
       skip("no-conversation-id")
@@ -476,13 +513,7 @@ export function createDesktopHarness({
     }
     const usage = outcome?.contextUsage
     const priorUsage = plan.prior?.lastContextUsage
-    if (
-      turnMode === "delta" &&
-      driverName === "doubao" &&
-      Number.isFinite(usage) && usage > 0 &&
-      Number.isFinite(priorUsage) && priorUsage > 0 &&
-      usage <= priorUsage * (1 - usageDropRatio)
-    ) {
+    if (isDoubaoUsageDrop({ outcome, turnMode, plan })) {
       // The conversation holds far less than it did before this delta: what
       // the ledger says it holds is no longer trusted. The ledger stays as it
       // was and the next turn re-anchors with the full prompt. A full turn
@@ -491,6 +522,14 @@ export function createDesktopHarness({
       markForceFull(scopeKey, "usage-drop")
       return
     }
+    const storedUsage =
+      Number.isFinite(usage) && usage > 0
+        ? usage
+        : turnMode === "delta" && Number.isFinite(priorUsage) && priorUsage > 0
+          ? priorUsage
+          : Number.isFinite(usage) && usage >= 0
+            ? usage
+            : undefined
     const mapFile = String(outcome?.conversationMapFile ?? "").trim()
     try {
       getLedger().commit(scopeKey, {
@@ -503,7 +542,7 @@ export function createDesktopHarness({
         docs: manifest.docs,
         gitSnapshot: outcome?.gitSnapshot ?? null,
         deltaTurns: turnMode === "delta" ? (plan.prior?.deltaTurns ?? 0) + 1 : 0,
-        ...(Number.isFinite(usage) && usage >= 0 ? { lastContextUsage: usage } : {}),
+        ...(storedUsage !== undefined ? { lastContextUsage: storedUsage } : {}),
       })
       clearForceFull(scopeKey)
     } catch (err) {
@@ -719,18 +758,19 @@ export function createDesktopHarness({
       session.active.add(activeEntry)
       const delivery = createResultDelivery(session.id)
 
-      const work = session.chain.then(() =>
-        tasks.run(task, controller.signal, async () => {
-          let issueCtx = null
-          let effectivePrompt = rawPrompt
-          const taskCtx = detectMulticaTaskContext(session.cwd)
-          const scopeKey = taskCtx?.mode === "chat"
-            ? `${taskCtx.agentId || driver.name}:chat:${taskCtx.chatSessionId}`
-            : taskCtx?.mode === "issue"
-              ? `${taskCtx.agentId || driver.name}:issue:${taskCtx.issueId}`
-              : ""
-          // ① ledger + preflight, before anything is assembled.
-          const plan = await planContextDelta({ taskCtx, scopeKey, cwd: session.cwd })
+      const work = session.chain.then(() => {
+        const taskCtx = detectMulticaTaskContext(session.cwd)
+        const scopeKey = taskCtx?.mode === "chat"
+          ? `${taskCtx.agentId || driver.name}:chat:${taskCtx.chatSessionId}`
+          : taskCtx?.mode === "issue"
+            ? `${taskCtx.agentId || driver.name}:issue:${taskCtx.issueId}`
+            : ""
+        return runSerializedByScope(scopeKey, () =>
+          tasks.run(task, controller.signal, async () => {
+            let issueCtx = null
+            let effectivePrompt = rawPrompt
+            // ① ledger + preflight, before anything is assembled.
+            const plan = await planContextDelta({ taskCtx, scopeKey, cwd: session.cwd })
           // ② prepare, with the ledger injected only when the switch is on.
           if (issueBridge) {
             issueCtx = await issueBridge.prepare({
@@ -827,7 +867,13 @@ export function createDesktopHarness({
           }
           const delivered = delivery.finalize(outcome?.finalText ?? outcome?.text ?? "")
           if (plan.active) {
-            log(`context-delta scope=${scopeKey} mode=${turnMode} reason=${turnReason || "(none)"} sent=${effectivePrompt.length} full=${(fullPrompt || effectivePrompt).length} reused=${countReusedEntries(plan.prior, issueCtx?.contextManifest)}`)
+            const reused = turnMode === "delta" ? countReusedEntries(plan.prior, issueCtx?.contextManifest) : 0
+            log(`context-delta scope=${scopeKey} mode=${turnMode} reason=${turnReason || "(none)"} sent=${effectivePrompt.length} full=${(fullPrompt || effectivePrompt).length} reused=${reused}`)
+            // Record a Doubao context-usage drop before deliver() so a transient
+            // delivery failure never loses the force-full mark.
+            if (isDoubaoUsageDrop({ outcome, turnMode, plan })) {
+              markForceFull(scopeKey, "usage-drop")
+            }
           }
           if (issueCtx?.isIssue && delivered.text) {
             log(`delivering issue comment issue=${issueCtx.issueId} parent=${issueCtx.parentCommentId || "(top-level)"}`)
@@ -846,8 +892,9 @@ export function createDesktopHarness({
           }
           log(`task done id=${task.id} stop=end_turn bytes=${delivered.text.length}`)
           return { stopReason: "end_turn", finalText: delivered.text }
-        }),
-      )
+          }),
+        )
+      })
       session.chain = work.catch(() => {})
 
       try {

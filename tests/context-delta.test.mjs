@@ -1009,3 +1009,137 @@ test("acp runtime: --context-delta is parsed and kept out of the passthrough", (
   assert.ok(!parsed.passthrough.includes("--context-delta"))
   assert.equal(parseRuntimeArgs(["--foo"]).contextDelta, false)
 })
+
+test("bridge: blocked and restricted skills are never inlined for Gemini even inside a git repo or without attachFolder", async (t) => {
+  const world = makeWorld()
+  const dir = makeIssueDir(t)
+  writeSkill(dir, "s2-secret", "---\nname: s2-secret\n---\n# 机密\nSSH_KEY_MATERIAL_SHOULD_NOT_LEAK")
+  const repoAttach = fs.mkdtempSync(path.join(os.tmpdir(), "delta-git-attach-"))
+  fs.mkdirSync(path.join(repoAttach, ".git"))
+  t.after(() => fs.rmSync(repoAttach, { recursive: true, force: true }))
+  const bridge = makeBridge(world.cliRunner, {
+    bridgeConfig: {
+      skillInjection: "reference",
+      driverBlockedDocTitlePatterns: { gemini: ["s2-secret"] },
+    },
+  })
+  const first = await bridge.prepare({ cwd: dir, rawPrompt: RAW_PROMPT, driverName: "gemini", deltaContext: { prior: {}, skillInjection: "reference" } })
+  const insideRepo = await bridge.prepare({
+    cwd: dir,
+    rawPrompt: RAW_PROMPT,
+    driverName: "gemini",
+    deltaContext: { prior: first.contextManifest, skillInjection: "reference", attachFolder: repoAttach },
+  })
+  assert.doesNotMatch(insideRepo.prompt, /SSH_KEY_MATERIAL_SHOULD_NOT_LEAK/)
+  const noAttach = await bridge.prepare({
+    cwd: dir,
+    rawPrompt: RAW_PROMPT,
+    driverName: "gemini",
+    deltaContext: { prior: first.contextManifest, skillInjection: "reference" },
+  })
+  assert.doesNotMatch(noAttach.prompt, /SSH_KEY_MATERIAL_SHOULD_NOT_LEAK/)
+})
+
+test("bridge: materializeSkillBody never overwrites source SKILL.md in place when attachFolder equals cwd", async (t) => {
+  const world = makeWorld()
+  const dir = makeIssueDir(t)
+  const origContent = "---\nname: review-report\ndescription: keep frontmatter\n---\n# 审查规范\n输出单行 JSON。\n"
+  const skillPath = path.join(dir, ".agents", "skills", "review-report", "SKILL.md")
+  fs.writeFileSync(skillPath, origContent, "utf8")
+  const bridge = makeBridge(world.cliRunner, { bridgeConfig: { skillInjection: "reference" } })
+  await bridge.prepare({
+    cwd: dir,
+    rawPrompt: RAW_PROMPT,
+    driverName: "gemini",
+    deltaContext: { prior: {}, skillInjection: "reference", attachFolder: dir },
+  })
+  assert.equal(fs.readFileSync(skillPath, "utf8"), origContent)
+})
+
+test("gemini: delta turn with non-git cwd still resolves repoDir via priorGitSnapshot.repoDir", async (t) => {
+  const root = makeTempDir(t)
+  const workdir = path.join(root, "zhan-999", "workdir")
+  const repo = path.join(root, "repos", "demo")
+  fs.mkdirSync(workdir, { recursive: true })
+  fs.mkdirSync(repo, { recursive: true })
+  gitIn(repo, ["init"])
+  gitIn(repo, ["config", "user.email", "test@example.com"])
+  gitIn(repo, ["config", "user.name", "Test"])
+  fs.writeFileSync(path.join(repo, "README.md"), "# demo\n")
+  gitIn(repo, ["add", "README.md"])
+  gitIn(repo, ["commit", "-m", "init"])
+
+  const fp = await captureRepoFingerprint(repo, { execImpl: gitExecImpl })
+  const key = repoFingerprintKey(fp)
+  const prompts = []
+  const driver = createGeminiDriver({
+    defaultFolder: root,
+    pollIntervalMs: 5,
+    workDir: root,
+    stateDir: "",
+    assistConfig: { enabled: true, preSnapshot: true, commandProxy: false, postVerify: false },
+    assistExecImpl: gitExecImpl,
+    runBridge: async (args) => {
+      if (args[0] === "task") {
+        prompts.push(fs.readFileSync(args[args.indexOf("--prompt-file") + 1], "utf8"))
+        return { job_id: "job-nongit", status: "completed", answer: "ok" }
+      }
+      throw new Error(`unexpected: ${args.join(" ")}`)
+    },
+  })
+  const res = await driver.runTurn({
+    sessionId: "s-delta",
+    session: { model: "auto", effort: "auto" },
+    prompt: "[上下文锚点]\n工单：demo\n[本轮补充说明]\n继续审查",
+    cwd: workdir,
+    signal: new AbortController().signal,
+    priorGitSnapshot: { repoDir: repo, fingerprint: key },
+  })
+  assert.match(prompts[0], /Git 状态同上一轮/)
+  assert.deepEqual(res.gitSnapshot, { repoDir: repo, fingerprint: key })
+})
+
+test("harness: two concurrent ACP sessions on the same scope serialize cleanly without clobbering the ledger", async (t) => {
+  const world = makeWorld()
+  const dir = makeIssueDir(t)
+  const ledgerDir = makeTempDir(t)
+  const bridge = makeBridge(world.cliRunner)
+  const order = []
+  let active = 0
+  let maxActive = 0
+  const replies = []
+  const driver = {
+    name: "doubao",
+    models: [{ value: "m1", name: "m1" }],
+    defaultModel: "m1",
+    async peekConversation() { return "conv-same" },
+    async runTurn({ sessionId }) {
+      active += 1
+      maxActive = Math.max(maxActive, active)
+      order.push(`start:${sessionId}`)
+      await new Promise((r) => setTimeout(r, 30))
+      order.push(`end:${sessionId}`)
+      active -= 1
+      return { stopReason: "end_turn", finalText: `reply:${sessionId}`, conversationId: "conv-same" }
+    },
+  }
+  const harness = createDesktopHarness({
+    driver,
+    issueBridge: bridge,
+    maxConcurrency: 4,
+    contextDelta: true,
+    ledgerDir,
+    send: (msg) => replies.push(msg),
+    log: () => {},
+  })
+  await harness.handleMessage({ jsonrpc: "2.0", id: 1, method: "session/new", params: { cwd: dir } })
+  await harness.handleMessage({ jsonrpc: "2.0", id: 2, method: "session/new", params: { cwd: dir } })
+  const s1 = replies.find((m) => m.id === 1).result.sessionId
+  const s2 = replies.find((m) => m.id === 2).result.sessionId
+  await Promise.all([
+    harness.handleMessage({ jsonrpc: "2.0", id: 3, method: "session/prompt", params: { sessionId: s1, prompt: [{ type: "text", text: RAW_PROMPT }] } }),
+    harness.handleMessage({ jsonrpc: "2.0", id: 4, method: "session/prompt", params: { sessionId: s2, prompt: [{ type: "text", text: RAW_PROMPT }] } }),
+  ])
+  assert.equal(maxActive, 1)
+  assert.deepEqual(order, [`start:${s1}`, `end:${s1}`, `start:${s2}`, `end:${s2}`])
+})

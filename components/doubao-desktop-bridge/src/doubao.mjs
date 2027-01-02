@@ -856,12 +856,18 @@ export const pickModel = (label) =>
   const first = (e) => ((e.innerText || "").split("\\n")[0] || "").trim();
   const effortRow = (e) => /^推理强度/.test(first(e));
   const badge = (t) => t.startsWith(label + " ") && /^(限时|优惠|小额|免费|新|热|推荐|hot|new|beta|[\\d.]+\\s*[x×倍]|[x×]\\s*[\\d.]+)/i.test(t.slice(label.length + 1).trim());
-  press(b);
   let it;
-  for (let i = 0; i < 20 && !it; i++) {
-    await wait(100);
-    const rows = $$("[role=menu] [role=menuitem]").filter((e) => !effortRow(e));
-    it = rows.find((e) => first(e) === label) || rows.find((e) => badge(first(e)));
+  for (let attempt = 0; attempt < 3 && !it; attempt++) {
+    if (attempt > 0) {
+      esc();
+      await wait(150);
+    }
+    press(b);
+    for (let i = 0; i < 20 && !it; i++) {
+      await wait(100);
+      const rows = $$("[role=menu] [role=menuitem]").filter((e) => !effortRow(e));
+      it = rows.find((e) => first(e) === label) || rows.find((e) => badge(first(e)));
+    }
   }
   if (!it) { esc(); return "no " + label + " in the model menu"; }
   if ((it.innerText || "").includes("升级")) { esc(); return "upgrade"; }
