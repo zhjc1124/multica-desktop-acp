@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 import { spawn } from "node:child_process"
-import { readFile, unlink } from "node:fs/promises"
+import { readFile, readdir, unlink } from "node:fs/promises"
 import { existsSync } from "node:fs"
 import path from "node:path"
 import { pathToFileURL, fileURLToPath } from "node:url"
 import { scrubMulticaEnv } from "./desktop-harness.mjs"
+import { killProcessTree } from "./process-utils.mjs"
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..")
 const DEFAULT_GEMINI_BRIDGE_DIR = path.join(REPO_ROOT, "components", "gemini-desktop-bridge", "plugins", "gemini-desktop-bridge")
@@ -41,7 +42,7 @@ function defaultRunPython(args, { timeoutMs = 30000, cwd = REPO_ROOT } = {}) {
     const timer = setTimeout(() => {
       if (settled) return
       settled = true
-      try { child.kill() } catch {}
+      killProcessTree(child)
       reject(new Error(`Command timed out after ${timeoutMs}ms.`))
     }, timeoutMs)
     child.stdout.on("data", (d) => stdoutChunks.push(Buffer.isBuffer(d) ? d : Buffer.from(d)))
@@ -193,11 +194,15 @@ export async function checkDoubaoHealth({
   dataDir,
   repair = false,
   restart = false,
+  force = false,
   runHelper,
   fetchImpl = fetch,
   readFileImpl = (p) => readFile(p, "utf8"),
   unlinkImpl = (p) => unlink(p),
   existsImpl = existsSync,
+  isPidAlive = (pid) => {
+    try { process.kill(pid, 0); return true } catch (err) { return err?.code === "EPERM" }
+  },
 } = {}) {
   const execHelper = runHelper ?? ((args, opts) => defaultRunPython([desktopHelper, ...args], opts).then((r) => r.data))
   const resolvedDataDir = dataDir ?? await defaultResolveDoubaoDataDir()
@@ -290,6 +295,39 @@ export async function checkDoubaoHealth({
       port: port || null,
       isolated_pids: isolatedPids,
       repaired: false,
+    }
+  }
+
+  if (!force && status === "ready") {
+    const leaseDir = path.join(resolvedDataDir, "page-leases")
+    const busyTargets = []
+    if (existsImpl(leaseDir)) {
+      try {
+        const names = await readdir(leaseDir)
+        const nowMs = Date.now()
+        for (const name of names) {
+          if (!name.endsWith(".json")) continue
+          try {
+            const lease = JSON.parse(await readFileImpl(path.join(leaseDir, name)))
+            const pid = Number(lease?.pid)
+            const heartbeatAt = Number(lease?.heartbeatAt) || 0
+            if (lease?.state === "busy" && Number.isInteger(pid) && pid > 0 && nowMs - heartbeatAt < 5 * 60 * 1000 && isPidAlive(pid)) {
+              busyTargets.push(lease.targetId || name)
+            }
+          } catch {}
+        }
+      } catch {}
+    }
+    if (busyTargets.length > 0) {
+      return {
+        app: "doubao",
+        status: "busy",
+        ok: true,
+        detail: `Refusing to restart Doubao while ${busyTargets.length} page lease(s) are busy.`,
+        port: port || null,
+        busy_targets: busyTargets,
+        repaired: false,
+      }
     }
   }
 

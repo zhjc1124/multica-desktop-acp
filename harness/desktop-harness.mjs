@@ -128,8 +128,20 @@ export function createTaskManager({ maxConcurrency = 1 } = {}) {
     used = Math.max(0, used - 1)
   }
 
+  const MAX_TASKS = 200
+  const evictTerminalTasks = () => {
+    if (tasks.size <= MAX_TASKS) return
+    for (const [id, t] of tasks) {
+      if (tasks.size <= MAX_TASKS) break
+      if (t.status === "completed" || t.status === "failed" || t.status === "cancelled" || t.status === "timed_out") {
+        tasks.delete(id)
+      }
+    }
+  }
+
   return {
     create({ sessionId, cwd, model, effort }) {
+      evictTerminalTasks()
       const task = {
         id: "task-" + randomUUID().replace(/-/g, "").slice(0, 12),
         sessionId,
@@ -297,17 +309,47 @@ export function createDesktopHarness({
   // parallel up to maxConcurrency, while concurrent sessions targeting the same
   // scope queue cleanly before planContextDelta() so ledger/fingerprint state
   // never races.
+  const MAX_SESSIONS = 200
+  const evictIdleSessions = () => {
+    if (sessions.size <= MAX_SESSIONS) return
+    for (const [sid, s] of sessions) {
+      if (sessions.size <= MAX_SESSIONS) break
+      if (s.active.size === 0) sessions.delete(sid)
+    }
+  }
   const scopeChains = new Map()
-  const runSerializedByScope = (scopeKey, fn) => {
+  const runSerializedByScope = (scopeKey, signal, fn) => {
     if (!scopeKey) return fn()
     const prev = scopeChains.get(scopeKey) || Promise.resolve()
-    const next = prev.then(fn, fn)
-    const tail = next.catch(() => {})
+    let releaseCurrent
+    const current = new Promise((resolve) => { releaseCurrent = resolve })
+    const tail = prev.then(() => current, () => current)
     scopeChains.set(scopeKey, tail)
-    tail.finally(() => {
-      if (scopeChains.get(scopeKey) === tail) scopeChains.delete(scopeKey)
-    })
-    return next
+    return (async () => {
+      try {
+        if (signal?.aborted) return { stopReason: "cancelled", finalText: "" }
+        if (signal) {
+          await new Promise((resolve, reject) => {
+            const onAbort = () => reject(signal.reason ?? Object.assign(new Error("aborted"), { name: "AbortError" }))
+            signal.addEventListener("abort", onAbort, { once: true })
+            prev.then(
+              () => { signal.removeEventListener("abort", onAbort); resolve() },
+              () => { signal.removeEventListener("abort", onAbort); resolve() },
+            )
+          })
+        } else {
+          await prev
+        }
+        if (signal?.aborted) return { stopReason: "cancelled", finalText: "" }
+        return await fn()
+      } catch (err) {
+        if (signal?.aborted) return { stopReason: "cancelled", finalText: "" }
+        throw err
+      } finally {
+        releaseCurrent()
+        if (scopeChains.get(scopeKey) === tail) scopeChains.delete(scopeKey)
+      }
+    })()
   }
 
   // ---- Incremental context (issue mode) -------------------------------------
@@ -666,6 +708,7 @@ export function createDesktopHarness({
         chain: Promise.resolve(),
         active: new Set(),
       }
+      evictIdleSessions()
       sessions.set(sessionId, session)
       const result = { sessionId, configOptions: session.configOptions }
       if (session.modes) result.modes = session.modes
@@ -765,7 +808,7 @@ export function createDesktopHarness({
           : taskCtx?.mode === "issue"
             ? `${taskCtx.agentId || driver.name}:issue:${taskCtx.issueId}`
             : ""
-        return runSerializedByScope(scopeKey, () =>
+        return runSerializedByScope(scopeKey, controller.signal, () =>
           tasks.run(task, controller.signal, async () => {
             let issueCtx = null
             let effectivePrompt = rawPrompt
@@ -876,6 +919,10 @@ export function createDesktopHarness({
             }
           }
           if (issueCtx?.isIssue && delivered.text) {
+            if (controller.signal.aborted) {
+              log(`task cancelled before deliver id=${task.id}`)
+              return { stopReason: "cancelled", finalText: "" }
+            }
             log(`delivering issue comment issue=${issueCtx.issueId} parent=${issueCtx.parentCommentId || "(top-level)"}`)
             await issueBridge.deliver({
               issueId: issueCtx.issueId,
@@ -884,6 +931,7 @@ export function createDesktopHarness({
               cwd: session.cwd,
               taskId: task.id,
               failedDelegatedAgent: issueCtx.failedDelegatedAgent || "",
+              signal: controller.signal,
             })
             // ⑤ the ledger is written only after the answer was delivered.
             if (plan.active) {

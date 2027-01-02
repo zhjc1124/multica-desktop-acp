@@ -1,3 +1,9 @@
+"""[DEPRECATED] Legacy Python ACP adapter for Gemini Desktop.
+
+Use `scripts/gemini-acp.cmd` (running `harness/acp-runtime.mjs --driver gemini`)
+for production runs: it provides concurrency, quota guard, Gemini Assist,
+context delta, and Multica issue bridge support.
+"""
 from __future__ import annotations
 
 import json
@@ -287,6 +293,7 @@ def handle(request):
 
 
 def main():
+    print("[DEPRECATED] agents/gemini_acp.py is legacy; use scripts/gemini-acp.cmd instead.", file=sys.stderr, flush=True)
     if os.name != "nt":
         raise SystemExit("Gemini Desktop ACP adapter requires Windows.")
     for line in sys.stdin:

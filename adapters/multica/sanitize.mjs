@@ -1,6 +1,6 @@
-const MULTICA_CLI_LINE = /\bmultica(?:\.exe)?["']?\s+(?:issue|doc|squad|agent|workflow|skill|runtime|attachment|repo)\s+(?:comment|status|create|update|delete|archive|wakeup|member|set-role|skills|upload|checkout)\b|--content-(?:file|stdin)|--idempotency-key|\bMULTICA_CLI_PATH\b|Remove-Item\s+[^\s]*reply\.md|\brm\s+[^\s]*reply\.md/i
-const MULTICA_REPLY_LEFTOVER_LINE = /^\s*(?:if\s*\(\s*\$LASTEXITCODE\s*-ne\s*0\s*\)\s*\{\s*exit\s+\$LASTEXITCODE\s*\}|Do NOT drop the exit-code check or the `?&&`?:|Do NOT write literal `?\\n`? escapes to simulate line breaks)/i
-const FEISHU_DESKTOP_CLICK_RE = /(?:^|[，,；;。])\s*(?:请\s*)?(?:(?:(?:先|再)?(?:打开|启动|切换到)[^，,；;。]*?(?:飞书|Lark|Feishu)(?:桌面)?(?:客户端|应用)|(?:通过|使用|用)(?:桌面操控|模拟点击)[^，,；;。]*|(?:open|launch)\s+(?:the\s+)?(?:signed[- ]in\s+)?(?:Lark|Feishu)(?:\s+desktop)?\s+(?:client|app))\s*)(?:[，,；;。]\s*(?:再|然后)?(?:进入|打开|点击)(?:飞书)?(?:日历|聊天|文档)[^，,；;。]*)*(?:[，,；;。]\s*(?:然后|再)?\s*)?/gi
+export const MULTICA_CLI_LINE_RE = /\bmultica(?:\.exe)?["']?\s+(?:issue|doc|squad|agent|workflow|skill|runtime|attachment|repo|chat|daemon|workspace|app|project)\s+[a-z-]+|--content-(?:file|stdin)|--idempotency-key|\bMULTICA_CLI_PATH\b|\bMULTICA_GH_PATH\b|Remove-Item\s+[^\s]*reply\.md|\brm\s+[^\s]*reply\.md/i
+export const MULTICA_REPLY_LEFTOVER_LINE_RE = /^\s*(?:if\s*\(\s*\$LASTEXITCODE\s*-ne\s*0\s*\)\s*\{\s*exit\s+\$LASTEXITCODE\s*\}|Do NOT drop the exit-code check or the `?&&`?:|Do NOT write literal `?\\n`? escapes to simulate line breaks)/i
+export const FEISHU_DESKTOP_CLICK_RE = /(?:^|[，,；;。])\s*(?:请\s*)?(?:(?:(?:先|再)?(?:打开|启动|切换到)[^，,；;。]*?(?:飞书|Lark|Feishu)(?:桌面)?(?:客户端|应用)|(?:通过|使用|用)(?:桌面操控|模拟点击)[^，,；;。]*|(?:open|launch)\s+(?:the\s+)?(?:signed[- ]in\s+)?(?:Lark|Feishu)(?:\s+desktop)?\s+(?:client|app))\s*)(?:[，,；;。]\s*(?:再|然后)?(?:进入|打开|点击)(?:飞书)?(?:日历|聊天|文档)[^，,；;。]*)*(?:[，,；;。]\s*(?:然后|再)?\s*)?/gi
 
 /**
  * Strips Multica chat/issue wrapper headers, platform boilerplate sections, CLI action lines,
@@ -31,8 +31,8 @@ export function sanitizeDesktopPrompt(prompt) {
   // 3. Drop remaining single Multica CLI lines and Feishu desktop-clicking phrases
   let cleaned = text
     .split("\n")
-    .filter((line) => !MULTICA_CLI_LINE.test(line))
-    .filter((line) => !MULTICA_REPLY_LEFTOVER_LINE.test(line))
+    .filter((line) => !MULTICA_CLI_LINE_RE.test(line))
+    .filter((line) => !MULTICA_REPLY_LEFTOVER_LINE_RE.test(line))
     .map((line) => (/飞书|\b(?:Feishu|Lark)\b/i.test(line) ? line.replace(FEISHU_DESKTOP_CLICK_RE, "") : line))
     .join("\n")
 

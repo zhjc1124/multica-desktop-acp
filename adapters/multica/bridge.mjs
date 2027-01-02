@@ -4,6 +4,12 @@ import path from "node:path"
 import { fileURLToPath } from "node:url"
 import { spawn } from "node:child_process"
 import { createHash, randomUUID } from "node:crypto"
+import { killProcessTree } from "../../harness/process-utils.mjs"
+import {
+  MULTICA_CLI_LINE_RE,
+  MULTICA_REPLY_LEFTOVER_LINE_RE,
+  FEISHU_DESKTOP_CLICK_RE,
+} from "./sanitize.mjs"
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..")
 
@@ -23,13 +29,7 @@ export const DEFAULT_EXCLUDED_SKILLS = new Set([
   "multica-platform",
 ])
 
-const TRANSIENT_ERROR_RE = /TLS handshake timed out|connection lost|context deadline exceeded|\bEOF\b|i\/o timeout/i
-
-const MULTICA_CLI_LINE_RE =
-  /\bmultica(?:\.exe)?["']?\s+(?:issue|doc|squad|agent|workflow|skill|runtime|attachment|repo|chat|daemon|workspace|app|project)\s+[a-z-]+|--content-(?:file|stdin)|--idempotency-key|\bMULTICA_CLI_PATH\b|\bMULTICA_GH_PATH\b|Remove-Item\s+[^\s]*reply\.md|\brm\s+[^\s]*reply\.md/i
-
-const MULTICA_REPLY_LEFTOVER_LINE_RE =
-  /^\s*(?:if\s*\(\s*\$LASTEXITCODE\s*-ne\s*0\s*\)\s*\{\s*exit\s+\$LASTEXITCODE\s*\}|Do NOT drop the exit-code check or the `?&&`?:|Do NOT write literal `?\\n`? escapes to simulate line breaks)/i
+const TRANSIENT_ERROR_RE = /TLS handshake timed out|connection lost|context deadline exceeded|\bEOF\b|i\/o timeout|\b(?:429|502|503|504)\b|too many requests|bad gateway|service unavailable|gateway timeout|ECONNRESET|ETIMEDOUT|EAI_AGAIN|socket hang up|connection reset/i
 
 const RESTRICTED_DESKTOP_DRIVERS = new Set(["gemini"])
 const DEFAULT_RESTRICTED_DOC_TITLE_RE =
@@ -50,9 +50,6 @@ const ISSUE_DIRECT_REPLY_GUIDANCE = [
   "直接输出最终回复正文即可，无需执行任何发评论命令（系统会自动回贴到当前工单讨论串）。",
   "若工单初始描述与最新触发讨论冲突，以最新触发指令和人类最新拍板结论为准。",
 ].join("\n")
-
-const FEISHU_DESKTOP_CLICK_RE =
-  /(?:^|[，,；;。])\s*(?:请\s*)?(?:(?:(?:先|再)?(?:打开|启动|切换到)[^，,；;。]*?(?:飞书|Lark|Feishu)(?:桌面)?(?:客户端|应用)|(?:通过|使用|用)(?:桌面操控|模拟点击)[^，,；;。]*|(?:open|launch)\s+(?:the\s+)?(?:signed[- ]in\s+)?(?:Lark|Feishu)(?:\s+desktop)?\s+(?:client|app))\s*)(?:[，,；;。]\s*(?:再|然后)?(?:进入|打开|点击)(?:飞书)?(?:日历|聊天|文档)[^，,；;。]*)*(?:[，,；;。]\s*(?:然后|再)?\s*)?/gi
 
 const UUID_RE = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 const PARENT_CONFLICT_RE = new RegExp(`set\\s+parent_id\\s*\\(--parent\\)\\s+to\\s+["']?(${UUID_RE})["']?`, "i")
@@ -173,6 +170,22 @@ const EMPTY_BRIDGE_CONFIG = normalizeBridgeConfig({})
  * embedding private IDs or internal keywords in source code.
  * When `explicitConfig` is provided, disk config files are skipped for test isolation.
  */
+function resolveBridgeConfigPath({ env = process.env, configPath = "" } = {}) {
+  const homeDir = env?.USERPROFILE || env?.HOME || os.homedir()
+  const candidates = [
+    configPath || "",
+    env?.DESKTOP_ACP_BRIDGE_CONFIG || "",
+    path.join(REPO_ROOT, "config", "multica-bridge.local.json"),
+    homeDir ? path.join(homeDir, ".config", "multica-desktop-acp", "multica-bridge.json") : "",
+  ].filter(Boolean)
+  for (const candidate of candidates) {
+    try {
+      if (fs.existsSync(candidate)) return candidate
+    } catch {}
+  }
+  return ""
+}
+
 export function loadBridgeConfig({ env = process.env, configPath = "", explicitConfig = null, log = () => {} } = {}) {
   if (explicitConfig !== null && explicitConfig !== undefined) {
     return normalizeBridgeConfig(explicitConfig, log)
@@ -338,6 +351,110 @@ export function parseIssueTriggerFromPrompt(rawPrompt) {
  * Discovers existing skill directories in priority order, including Multica's
  * hermes-sessions skill cache for custom ACP runtimes.
  */
+const DISCOVERY_CACHE_TTL_MS = 30 * 1000
+const skillRootsCache = new Map()
+const localRepoPathsCache = new Map()
+
+async function statSafe(p) {
+  try {
+    return await fs.promises.stat(p)
+  } catch {
+    return null
+  }
+}
+
+async function readdirDirsSafe(p) {
+  try {
+    const entries = await fs.promises.readdir(p, { withFileTypes: true })
+    return entries.filter((d) => d.isDirectory())
+  } catch {
+    return []
+  }
+}
+
+async function discoverSkillRootsAsync(cwd, env = process.env, taskCtx = null) {
+  const cacheKey = `${cwd || ""}\0${env?.HERMES_HOME || ""}\0${env?.USERPROFILE || env?.HOME || ""}\0${taskCtx?.agentId || ""}\0${taskCtx?.mode || ""}\0${taskCtx?.chatSessionId || ""}\0${taskCtx?.issueId || ""}`
+  const hit = skillRootsCache.get(cacheKey)
+  if (hit && Date.now() - hit.at < DISCOVERY_CACHE_TTL_MS) return hit.roots
+
+  const candidates = []
+  if (cwd) candidates.push(path.join(cwd, ".agents", "skills"))
+  if (env?.HERMES_HOME) candidates.push(path.join(env.HERMES_HOME, "skills"))
+  if (cwd) candidates.push(path.join(cwd, "..", "hermes-home", "skills"))
+
+  const homeDir = env?.USERPROFILE || env?.HOME || os.homedir()
+  const profilesDir = homeDir ? path.join(homeDir, ".multica", "profiles") : ""
+  if (profilesDir) {
+    const profiles = await readdirDirsSafe(profilesDir)
+    for (const p of profiles) {
+      const hsBase = path.join(profilesDir, p.name, "hermes-sessions")
+      const hsStat = await statSafe(hsBase)
+      if (!hsStat?.isDirectory()) continue
+      const agentId = taskCtx?.agentId || ""
+      const agentDirs = agentId
+        ? [path.join(hsBase, agentId, "default")]
+        : (await readdirDirsSafe(hsBase)).map((d) => path.join(hsBase, d.name, "default"))
+      for (const agentDefault of agentDirs) {
+        const adStat = await statSafe(agentDefault)
+        if (!adStat?.isDirectory()) continue
+        if (taskCtx?.mode === "chat" && taskCtx?.chatSessionId) {
+          candidates.push(path.join(agentDefault, `chat_${taskCtx.chatSessionId}`, "skills"))
+        }
+        if (taskCtx?.mode === "issue" && taskCtx?.issueId) {
+          candidates.push(path.join(agentDefault, `issue_${taskCtx.issueId}`, "skills"))
+        }
+        const siblingDirs = await readdirDirsSafe(agentDefault)
+        const scored = (
+          await Promise.all(
+            siblingDirs.map(async (d) => {
+              const skillDir = path.join(agentDefault, d.name, "skills")
+              const st = await statSafe(skillDir)
+              return st?.isDirectory() ? { skillDir, mtimeMs: st.mtimeMs } : null
+            }),
+          )
+        )
+          .filter(Boolean)
+          .sort((a, b) => b.mtimeMs - a.mtimeMs)
+        if (scored.length > 0) candidates.push(scored[0].skillDir)
+      }
+    }
+  }
+
+  const seen = new Set()
+  const roots = []
+  for (const dir of candidates) {
+    if (!dir) continue
+    const resolved = path.resolve(dir)
+    const key = resolved.toLowerCase()
+    if (seen.has(key)) continue
+    const st = await statSafe(resolved)
+    if (st?.isDirectory()) {
+      seen.add(key)
+      roots.push(resolved)
+    }
+  }
+  if (skillRootsCache.size > 64) skillRootsCache.clear()
+  skillRootsCache.set(cacheKey, { at: Date.now(), roots })
+  return roots
+}
+
+async function listAvailableSkillNamesAsync(cwd, env = process.env, taskCtx = null, cfg = EMPTY_BRIDGE_CONFIG) {
+  const roots = await discoverSkillRootsAsync(cwd, env, taskCtx)
+  const names = new Set()
+  for (const root of roots) {
+    const entries = await readdirDirsSafe(root)
+    for (const entry of entries) {
+      if (cfg.excludedSkills.has(entry.name.toLowerCase())) continue
+      const st = await statSafe(path.join(root, entry.name, "SKILL.md"))
+      if (st?.isFile()) names.add(entry.name)
+    }
+  }
+  if (names.size === 0) {
+    return KNOWN_SKILLS.filter((n) => !cfg.excludedSkills.has(n.toLowerCase()))
+  }
+  return [...names].sort()
+}
+
 export function discoverSkillRoots(cwd, env = process.env, taskCtx = null) {
   const candidates = []
   if (cwd) candidates.push(path.join(cwd, ".agents", "skills"))
@@ -768,8 +885,11 @@ function ensureTlsMlKemDisabled(godebug = "") {
   return `${value},tlsmlkem=0`
 }
 
-function runCliOnce(cliPath, args, { cwd, env, timeoutMs = 45000 }) {
+function runCliOnce(cliPath, args, { cwd, env, timeoutMs = 45000, signal } = {}) {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      return reject(signal.reason ?? Object.assign(new Error("aborted"), { name: "AbortError" }))
+    }
     const child = spawn(cliPath, args, {
       cwd: cwd || undefined,
       env,
@@ -780,24 +900,35 @@ function runCliOnce(cliPath, args, { cwd, env, timeoutMs = 45000 }) {
     let stdout = ""
     let stderr = ""
     let settled = false
+    const onAbort = () => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      killProcessTree(child)
+      reject(signal.reason ?? Object.assign(new Error("aborted"), { name: "AbortError" }))
+    }
     const timer = setTimeout(() => {
       if (settled) return
       settled = true
-      try { child.kill() } catch {}
+      signal?.removeEventListener("abort", onAbort)
+      killProcessTree(child)
       reject(new Error(`multica CLI timed out after ${timeoutMs}ms: ${args.slice(0, 3).join(" ")}`))
     }, timeoutMs)
+    signal?.addEventListener("abort", onAbort, { once: true })
     child.stdout.on("data", (d) => { stdout += d.toString() })
     child.stderr.on("data", (d) => { stderr += d.toString() })
     child.on("error", (err) => {
       if (settled) return
       settled = true
       clearTimeout(timer)
+      signal?.removeEventListener("abort", onAbort)
       reject(err)
     })
     child.on("exit", (code) => {
       if (settled) return
       settled = true
       clearTimeout(timer)
+      signal?.removeEventListener("abort", onAbort)
       if (code !== 0) {
         const detail = stderr.trim() || stdout.trim() || `exit code ${code}`
         return reject(new Error(`multica CLI failed (${code}): ${detail}`))
@@ -807,8 +938,19 @@ function runCliOnce(cliPath, args, { cwd, env, timeoutMs = 45000 }) {
   })
 }
 
-function sleep(ms) {
-  return new Promise((r) => setTimeout(r, ms))
+function sleep(ms, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(signal.reason ?? Object.assign(new Error("aborted"), { name: "AbortError" }))
+    const onAbort = () => {
+      clearTimeout(timer)
+      reject(signal.reason ?? Object.assign(new Error("aborted"), { name: "AbortError" }))
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort)
+      resolve()
+    }, ms)
+    signal?.addEventListener("abort", onAbort, { once: true })
+  })
 }
 
 /**
@@ -827,7 +969,7 @@ export function createMulticaCliRunner({ env = process.env, log = () => {}, maxR
   )
   const cliPath = env.MULTICA_CLI_PATH || defaultCli
 
-  return async function runCli(args, { cwd, timeoutMs = 45000 } = {}) {
+  return async function runCli(args, { cwd, timeoutMs = 45000, signal } = {}) {
     const childEnv = {
       ...env,
       GODEBUG: ensureTlsMlKemDisabled(env.GODEBUG),
@@ -835,13 +977,17 @@ export function createMulticaCliRunner({ env = process.env, log = () => {}, maxR
     let lastError
     for (let attempt = 1; attempt <= maxRetries; attempt++) {
       try {
-        return await runCliOnce(cliPath, args, { cwd, env: childEnv, timeoutMs })
+        return await runCliOnce(cliPath, args, { cwd, env: childEnv, timeoutMs, signal })
       } catch (err) {
         lastError = err
+        if (signal?.aborted || err?.name === "AbortError") throw err
         const isTransient = TRANSIENT_ERROR_RE.test(String(err?.message ?? err))
         if (!isTransient || attempt >= maxRetries) throw err
-        log(`multica CLI transient retry ${attempt}/${maxRetries}: ${err?.message ?? err}`)
-        await sleep(retryDelayMs)
+        const baseDelay = retryDelayMs > 0 ? Math.min(10000, retryDelayMs * (2 ** (attempt - 1))) : 0
+        const jitter = baseDelay > 0 ? Math.floor(Math.random() * Math.min(250, Math.max(10, Math.floor(baseDelay * 0.2)))) : 0
+        const delayMs = baseDelay + jitter
+        log(`multica CLI transient retry ${attempt}/${maxRetries} (wait=${delayMs}ms): ${err?.message ?? err}`)
+        if (delayMs > 0) await sleep(delayMs, signal)
       }
     }
     throw lastError
@@ -967,6 +1113,113 @@ function inferWorkspaceRoot(cwd, env = process.env) {
     }
   }
   return ""
+}
+
+async function discoverLocalRepoPathsAsync({ cwd, env = process.env, issueIdentifier = "", repoUrls = [] } = {}) {
+  if (!cwd) return { worktrees: [], repos: [] }
+  const cacheKey = `${path.resolve(cwd).toLowerCase()}\0${String(issueIdentifier ?? "").toLowerCase()}\0${repoUrls.join(",")}`
+  const hit = localRepoPathsCache.get(cacheKey)
+  if (hit && Date.now() - hit.at < DISCOVERY_CACHE_TTL_MS) return hit.value
+
+  const resolvedCwd = path.resolve(cwd)
+  const worktrees = []
+  const repos = []
+  const seenWorktrees = new Set()
+  const seenRepos = new Set()
+  const repoNames = extractRepoNamesFromUrls(repoUrls)
+  const idLower = String(issueIdentifier ?? "").trim().toLowerCase()
+
+  const addWorktree = (p) => {
+    const norm = path.resolve(p)
+    const key = norm.toLowerCase()
+    if (!seenWorktrees.has(key) && worktrees.length < 6) {
+      seenWorktrees.add(key)
+      worktrees.push(norm)
+    }
+  }
+  const addRepo = (p) => {
+    const norm = path.resolve(p)
+    const key = norm.toLowerCase()
+    if (!seenRepos.has(key) && repos.length < 10) {
+      seenRepos.add(key)
+      repos.push(norm)
+    }
+  }
+
+  if (await statSafe(path.join(resolvedCwd, ".git"))) addWorktree(resolvedCwd)
+
+  const workspaceRoot = inferWorkspaceRoot(resolvedCwd, env)
+  if (!workspaceRoot) {
+    const value = { worktrees, repos }
+    if (localRepoPathsCache.size > 64) localRepoPathsCache.clear()
+    localRepoPathsCache.set(cacheKey, { at: Date.now(), value })
+    return value
+  }
+
+  const matchesIssueId = (name) => {
+    if (!idLower) return false
+    const lower = String(name ?? "").toLowerCase()
+    return lower === idLower || lower.startsWith(`${idLower}-`) || lower.startsWith(`${idLower}_`)
+  }
+  const sortByRecency = async (paths) => {
+    const scored = await Promise.all(
+      paths.map(async (p) => ({ p, mtimeMs: (await statSafe(p))?.mtimeMs ?? 0 })),
+    )
+    return scored
+      .sort((a, b) => (b.mtimeMs !== a.mtimeMs ? b.mtimeMs - a.mtimeMs : a.p.localeCompare(b.p)))
+      .map((x) => x.p)
+  }
+
+  const wtRoot = path.join(workspaceRoot, "worktrees")
+  const wtStat = await statSafe(wtRoot)
+  if (wtStat?.isDirectory()) {
+    const idMatches = []
+    const repoMatches = []
+    const otherEntries = []
+    const topDirs = await readdirDirsSafe(wtRoot)
+    for (const top of topDirs) {
+      const topPath = path.join(wtRoot, top.name)
+      const topLower = top.name.toLowerCase()
+      if (matchesIssueId(top.name)) {
+        idMatches.push(topPath)
+        continue
+      }
+      const subDirs = await readdirDirsSafe(topPath)
+      let matchedChild = false
+      for (const sub of subDirs) {
+        const subPath = path.join(topPath, sub.name)
+        if (matchesIssueId(sub.name)) {
+          idMatches.push(subPath)
+          matchedChild = true
+        } else if (repoNames.includes(topLower)) {
+          repoMatches.push(subPath)
+          matchedChild = true
+        }
+      }
+      if (!matchedChild && repoNames.includes(topLower)) repoMatches.push(topPath)
+      else if (!matchedChild && subDirs.length === 0) otherEntries.push(topPath)
+    }
+    const [sortedId, sortedRepo, sortedOther] = await Promise.all([
+      sortByRecency(idMatches),
+      sortByRecency(repoMatches),
+      sortByRecency(otherEntries),
+    ])
+    for (const p of [...sortedId, ...sortedRepo, ...sortedOther]) addWorktree(p)
+  }
+
+  const reposRoot = path.join(workspaceRoot, "repos")
+  const reposStat = await statSafe(reposRoot)
+  if (reposStat?.isDirectory()) {
+    const entries = await readdirDirsSafe(reposRoot)
+    const preferred = entries.filter((d) => repoNames.includes(d.name.toLowerCase()))
+    const rest = entries.filter((d) => !repoNames.includes(d.name.toLowerCase()))
+    for (const d of [...preferred, ...rest]) addRepo(path.join(reposRoot, d.name))
+  }
+
+  const value = { worktrees, repos }
+  if (localRepoPathsCache.size > 64) localRepoPathsCache.clear()
+  localRepoPathsCache.set(cacheKey, { at: Date.now(), value })
+  return value
 }
 
 function discoverLocalRepoPaths({ cwd, env = process.env, issueIdentifier = "", repoUrls = [] } = {}) {
@@ -1507,27 +1760,74 @@ export function createMulticaIssueBridge({
   bridgeConfig = null,
   configPath = "",
   driverName = "",
+  replyDir = "",
+  docCacheTtlMs = 45 * 1000,
 } = {}) {
   const runCli = cliRunner ?? createMulticaCliRunner({ env, log })
-  const cfg = loadBridgeConfig({ env, configPath, explicitConfig: bridgeConfig, log })
+  const hasExplicitConfig = bridgeConfig !== null && bridgeConfig !== undefined
+  let resolvedCfgPath = hasExplicitConfig ? "" : resolveBridgeConfigPath({ env, configPath })
+  let cachedCfgMtimeMs = 0
+  if (resolvedCfgPath) {
+    try { cachedCfgMtimeMs = fs.statSync(resolvedCfgPath).mtimeMs } catch {}
+  }
+  let cfg = loadBridgeConfig({ env, configPath, explicitConfig: bridgeConfig, log })
   const defaultDriverName = String(driverName ?? "").trim()
+  const docCache = new Map()
+  const docInFlight = new Map()
 
-  async function tryReadJson(args, cwd, label) {
+  function refreshConfigIfChanged() {
+    if (hasExplicitConfig) return
+    const nextPath = resolveBridgeConfigPath({ env, configPath })
+    if (!nextPath) return
     try {
-      const out = await runCli(args, { cwd })
+      const mtimeMs = fs.statSync(nextPath).mtimeMs
+      if (nextPath !== resolvedCfgPath || mtimeMs !== cachedCfgMtimeMs) {
+        resolvedCfgPath = nextPath
+        cachedCfgMtimeMs = mtimeMs
+        cfg = loadBridgeConfig({ env, configPath: nextPath, log })
+        log(`issue-bridge info: reloaded bridge config ${nextPath}`)
+      }
+    } catch {}
+  }
+
+  async function tryReadJson(args, cwd, label, signal) {
+    try {
+      const out = await runCli(args, { cwd, ...(signal ? { signal } : {}) })
       return safeJsonParse(out)
     } catch (err) {
+      if (signal?.aborted || err?.name === "AbortError") throw err
       log(`issue-bridge warn (${label}): ${err?.message ?? err}`)
       return null
     }
   }
 
-  async function fetchCleanDocs(docIds, cwd, activeDriverName = defaultDriverName, maxPerDoc = 8000) {
+  async function readDocCached(id, cwd, signal) {
+    const key = String(id || "").trim().toLowerCase()
+    if (!key) return null
+    if (docCacheTtlMs > 0) {
+      const hit = docCache.get(key)
+      if (hit && Date.now() - hit.at < docCacheTtlMs) return hit.doc
+    }
+    if (!signal && docInFlight.has(key)) return docInFlight.get(key)
+    const promise = tryReadJson(["doc", "get", id, "--output", "json"], cwd, `doc get ${id}`, signal)
+      .then((doc) => {
+        if (doc && typeof doc === "object" && docCacheTtlMs > 0) {
+          if (docCache.size >= 100) docCache.delete(docCache.keys().next().value)
+          docCache.set(key, { at: Date.now(), doc })
+        }
+        return doc
+      })
+      .finally(() => {
+        docInFlight.delete(key)
+      })
+    if (!signal) docInFlight.set(key, promise)
+    return promise
+  }
+
+  async function fetchCleanDocs(docIds, cwd, activeDriverName = defaultDriverName, maxPerDoc = 8000, signal = undefined) {
     const ids = dedupe(docIds).filter((id) => !isBlockedDoc(id, "", cfg, activeDriverName)).slice(0, 6)
     if (ids.length === 0) return ""
-    const results = await Promise.all(
-      ids.map((id) => tryReadJson(["doc", "get", id, "--output", "json"], cwd, `doc get ${id}`)),
-    )
+    const results = await Promise.all(ids.map((id) => readDocCached(id, cwd, signal)))
     const blocks = []
     for (const doc of results) {
       if (!doc || typeof doc !== "object") continue
@@ -1546,11 +1846,9 @@ export function createMulticaIssueBridge({
 
   // fetchCleanDocEntries is fetchCleanDocs with the per-document split kept, so
   // the incremental assembly can hash each document on its own id.
-  async function fetchCleanDocEntries(docIds, cwd, activeDriverName = defaultDriverName, maxPerDoc = 8000) {
+  async function fetchCleanDocEntries(docIds, cwd, activeDriverName = defaultDriverName, maxPerDoc = 8000, signal = undefined) {
     const ids = dedupe(docIds).filter((id) => !isBlockedDoc(id, "", cfg, activeDriverName)).slice(0, 6)
-    const results = await Promise.all(
-      ids.map((id) => tryReadJson(["doc", "get", id, "--output", "json"], cwd, `doc get ${id}`)),
-    )
+    const results = await Promise.all(ids.map((id) => readDocCached(id, cwd, signal)))
     const entries = []
     for (const doc of results) {
       if (!doc || typeof doc !== "object") continue
@@ -1674,7 +1972,8 @@ export function createMulticaIssueBridge({
   }
 
   return {
-    async prepare({ cwd, rawPrompt, driverName: callDriverName = "", deltaContext = null }) {
+    async prepare({ cwd, rawPrompt, driverName: callDriverName = "", deltaContext = null, signal = undefined }) {
+      refreshConfigIfChanged()
       const activeDriverName = String(callDriverName || defaultDriverName || "").trim()
       const delta = normalizeDeltaContext(deltaContext, cfg)
       // Incremental assembly runs only when the harness injected a ledger and
@@ -1710,20 +2009,27 @@ export function createMulticaIssueBridge({
 
       log(`issue-bridge prepare issue=${issueId} parent=${resolvedParentCommentId || "(top-level)"} driver=${activeDriverName || "(default)"}`)
       const projectCtx = extractProjectAndRepoContext(cwd, cfg, activeDriverName)
+      const earlyDocIds = dedupe([
+        ...projectCtx.docIds,
+        ...extractMulticaReferences(rawPrompt, cfg, activeDriverName).docIds,
+      ]).filter((id) => !isBlockedDoc(id, "", cfg, activeDriverName)).slice(0, 6)
       const [issue, rootsRaw, prefetchedThreadRaw] = await Promise.all([
-        tryReadJson(["issue", "get", issueId, "--compact", "--output", "json"], cwd, "issue get"),
+        tryReadJson(["issue", "get", issueId, "--compact", "--output", "json"], cwd, "issue get", signal),
         tryReadJson(
           ["issue", "comment", "list", issueId, "--roots-only", "--summary", "--compact", "--output", "json"],
           cwd,
           "comment list roots",
+          signal,
         ),
         resolvedThreadId
           ? tryReadJson(
             ["issue", "comment", "list", issueId, "--thread", resolvedThreadId, "--tail", "20", "--compact", "--output", "json"],
             cwd,
             "comment list thread",
+            signal,
           )
           : Promise.resolve(null),
+        ...earlyDocIds.map((id) => readDocCached(id, cwd, signal)),
       ])
       const roots = Array.isArray(rootsRaw) ? rootsRaw : []
 
@@ -1754,7 +2060,7 @@ export function createMulticaIssueBridge({
 
       const roleContent = extractCleanAgentIdentity(cwd, cfg)
 
-      const localPaths = discoverLocalRepoPaths({
+      const localPaths = await discoverLocalRepoPathsAsync({
         cwd,
         env,
         issueIdentifier: issue?.identifier || "",
@@ -1903,7 +2209,7 @@ export function createMulticaIssueBridge({
         .filter(Boolean)
         .join("\n\n")
 
-      const availableSkills = listAvailableSkillNames(cwd, env, ctx, cfg)
+      const availableSkills = await listAvailableSkillNamesAsync(cwd, env, ctx, cfg)
       const triggerSkillCorpus = [triggerBody || cleanedTrigger, latestThreadComment?.content || ""].join("\n")
       const triggerSkills = extractReferencedSkills(triggerSkillCorpus, availableSkills, cfg)
       let selectedSkills = triggerSkills
@@ -1938,7 +2244,7 @@ export function createMulticaIssueBridge({
         ...threadComments.flatMap((c) => extractMulticaReferences(c?.content || "", cfg, activeDriverName).docIds),
         ...extractSkillDocIds(skillDocs, domainCorpus, cfg, activeDriverName),
       ]
-      const docEntries = await fetchCleanDocEntries(directDocIds, cwd, activeDriverName)
+      const docEntries = await fetchCleanDocEntries(directDocIds, cwd, activeDriverName, 8000, signal)
       const docsContent = docEntries.map((d) => d.text).join("\n\n")
 
       const fullPrompt = assembleBoundedPrompt(
@@ -2175,7 +2481,7 @@ export function createMulticaIssueBridge({
       }
     },
 
-    async deliver({ issueId, parentCommentId, answer, cwd, taskId, failedDelegatedAgent = "" }) {
+    async deliver({ issueId, parentCommentId, answer, cwd, taskId, failedDelegatedAgent = "", signal = undefined }) {
       if (!issueId) throw new Error("Missing issueId for comment delivery.")
       let body = String(answer ?? "").trim()
       if (!body) throw new Error("Refusing to deliver an empty issue comment.")
@@ -2187,9 +2493,20 @@ export function createMulticaIssueBridge({
         }
       }
       const targetDir = cwd && fs.existsSync(cwd) ? cwd : process.cwd()
+      let replyBaseDir = replyDir || path.join(env.LOCALAPPDATA || os.tmpdir(), "multica-desktop-acp", "replies")
+      try {
+        fs.mkdirSync(replyBaseDir, { recursive: true })
+      } catch (err) {
+        if (!replyDir && (err?.code === "EPERM" || err?.code === "EACCES" || err?.code === "ENOENT")) {
+          replyBaseDir = path.join(os.tmpdir(), "multica-desktop-acp", "replies")
+          fs.mkdirSync(replyBaseDir, { recursive: true })
+        } else {
+          throw err
+        }
+      }
       const safeTaskId = String(taskId || "reply").replace(/[^A-Za-z0-9_-]/g, "")
-      const replyFile = path.join(targetDir, `.multica-reply-${safeTaskId}.md`)
-      const failedReplyFile = path.join(targetDir, `.multica-failed-reply-${safeTaskId}.md`)
+      const replyFile = path.join(replyBaseDir, `.multica-reply-${safeTaskId}.md`)
+      const failedReplyFile = path.join(replyBaseDir, `.multica-failed-reply-${safeTaskId}.md`)
       const buildArgs = (targetParentId) => {
         const idempotencyKey = createHash("sha256")
           .update(`${issueId}\0${targetParentId || ""}\0${body}`, "utf8")
@@ -2225,7 +2542,7 @@ export function createMulticaIssueBridge({
       let delivered = false
 
       try {
-        const out = await runCli(buildArgs(parentCommentId), { cwd: targetDir })
+        const out = await runCli(buildArgs(parentCommentId), { cwd: targetDir, ...(signal ? { signal } : {}) })
         delivered = true
         return safeJsonParse(out) ?? { ok: true }
       } catch (err) {
@@ -2234,7 +2551,7 @@ export function createMulticaIssueBridge({
         if (expectedParentId && expectedParentId.toLowerCase() !== String(parentCommentId || "").toLowerCase()) {
           log(`issue-bridge warn: parent_id conflict (${parentCommentId || "(top-level)"} -> ${expectedParentId}), retrying delivery once`)
           try {
-            const retryOut = await runCli(buildArgs(expectedParentId), { cwd: targetDir })
+            const retryOut = await runCli(buildArgs(expectedParentId), { cwd: targetDir, ...(signal ? { signal } : {}) })
             delivered = true
             return safeJsonParse(retryOut) ?? { ok: true }
           } catch (retryErr) {

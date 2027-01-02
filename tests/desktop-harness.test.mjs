@@ -19,6 +19,7 @@ import { parseRuntimeArgs, buildDoubaoArgs, buildDoubaoEnv, buildGeminiBridgeEnv
 import { MAX_CONCURRENCY } from "../components/doubao-desktop-bridge/src/concurrency.mjs"
 import {
   computeDynamicWeeklyCap,
+  createGeminiQuotaGuard,
   createGeminiQuotaGuardLoader,
   evaluateQuotaGuard,
   getActiveReserveWindows,
@@ -3003,9 +3004,9 @@ test("issue bridge deliver retries once on parent_id Request conflict and avoids
     },
   )
   assert.equal(sameParentCalls, 1)
-  const expectedDraft2 = path.join(dir, ".multica-failed-reply-t-conflict-2.md")
-  assert.equal(sameErr.savedDraftPath, expectedDraft2)
-  assert.equal(fs.readFileSync(expectedDraft2, "utf8"), body)
+  assert.ok(sameErr.savedDraftPath.endsWith(".multica-failed-reply-t-conflict-2.md"))
+  assert.equal(path.dirname(sameErr.savedDraftPath) === path.resolve(dir), false)
+  assert.equal(fs.readFileSync(sameErr.savedDraftPath, "utf8"), body)
   assert.equal(fs.existsSync(path.join(dir, ".multica-reply-t-conflict-2.md")), false)
 
   // Case 3: retry also fails with conflict -> only retry once (2 calls total), preserve draft.
@@ -3027,9 +3028,9 @@ test("issue bridge deliver retries once on parent_id Request conflict and avoids
     },
   )
   assert.equal(failingRetryCalls, 2)
-  const expectedDraft3 = path.join(dir, ".multica-failed-reply-t-conflict-3.md")
-  assert.equal(failTwiceErr.savedDraftPath, expectedDraft3)
-  assert.equal(fs.readFileSync(expectedDraft3, "utf8"), body)
+  assert.ok(failTwiceErr.savedDraftPath.endsWith(".multica-failed-reply-t-conflict-3.md"))
+  assert.equal(path.dirname(failTwiceErr.savedDraftPath) === path.resolve(dir), false)
+  assert.equal(fs.readFileSync(failTwiceErr.savedDraftPath, "utf8"), body)
   assert.equal(fs.existsSync(path.join(dir, ".multica-reply-t-conflict-3.md")), false)
 })
 
@@ -3209,4 +3210,244 @@ test("parseDoubaoErrorStatus classifies busy session and unverified desktop erro
   assert.equal(unv?.kind, "disconnect")
   assert.equal(unv?.scope, "process")
   assert.equal(unv?.retryable, true)
+})
+
+test("quota guard deduplicates concurrent fetches and falls back to recent cache when desktop is busy", async () => {
+  let fetches = 0
+  let releaseFirst
+  const firstGate = new Promise((r) => { releaseFirst = r })
+  const readySummary = {
+    status: "ready",
+    five_hour: { used_percent: 20, exhausted: false, reset_utc8: "2027-01-03 08:00 UTC+8" },
+    weekly: { used_percent: 10, exhausted: false, reset_utc8: "2027-01-10 08:00 UTC+8" },
+  }
+  let returnBusy = false
+  let nowMs = new Date("2027-01-03T01:00:00+08:00").getTime()
+  const guard = createGeminiQuotaGuard({
+    config: { enabled: true, failClosed: true, safeCacheTtlMs: 60000, maxFiveHourPercent: 95, maxWeeklyPercent: 95 },
+    cacheFile: null,
+    nowImpl: () => new Date(nowMs),
+    fetchQuota: async () => {
+      fetches += 1
+      if (returnBusy) return { status: "busy" }
+      await firstGate
+      return readySummary
+    },
+  })
+  const p1 = guard.checkBeforeTurn()
+  const p2 = guard.checkBeforeTurn()
+  const p3 = guard.checkBeforeTurn()
+  releaseFirst()
+  const [r1, r2, r3] = await Promise.all([p1, p2, p3])
+  assert.equal(fetches, 1)
+  assert.equal(r1.allowed, true)
+  assert.equal(r2.allowed, true)
+  assert.equal(r3.allowed, true)
+
+  // Advance past safeCacheTtlMs so guard re-fetches; desktop reports busy -> reuse recent cache.
+  nowMs += 120000
+  returnBusy = true
+  const busyRes = await guard.checkBeforeTurn()
+  assert.equal(fetches, 2)
+  assert.equal(busyRes.allowed, true)
+  assert.equal(busyRes.staleBusyFallback, true)
+})
+
+test("checkDoubaoHealth refuses to restart a ready instance with a live busy page lease", async (t) => {
+  const dir = makeTempDir(t)
+  const port = 0
+  const leaseDir = path.join(dir, "page-leases")
+  fs.mkdirSync(leaseDir, { recursive: true })
+  fs.writeFileSync(path.join(dir, "port"), "45123", "utf8")
+  fs.writeFileSync(path.join(dir, "launched"), "desktop=MulticaDoubao spawn 45123", "utf8")
+  fs.writeFileSync(
+    path.join(leaseDir, "tab-1.json"),
+    JSON.stringify({ targetId: "tab-1", state: "busy", pid: process.pid, heartbeatAt: Date.now() }),
+    "utf8",
+  )
+  let terminateCalled = false
+  const result = await checkDoubaoHealth({
+    desktopName: "MulticaDoubao",
+    dataDir: dir,
+    restart: true,
+    fetchImpl: async () => ({ ok: true, json: async () => ({ webSocketDebuggerUrl: "ws://127.0.0.1:45123/devtools/browser/test" }) }),
+    runHelper: async (args) => {
+      if (args.includes("--terminate-isolated")) {
+        terminateCalled = true
+        return { status: "ok" }
+      }
+      return { default_windows: [], windows: [{ pid: 9999, executable: "DoubaoWork.exe" }] }
+    },
+    isPidAlive: () => true,
+  })
+  assert.equal(port, 0)
+  assert.equal(terminateCalled, false)
+  assert.equal(result.status, "busy")
+  assert.equal(result.ok, true)
+  assert.equal(result.repaired, false)
+  assert.deepEqual(result.busy_targets, ["tab-1"])
+})
+
+test("desktop harness cancels queued same-scope task immediately without waiting for prior turn", async (t) => {
+  const dir = makeTempDir(t)
+  fs.mkdirSync(path.join(dir, ".multica"), { recursive: true })
+  fs.writeFileSync(path.join(dir, ".multica", "daemon_task_context.json"), JSON.stringify({
+    mode: "issue",
+    issue_id: "01a2bb80-7c16-71dd-90a2-4be1f42dd9c8",
+    agent_id: "agent-1",
+  }), "utf8")
+  let releaseFirst
+  const firstGate = new Promise((r) => { releaseFirst = r })
+  let startedCount = 0
+  const sent = []
+  const harness = createDesktopHarness({
+    send: (m) => sent.push(m),
+    driver: {
+      name: "mock",
+      maxConcurrency: 2,
+      async createSession() { return { model: "auto", effort: "auto", configOptions: [] } },
+      async runTurn({ signal }) {
+        startedCount += 1
+        if (startedCount === 1) {
+          await firstGate
+          return { stopReason: "end_turn", finalText: "first done" }
+        }
+        return { stopReason: signal.aborted ? "cancelled" : "end_turn", finalText: "second done" }
+      },
+    },
+  })
+  await harness.handleMessage({ id: 1, method: "session/new", params: { cwd: dir } })
+  await harness.handleMessage({ id: 2, method: "session/new", params: { cwd: dir } })
+  const s1 = sent[0].result.sessionId
+  const s2 = sent[1].result.sessionId
+  const p1 = harness.handleMessage({ id: 3, method: "session/prompt", params: { sessionId: s1, prompt: [{ type: "text", text: "first" }] } })
+  const p2 = harness.handleMessage({ id: 4, method: "session/prompt", params: { sessionId: s2, prompt: [{ type: "text", text: "second" }] } })
+  await new Promise((r) => setTimeout(r, 30))
+  await harness.handleMessage({ id: 5, method: "session/cancel", params: { sessionId: s2 } })
+  await p2
+  const r2 = sent.find((m) => m.id === 4)
+  assert.equal(r2?.result?.stopReason, "cancelled")
+  assert.equal(startedCount, 1)
+  releaseFirst()
+  await p1
+  const r1 = sent.find((m) => m.id === 3)
+  assert.equal(r1?.result?.stopReason, "end_turn")
+})
+
+test("issue bridge caches doc get across prepare calls and hot-reloads config on mtime change", async (t) => {
+  const dir = makeTempDir(t)
+  const docId = "01a2bbbb-7c16-71dd-90a2-4be1f42dd9c8"
+  const issueId = "01a2cccc-7c16-71dd-90a2-4be1f42dd9c8"
+  const cfgPath = path.join(dir, "bridge.json")
+  fs.writeFileSync(cfgPath, JSON.stringify({ blockedDocIds: [] }), "utf8")
+  fs.mkdirSync(path.join(dir, ".multica"), { recursive: true })
+  fs.writeFileSync(path.join(dir, ".multica", "daemon_task_context.json"), JSON.stringify({ mode: "issue", issue_id: issueId }), "utf8")
+  let docGetCount = 0
+  const bridge = createMulticaIssueBridge({
+    configPath: cfgPath,
+    docCacheTtlMs: 60000,
+    cliRunner: async (args) => {
+      if (args[0] === "issue" && args[1] === "get") {
+        return JSON.stringify({ id: issueId, identifier: "CACHE-1", title: "缓存测试", description: `参见 https://app.multica.local/docs/${docId}` })
+      }
+      if (args[0] === "issue" && args[1] === "comment") return JSON.stringify([])
+      if (args[0] === "doc" && args[1] === "get") {
+        docGetCount += 1
+        return JSON.stringify({ id: docId, title: "公共文档", content: "重要内容" })
+      }
+      throw new Error(`unexpected cli: ${args.join(" ")}`)
+    },
+  })
+  const first = await bridge.prepare({ cwd: dir, rawPrompt: `查看文档 multica doc get ${docId}` })
+  const second = await bridge.prepare({ cwd: dir, rawPrompt: `再次查看文档 multica doc get ${docId}` })
+  assert.match(first.prompt, /重要内容/)
+  assert.match(second.prompt, /重要内容/)
+  assert.equal(docGetCount, 1)
+
+  // Modify config to block the doc and bump mtime so hot-reload picks it up.
+  fs.writeFileSync(cfgPath, JSON.stringify({ blockedDocIds: [docId] }), "utf8")
+  const future = new Date(Date.now() + 5000)
+  fs.utimesSync(cfgPath, future, future)
+  const third = await bridge.prepare({ cwd: dir, rawPrompt: `第三次查看 multica doc get ${docId}` })
+  assert.doesNotMatch(third.prompt, /重要内容/)
+})
+
+test("createTaskManager evicts oldest terminal tasks beyond 200 entries", () => {
+  const manager = createTaskManager({ maxConcurrency: 1 })
+  const ids = []
+  for (let i = 0; i < 205; i++) {
+    const task = manager.create({ sessionId: "s", cwd: "", model: "auto", effort: "auto" })
+    task.status = "completed"
+    ids.push(task.id)
+  }
+  assert.equal(manager.list().length, 201)
+  assert.equal(manager.get(ids[0]), null)
+  assert.ok(manager.get(ids.at(-1)))
+})
+
+test("desktop harness skips issue delivery when cancelled after runTurn returns", async (t) => {
+  const dir = makeTempDir(t)
+  const issueId = "01a2dddd-7c16-71dd-90a2-4be1f42dd9c8"
+  let delivered = 0
+  const sent = []
+  const harness = createDesktopHarness({
+    send: (m) => sent.push(m),
+    issueBridge: {
+      async prepare() { return { isIssue: true, issueId, parentCommentId: "", prompt: "do work" } },
+      async deliver() { delivered += 1 },
+    },
+    driver: {
+      name: "mock",
+      async createSession() { return { model: "auto", effort: "auto", configOptions: [] } },
+      async runTurn({ sessionId }) {
+        harness.cancelSession(sessionId)
+        return { stopReason: "end_turn", finalText: "late answer" }
+      },
+    },
+  })
+  await harness.handleMessage({ id: 1, method: "session/new", params: { cwd: dir } })
+  const sessionId = sent[0].result.sessionId
+  await harness.handleMessage({ id: 2, method: "session/prompt", params: { sessionId, prompt: [{ type: "text", text: "go" }] } })
+  assert.equal(delivered, 0)
+  assert.equal(sent.find((m) => m.id === 2)?.result?.stopReason, "cancelled")
+})
+
+test("buildDoubaoArgs omits --project when --project auto is specified for cwd auto-matching", () => {
+  const autoArgs = buildDoubaoArgs(parseRuntimeArgs(["--driver", "doubao", "--mode", "local", "--project", "auto"]))
+  assert.equal(autoArgs.includes("--project"), false)
+  assert.equal(autoArgs.includes("--mode"), true)
+
+  const defArgs = buildDoubaoArgs(parseRuntimeArgs(["--driver", "doubao", "--mode", "local"]))
+  assert.equal(defArgs[defArgs.indexOf("--project") + 1], "multica")
+})
+
+test("gemini verify-parallel parses --cancel-mid-turn and evaluates cancel verdict", async () => {
+  const mod = await import("../components/gemini-desktop-bridge/scripts/verify-parallel.mjs")
+  assert.throws(() => mod.parseGeminiVerifyArgs([]), /--runtime-parallel/)
+  const parsed = mod.parseGeminiVerifyArgs(["--cancel-mid-turn", "--concurrency", "3"])
+  assert.equal(parsed.cancelMidTurn, true)
+  assert.equal(parsed.runtimeParallel, false)
+  assert.equal(parsed.concurrency, 3)
+
+  assert.equal(
+    mod.evaluateGeminiCancelVerdict({
+      errors: [],
+      checks: { cancelledA: true, completedB: true, isolatedB: true, cleanAfter: true },
+    }),
+    "PASS",
+  )
+  assert.equal(
+    mod.evaluateGeminiCancelVerdict({
+      errors: [],
+      checks: { cancelledA: true, completedB: false, isolatedB: true, cleanAfter: true },
+    }),
+    "FAIL",
+  )
+  assert.equal(
+    mod.evaluateGeminiCancelVerdict({
+      errors: ["timeout"],
+      checks: { cancelledA: true, completedB: true, isolatedB: true, cleanAfter: true },
+    }),
+    "FAIL",
+  )
 })
