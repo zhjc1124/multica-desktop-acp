@@ -748,4 +748,30 @@ test("workConversation.resume waits up to busyWaitMs for a finishing turn", asyn
   assert.ok(polls >= 5)
 })
 
+test("workConversation.resume reports busy instead of missing when a poll overshoots deadline", async (t) => {
+  const scope = ["cloud", "DEMO-BUSY-OVERSHOOT"]
+  const { db } = mappingFixture(t, scope, JSON.stringify({
+    v: 2,
+    conversationId: "12345",
+    url: "chrome://doubaowork-chat/chat/12345",
+  }))
+
+  const slowBusyPage = {
+    current: "chrome://doubaowork-chat/chat/12345",
+    async eval(source) {
+      if (source === STATE) return { url: this.current, signedIn: true, input: true }
+      if (source === READ) {
+        await new Promise((r) => setTimeout(r, 80))
+        return { sends: 1, reply: true, finished: false, busy: true, id: "msg-1" }
+      }
+      return "conversation not in the history list"
+    },
+    async call() { return {} },
+  }
+  await assert.rejects(
+    workConversation(db, scope, { onResumeMissing: "recreate", resumeTimeoutMs: 50 }).resume(slowBusyPage),
+    { code: "doubao_resume_unavailable", message: /仍在运行/ },
+  )
+})
+
 

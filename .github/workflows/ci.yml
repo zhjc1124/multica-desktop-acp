@@ -37,6 +37,10 @@ jobs:
       - name: Run gemini-desktop-bridge Python tests
         run: python -m unittest discover -s components/gemini-desktop-bridge/tests -v
 
+      - name: Run gemini-desktop-bridge PowerShell query tests
+        shell: pwsh
+        run: ./components/gemini-desktop-bridge/tests/test_queries.ps1
+
       - name: Verify no local bridge config is tracked
         shell: pwsh
         run: |

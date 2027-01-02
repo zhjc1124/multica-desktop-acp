@@ -35,6 +35,15 @@ def _has_interactive_desktop():
         return False
 
 
+def _has_shell_window():
+    if os.name != "nt":
+        return False
+    try:
+        return bool(ctypes.windll.user32.GetShellWindow())
+    except OSError:
+        return False
+
+
 @unittest.skipUnless(os.name == "nt", "requires Windows desktops")
 class DesktopIsolationTests(unittest.TestCase):
     def test_invalid_desktop_names_are_rejected(self):
@@ -56,7 +65,7 @@ class DesktopIsolationTests(unittest.TestCase):
             self.assertEqual(desktop.inspect(), [])
         self.assertEqual(input_desktop_name(), original_input)
 
-    @unittest.skipUnless(_has_interactive_desktop(), "requires an unlocked interactive Windows desktop")
+    @unittest.skipUnless(_has_interactive_desktop() and _has_shell_window(), "requires an interactive Windows desktop with explorer shell")
     def test_launch_escapes_nested_kill_on_job_close_jobs(self):
         from ctypes import wintypes
 
@@ -318,6 +327,26 @@ class DesktopIsolationTests(unittest.TestCase):
         closed_handles = [call[0][0] for call in fake_k32.CloseHandle.call_args_list]
         self.assertIn(777, closed_handles)
         self.assertIn(222, closed_handles)
+
+    def test_launch_prefers_parent_process_before_breakaway(self):
+        fake_k32 = mock.MagicMock()
+        fake_k32.CreateFileW.return_value = 888
+        fake_proc = mock.MagicMock()
+        fake_proc.pid = 4567
+        fake_proc.launch_method = "breakaway_parent"
+        desk = object.__new__(IsolatedDesktop)
+        desk.name = "MulticaDoubao"
+        desk.handle = 42
+        desk._user32 = mock.MagicMock()
+        with mock.patch("desktop_isolation.win32.input_desktop_name", return_value="Default"), \
+             mock.patch("desktop_isolation.win32._launch_via_parent_process", return_value=fake_proc) as mock_parent, \
+             mock.patch("desktop_isolation.win32._apis", return_value=(mock.MagicMock(), fake_k32)):
+            proc = desk.launch(["C:\\app\\DoubaoWork.exe"])
+        self.assertIs(proc, fake_proc)
+        self.assertEqual(proc.launch_method, "breakaway_parent")
+        mock_parent.assert_called_once()
+        self.assertEqual(mock_parent.call_args.kwargs.get("nul_handle"), 888)
+        fake_k32.CreateProcessW.assert_not_called()
 
     @unittest.skipUnless(_has_interactive_desktop(), "requires an unlocked interactive Windows desktop")
     def test_launched_process_gets_nul_stdio_handles_not_parent_pipes(self):

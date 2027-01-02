@@ -143,7 +143,10 @@ export function workConversation(db, scope, { onResumeMissing = "fail", resumeTi
     let effectiveDeadline = deadline
     for (;;) {
       signal?.throwIfAborted()
-      if (Date.now() >= effectiveDeadline) return false
+      if (Date.now() >= effectiveDeadline) {
+        if (busySince) throw unavailable(`原工作对话仍在运行（conversationId=${targetId}），未重复写入`)
+        return false
+      }
       const state = await page.eval(STATE).catch(() => null)
       if (state && conversationIdOf(state.url) === targetId && state.signedIn && state.input) {
         const reply = await page.eval(READ).catch(() => null)

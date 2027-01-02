@@ -603,3 +603,135 @@ test("local: idle watchdog still aborts a turn that makes no progress", async (t
   )
 })
 
+test("local: runLocked skips a busy unrelated tab via excludeTargetIds and succeeds on a clean tab", async (t) => {
+  const prevParallel = process.env.DOUBAO_LOCAL_PARALLEL
+  process.env.DOUBAO_LOCAL_PARALLEL = "1"
+  t.after(() => {
+    if (prevParallel === undefined) delete process.env.DOUBAO_LOCAL_PARALLEL
+    else process.env.DOUBAO_LOCAL_PARALLEL = prevParallel
+  })
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "local-busy-tab-"))
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }))
+  const scope = ["local", "DEMO-BUSY-TAB", "multica"]
+  const workDir = path.join(dataDir, "work-conversations")
+  fs.mkdirSync(workDir, { recursive: true })
+  const key = workKeyOf(scope)
+  fs.writeFileSync(path.join(workDir, key), JSON.stringify({
+    v: 2,
+    conversationId: "999",
+    url: "chrome://doubaowork-chat/chat/999",
+  }))
+
+  const busyPage = {
+    async call() { return {} },
+    async key() {},
+    async eval(source) {
+      if (source === STATE) return { url: "chrome://doubaowork-chat/chat/111", signedIn: true, input: true }
+      if (source === READ) return { sends: 1, reply: true, finished: false, busy: true, id: "other-msg" }
+      return ""
+    },
+  }
+  const cleanPage = {
+    async call() { return {} },
+    async key() {},
+    async eval(source) {
+      if (source === STATE) return { url: "chrome://doubaowork-chat/chat/999", signedIn: true, input: true }
+      if (source === READ) return { sends: 1, reply: true, finished: true, busy: false, id: "msg-999" }
+      if (source === readAfter("msg-999")) return { sends: 2, reply: true, finished: true, busy: false, id: "msg-1000", text: "clean tab ok", mode: "本地运行" }
+      if (source === pickModel("自动")) return ""
+      if (source === READ_AUTH) return { uiPermit: "full", storedPermit: "full" }
+      if (source === PERMIT(PERMIT_LABELS.full)) return { ok: true }
+      if (source === fill(prompt)) return prompt.length
+      if (source === SEND_COUNT) return 1
+      if (source === SEND) return true
+      if (source === READ_CONFIRM) return null
+      if (source === STOP) return ""
+      return ""
+    },
+  }
+
+  const borrowCalls = []
+  const released = []
+  const db = {
+    app: { dataDir },
+    parallel: true,
+    table: { auto: { label: "自动" } },
+    modelList() { return this.table },
+    async borrow(_signal, opts) {
+      borrowCalls.push(opts)
+      const excluded = opts?.excludeTargetIds
+      const useClean = excluded?.has("tab-busy")
+      const targetId = useClean ? "tab-clean" : "tab-busy"
+      return {
+        page: useClean ? cleanPage : busyPage,
+        lease: { targetId, isPrimary: !useClean },
+        degraded: false,
+        release: async () => { released.push(targetId) },
+      }
+    },
+  }
+  const logs = []
+  const out = await askLocalProject(db, prompt, {
+    project: "multica",
+    workScope: scope,
+    permit: "full",
+    poll: 5,
+    log: (m) => logs.push(m),
+  })
+  assert.equal(out.text, "clean tab ok")
+  assert.equal(borrowCalls.length, 2)
+  assert.equal(borrowCalls[1].excludeTargetIds?.has("tab-busy"), true)
+  assert.deepEqual(released, ["tab-busy", "tab-clean"])
+  assert.ok(logs.some((l) => /resume busy tab skipped: target=tab-busy/.test(l)))
+})
+
+test("local: confirmPolicy allow auto-approves escalation card once and logs confirm_auto_approve", async (t) => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "local-confirm-allow-"))
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }))
+  let confirmChecks = 0
+  let allowClicks = 0
+  const page = {
+    async call() { return {} },
+    async key() {},
+    async eval(source) {
+      if (source === STATE) return { url: "chrome://doubaowork-chat/chat/200", signedIn: true, input: true }
+      if (source === NEW_TASK) return ""
+      if (source === LOCAL) return ""
+      if (source === pickModel("自动")) return ""
+      if (source === READ_AUTH) return { uiPermit: "full", storedPermit: "full" }
+      if (source === PERMIT(PERMIT_LABELS.full)) return { ok: true }
+      if (source === fill(prompt)) return prompt.length
+      if (source === SEND_COUNT) return 0
+      if (source === SEND) return true
+      if (source === READ_CONFIRM) {
+        confirmChecks += 1
+        return confirmChecks <= 2 ? { cardId: "esc-1" } : null
+      }
+      if (source === CLICK_CONFIRM("allow", "esc-1")) {
+        allowClicks += 1
+        return { ok: true }
+      }
+      if (source === READ) return { sends: 1, reply: true, finished: confirmChecks > 2, busy: confirmChecks <= 2, id: "m1", text: "approved ok", mode: "本地运行" }
+      if (source === STOP) return ""
+      return ""
+    },
+  }
+  const db = {
+    app: { dataDir },
+    table: { auto: { label: "自动" } },
+    modelList() { return this.table },
+    connect: async () => page,
+  }
+  const logs = []
+  const out = await askLocalProject(db, prompt, {
+    project: "multica",
+    permit: "full",
+    confirmPolicy: "allow",
+    poll: 5,
+    log: (m) => logs.push(m),
+  })
+  assert.equal(out.text, "approved ok")
+  assert.equal(allowClicks, 2)
+  assert.equal(logs.filter((l) => l === "confirm_auto_approve: esc-1").length, 1)
+})
+
