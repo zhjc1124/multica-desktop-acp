@@ -100,3 +100,69 @@ for (const label of ["全部允许", "始终询问"]) {
     assert.deepEqual(await ui.run(READ_AUTH), { uiPermit: full ? "full" : "ask", storedPermit: "auto" })
   })
 }
+
+test("147.0.7727.149 hosted permission submenu reads and switches to 全部允许", async () => {
+  const modeBtn = button("本地运行")
+  const toolbar = new Element({ "data-testid": "config-action-toolbar" }, "", [modeBtn])
+  const subTrigger = new Element({ "data-testid": "multi-env-permission-menu-trigger", role: "menuitem" }, "权限\n按需确认")
+  const fullItem = new Element({ role: "menuitem" }, "全部允许")
+  const modeList = new Element({ "data-testid": "multi-env-permission-mode-list", role: "menu" }, "", [fullItem])
+  const confirmBtn = button("开启全部允许")
+  const confirmDialog = new Element({ role: "dialog" }, "确定要切换到全部允许模式吗？", [confirmBtn])
+
+  const ui = fixture(byId("chat_input", [toolbar]))
+  modeBtn.onClick = () => {
+    if (!ui.document.children.includes(subTrigger)) ui.document.children.push(subTrigger)
+  }
+  subTrigger.onClick = () => {
+    if (!ui.document.children.includes(modeList)) ui.document.children.push(modeList)
+  }
+  fullItem.onClick = () => {
+    if (!ui.document.children.includes(confirmDialog)) ui.document.children.push(confirmDialog)
+  }
+  confirmBtn.onClick = () => {
+    subTrigger.innerText = "权限\n全部允许"
+    ui.document.children = ui.document.children.filter((el) => el !== confirmDialog && el !== modeList)
+  }
+
+  assert.deepEqual(await ui.run(READ_AUTH), { uiPermit: "auto", storedPermit: "auto" })
+  assert.deepEqual(await ui.run(PERMIT("全部允许")), { ok: true, error: "", dialogConfirmed: true })
+  assert.equal(confirmBtn.clicks, 1)
+  assert.deepEqual(await ui.run(READ_AUTH), { uiPermit: "full", storedPermit: "auto" })
+})
+
+test("floating DNO bash/ssh escalation panel is detected and clicked deterministically", async () => {
+  const allowBtn = button("允许")
+  const allowSameBtn = button("允许此类命令")
+  const rejectBtn = button("拒绝")
+  const panel = new Element(
+    { role: "dialog" },
+    "Agent\n需要确认后才能继续执行\nAgent 需要执行以下命令，请确认是否允许。\nssh s2-cq12",
+    [rejectBtn, allowSameBtn, allowBtn],
+  )
+  const ui = fixture(byId("receive_message", []), panel)
+
+  const found = await ui.run(READ_CONFIRM)
+  assert.ok(found?.cardId)
+  assert.deepEqual(await ui.run(CLICK_CONFIRM("allow", found.cardId)), { ok: true })
+  assert.equal(allowBtn.clicks, 1)
+  assert.equal(allowSameBtn.clicks, 0)
+  assert.equal(rejectBtn.clicks, 0)
+
+  assert.deepEqual(await ui.run(CLICK_CONFIRM("reject", found.cardId)), { ok: true })
+  assert.equal(rejectBtn.clicks, 1)
+})
+
+test("permission mode switch modal is not mistaken for an escalation confirm card", async () => {
+  const cancelBtn = button("取消")
+  const enableBtn = button("开启全部允许")
+  const modal = new Element(
+    { role: "dialog" },
+    "确定要切换到全部允许模式吗？\n开启全部允许后可编辑文件",
+    [cancelBtn, enableBtn],
+  )
+  const ui = fixture(byId("receive_message", []), modal)
+  assert.equal(await ui.run(READ_CONFIRM), null)
+  assert.equal(enableBtn.clicks, 0)
+  assert.equal(cancelBtn.clicks, 0)
+})

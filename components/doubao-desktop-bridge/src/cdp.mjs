@@ -364,12 +364,15 @@ export class App {
     return !!this.bundle() && (this.startedHow() !== "open" || this.startedOn() !== port)
   }
 
-  // waitOn waits until the pages on port are this app's, then saves port
-  async waitOn(port, until, signal) {
+  // waitOn waits until the pages on port are this app's, then saves port.
+  // When onReady is provided, it runs right before portFile is written so the
+  // launch marker is always visible before any peer discovers the saved port.
+  async waitOn(port, until, signal, onReady = null) {
     while (Date.now() < until) {
       await sleep(400, signal)
       const list = await targets(port, this.fetchImpl)
       if (list && this.owns(list)) {
+        if (typeof onReady === "function") onReady()
         fs.writeFileSync(this.portFile, String(port))
         return port
       }
@@ -496,9 +499,7 @@ export class App {
         }
         if (detached?.warning) process.stderr.write(`[doubao-acp] warning: ${detached.warning}\n`)
         if (detached && detached.method !== "spawn") {
-          const readyPort = await this.waitOn(port, until, signal)
-          mark()
-          return readyPort
+          return await this.waitOn(port, until, signal, mark)
         }
       }
       const child = this.spawn(command, argv, {

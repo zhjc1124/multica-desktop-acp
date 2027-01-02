@@ -165,8 +165,9 @@ export function createPagePool(dataDir, {
   // choose picks the page for a request: the idle page already on this work
   // (same work key, or sitting on the conversation) first, then any other
   // idle page — the primary before a secondary one, the recently used first.
-  function choose(view, { workKey, conversationId, primaryOnly }) {
-    const idle = view.leases.filter((l) => l.state === "idle" && view.liveIds.has(l.targetId) && (!primaryOnly || l.isPrimary))
+  function choose(view, { workKey, conversationId, primaryOnly, excludeTargetIds }) {
+    const excluded = excludeTargetIds && excludeTargetIds.size ? excludeTargetIds : null
+    const idle = view.leases.filter((l) => l.state === "idle" && view.liveIds.has(l.targetId) && (!primaryOnly || l.isPrimary) && (!excluded || !excluded.has(l.targetId)))
     const warm = idle.find((l) => (workKey && l.workKey === workKey) || (conversationId && l.conversationId === conversationId))
     if (warm) return warm
     return idle.sort((a, b) => Number(b.isPrimary) - Number(a.isPrimary) || (b.releasedAt || 0) - (a.releasedAt || 0))[0] ?? null
@@ -235,7 +236,7 @@ export function createPagePool(dataDir, {
     // primaryOnly waits for the primary window and never opens a page (the
     // strictly serial path). The pool lock is held only while the leases are
     // reconciled and the page is marked busy — never while the turn runs.
-    async acquire({ port, workKey = "", conversationId = "", primaryOnly = false, timeoutMs = waitMs, signal, lockTimeoutMs = poolLockMs } = {}) {
+    async acquire({ port, workKey = "", conversationId = "", primaryOnly = false, excludeTargetIds = null, timeoutMs = waitMs, signal, lockTimeoutMs = poolLockMs } = {}) {
       // timeoutMs <= 0 waits until a page is free or signal aborts.
       const until = Number.isFinite(timeoutMs) && timeoutMs > 0 ? now() + timeoutMs : Infinity
       let degraded = false
@@ -248,7 +249,7 @@ export function createPagePool(dataDir, {
           const live = await livePages(port)
           if (live) {
             const view = reconcile(port, live)
-            pick = choose(view, { workKey, conversationId, primaryOnly })
+            pick = choose(view, { workKey, conversationId, primaryOnly, excludeTargetIds })
             if (pick) {
               pick = { ...pick, state: "busy", pid: process.pid, workKey: workKey || pick.workKey, leasedAt: now(), heartbeatAt: now() }
               writeLease(pick)

@@ -12,7 +12,7 @@ import os from "node:os"
 import { STATE, NEW_TASK, READ, readAfter, SEND_COUNT, STOP, pickModel, EFFORT, fill, SEND, effortFor, READ_AUTH, PERMIT, PERMIT_LABELS, READ_CONFIRM, CLICK_CONFIRM, MODE_SWITCH, DoubaoError, spentNotice, spentError, pageJs, workConversation, resolveModel, ensureFreshTask } from "./doubao.mjs"
 import { checkPermitCompliance, evaluateConfirmCard } from "./confirm.mjs"
 import { makeLock, makeWorkLock } from "./lock.mjs"
-import { localParallel } from "./concurrency.mjs"
+import { localParallel, MAX_CONCURRENCY } from "./concurrency.mjs"
 import { conversationIdOf } from "./chat-url.mjs"
 import { sleep } from "./cdp.mjs"
 
@@ -40,12 +40,16 @@ export const SEND_DIAG = pageJs(`
 
 export async function ensurePermit(page, requested, log = console.error) {
   const label = Object.hasOwn(PERMIT_LABELS, requested) ? PERMIT_LABELS[requested] : null
-  if (label) await page.eval(PERMIT(label)).catch(() => null)
+  const permitRes = label ? await page.eval(PERMIT(label)).catch((err) => ({ ok: false, error: err?.message ?? String(err) })) : null
   const state = await page.eval(READ_AUTH).catch(() => null)
   const { uiPermit = "unknown", storedPermit = "unknown" } = state ?? {}
   const compliance = checkPermitCompliance({ requested, uiPermit, storedPermit })
-  if (!compliance.ok) throw new DoubaoError(`权限核验失败 (${compliance.reason}): requested=${requested} UI=${uiPermit} stored=${storedPermit}`, "doubao_permit_mismatch")
+  if (!compliance.ok) {
+    if (permitRes && permitRes.ok === false) log(`permit switch warning: requested=${requested} error=${permitRes.error || "unknown"}`)
+    throw new DoubaoError(`权限核验失败 (${compliance.reason}): requested=${requested} UI=${uiPermit} stored=${storedPermit}`, "doubao_permit_mismatch")
+  }
   if (compliance.degraded) log(`permit fallback: requested=${requested} UI=${uiPermit} stored=${storedPermit}`)
+  if (permitRes && permitRes.ok === false) log(`permit switch warning: requested=${requested} error=${permitRes.error || "unknown"}`)
   return compliance
 }
 
@@ -239,42 +243,61 @@ async function waitSignedInPage(page, signal, { maxMs = 60000, pollMs = 400 } = 
 // runLocked borrows the page for the turn (the one window, or a page of the
 // pool when local work may run in parallel) and hands it back afterwards.
 async function runLocked(db, prompt, options) {
-  const { signal, workScope, primaryOnly = false } = options
-  let borrowed
-  if (db.borrow) {
-    // 等待页面没有固定上限：排队直到拿到页面或调用方取消（signal abort）。
-    borrowed = await db.borrow(signal, { workScope, primaryOnly })
-    if (!borrowed?.page) borrowed = { page: borrowed, lease: null, degraded: false, release: async () => {} }
-  } else {
-    // a db without the pool (an older adapter) gives its one page through
-    // connect, which has no queue to wait in: keep the 30s cap, and abort the
-    // controller connect was given when it fires so nothing is left running.
-    const ac = new AbortController()
-    const onAbort = () => ac.abort(signal.reason)
-    if (signal?.aborted) onAbort()
-    else signal?.addEventListener("abort", onAbort, { once: true })
-    let timer
-    try {
-      const page = await Promise.race([
-        db.connect(ac.signal),
-        new Promise((_, reject) => {
-          timer = setTimeout(() => {
-            const why = new Error("连接豆包超时（>30s）")
-            ac.abort(why)
-            reject(why)
-          }, 30000)
-        }),
-      ]).finally(() => clearTimeout(timer))
-      borrowed = { page, lease: null, degraded: false, release: async () => {} }
-    } finally {
-      signal?.removeEventListener("abort", onAbort)
+  const { signal, workScope, primaryOnly = false, log = console.error } = options
+  const excludeTargetIds = new Set()
+  const maxRetries = !primaryOnly && db.borrow ? MAX_CONCURRENCY : 0
+  for (let attempt = 0; ; attempt++) {
+    let borrowed
+    if (db.borrow) {
+      // 等待页面没有固定上限：排队直到拿到页面或调用方取消（signal abort）。
+      borrowed = await db.borrow(signal, { workScope, primaryOnly, ...(excludeTargetIds.size ? { excludeTargetIds } : {}) })
+      if (!borrowed?.page) borrowed = { page: borrowed, lease: null, degraded: false, release: async () => {} }
+    } else {
+      // a db without the pool (an older adapter) gives its one page through
+      // connect, which has no queue to wait in: keep the 30s cap, and abort the
+      // controller connect was given when it fires so nothing is left running.
+      const ac = new AbortController()
+      const onAbort = () => ac.abort(signal.reason)
+      if (signal?.aborted) onAbort()
+      else signal?.addEventListener("abort", onAbort, { once: true })
+      let timer
+      try {
+        const page = await Promise.race([
+          db.connect(ac.signal),
+          new Promise((_, reject) => {
+            timer = setTimeout(() => {
+              const why = new Error("连接豆包超时（>30s）")
+              ac.abort(why)
+              reject(why)
+            }, 30000)
+          }),
+        ]).finally(() => clearTimeout(timer))
+        borrowed = { page, lease: null, degraded: false, release: async () => {} }
+      } finally {
+        signal?.removeEventListener("abort", onAbort)
+      }
     }
-  }
-  try {
-    return await runOnPage(db, borrowed.page, borrowed, prompt, options)
-  } finally {
-    // the conversation the page shows matters to the pool's warm pick only
-    await borrowed.release({ conversationId: borrowed.lease ? conversationIdOf((await borrowed.page.eval(STATE).catch(() => null))?.url) : "" })
+    let retryOtherPage = false
+    try {
+      return await runOnPage(db, borrowed.page, borrowed, prompt, options)
+    } catch (err) {
+      const canRetry = attempt < maxRetries
+        && err instanceof DoubaoError
+        && err.code === "doubao_resume_unavailable"
+        && String(err.message || "").startsWith("当前对话仍在运行")
+        && !!borrowed.lease?.targetId
+      if (canRetry) {
+        excludeTargetIds.add(borrowed.lease.targetId)
+        retryOtherPage = true
+        log(`resume busy tab skipped: target=${borrowed.lease.targetId} attempt=${attempt + 1}/${maxRetries}`)
+      } else {
+        throw err
+      }
+    } finally {
+      // the conversation the page shows matters to the pool's warm pick only
+      await borrowed.release({ conversationId: borrowed.lease ? conversationIdOf((await borrowed.page.eval(STATE).catch(() => null))?.url) : "" })
+    }
+    if (!retryOtherPage) break
   }
 }
 
@@ -406,6 +429,7 @@ async function runOnPage(db, page, borrowed, prompt, {
   let reloadedForSend = false
   const sendRetryIntervalMs = Math.max(200, Math.min(3000, Math.floor(sendTimeout / 5)))
   const waitingCards = new Set()
+  const approvedCards = new Set()
   try {
     for (let sent = false; ; ) {
       await sleep(poll, signal)
@@ -447,8 +471,18 @@ async function runOnPage(db, page, borrowed, prompt, {
       const card = await page.eval(READ_CONFIRM)
       const decision = evaluateConfirmCard(card, confirmPolicy)
       if (decision === "approve") {
-        try { await page.eval(CLICK_CONFIRM("allow", card.cardId)) } catch (error) { log(`confirm allow failed: ${error.message}`) }
+        if (!approvedCards.has(card.cardId)) {
+          approvedCards.add(card.cardId)
+          log(`confirm_auto_approve: ${card.cardId}`)
+        }
+        try {
+          const clickRes = await page.eval(CLICK_CONFIRM("allow", card.cardId))
+          if (clickRes && clickRes.ok === false) log(`confirm allow failed: ${clickRes.error || "unknown"}`)
+        } catch (error) {
+          log(`confirm allow failed: ${error.message}`)
+        }
         changed = Date.now()
+        await sleep(400, signal)
         continue
       }
       if (decision === "reject") {

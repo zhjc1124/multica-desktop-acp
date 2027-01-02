@@ -121,7 +121,7 @@ export function readWorkConversationId(db, scope) {
   return { conversationId: mapping.id, conversationMapFile: file }
 }
 
-export function workConversation(db, scope, { onResumeMissing = "fail", resumeTimeoutMs = 20000 } = {}) {
+export function workConversation(db, scope, { onResumeMissing = "fail", resumeTimeoutMs = 20000, busyWaitMs } = {}) {
   if (!scope) return null
   const key = createHash("sha256").update(JSON.stringify(scope)).digest("hex")
   const directory = path.join(db.app.dataDir, "work-conversations")
@@ -135,17 +135,24 @@ export function workConversation(db, scope, { onResumeMissing = "fail", resumeTi
     throw unavailable(`原工作对话不可用，未发送续问（conversationId=${id || "(未知)"}；已尝试=${steps || "无"}；策略=${onResumeMissing}）`)
   }
   const settled = async (page, targetId, signal, deadline) => {
-    const busyGraceMs = Math.min(2000, Math.max(150, Math.floor(Math.max(0, deadline - Date.now()) / 3)))
+    const windowMs = Math.max(0, deadline - Date.now())
+    const maxBusyWaitMs = Number.isFinite(busyWaitMs) && busyWaitMs >= 0
+      ? busyWaitMs
+      : (resumeTimeoutMs >= 15000 ? 60000 : Math.min(2000, Math.max(150, Math.floor(windowMs / 3))))
     let busySince = 0
+    let effectiveDeadline = deadline
     for (;;) {
       signal?.throwIfAborted()
-      if (Date.now() >= deadline) return false
+      if (Date.now() >= effectiveDeadline) return false
       const state = await page.eval(STATE).catch(() => null)
       if (state && conversationIdOf(state.url) === targetId && state.signedIn && state.input) {
         const reply = await page.eval(READ).catch(() => null)
         if (reply?.busy) {
-          if (!busySince) busySince = Date.now()
-          if (Date.now() - busySince >= busyGraceMs || Date.now() + 150 >= deadline) {
+          if (!busySince) {
+            busySince = Date.now()
+            if (maxBusyWaitMs > 2000) effectiveDeadline = Math.max(effectiveDeadline, busySince + maxBusyWaitMs)
+          }
+          if (Date.now() - busySince >= maxBusyWaitMs || (maxBusyWaitMs <= 2000 && Date.now() + 150 >= effectiveDeadline)) {
             throw unavailable(`原工作对话仍在运行（conversationId=${targetId}），未重复写入`)
           }
         } else {
@@ -716,11 +723,17 @@ export const PERMIT_LABELS = Object.freeze({ ask: "始终询问", auto: "按需�
 const PERMIT_DOM = `
   const labels = ${JSON.stringify(PERMIT_LABELS)};
   const buttons = "button,[role=button]";
-  const visible = (el) => el.isConnected && !el.hidden && el.getAttribute("aria-hidden") !== "true" && el.getClientRects().length > 0;
+  const visible = (el) => el && el.isConnected && !el.hidden && el.getAttribute("aria-hidden") !== "true" && el.getClientRects().length > 0;
   const enabled = (el) => visible(el) && !el.disabled && el.getAttribute("aria-disabled") !== "true";
   const first = (el) => (el.innerText || "").split("\\n")[0].trim();
   const active = (el) => {
     const matches = Object.entries(labels).filter(([, label]) => [el.getAttribute("title"), el.getAttribute("aria-label"), first(el)].includes(label));
+    return matches.length === 1 ? matches[0][0] : "unknown";
+  };
+  const permitFromText = (text) => {
+    const t = String(text || "");
+    const lines = t.split(/\\r?\\n/).map((line) => line.trim()).filter(Boolean);
+    const matches = Object.entries(labels).filter(([, label]) => lines.includes(label) || t.includes(label));
     return matches.length === 1 ? matches[0][0] : "unknown";
   };
   const trigger = () => {
@@ -729,61 +742,192 @@ const PERMIT_DOM = `
     const candidates = $$(buttons, box).filter((el) => visible(el) && active(el) !== "unknown");
     return candidates.length === 1 ? candidates[0] : null;
   };
+  const modeTrigger = () => {
+    const scopes = [$("[data-testid=config-action-toolbar], [class*=config-action-toolbar]"), $("[data-testid=chat_input]")].filter(Boolean);
+    for (const root of scopes) {
+      const btn = $$(buttons, root).find((el) => enabled(el) && /^(本地运行|本地电脑|云端运行|云电脑)$/.test(first(el) || el.getAttribute("aria-label") || el.getAttribute("title") || ""));
+      if (btn) return btn;
+    }
+    return null;
+  };
+  const hostedTrigger = () => {
+    const el = $("[data-testid=multi-env-permission-menu-trigger]");
+    return visible(el) ? el : null;
+  };
+  const closeMenus = async () => {
+    const esc = () => {
+      if (typeof KeyboardEvent === "function" && document.body && typeof document.body.dispatchEvent === "function") {
+        document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+      }
+    };
+    esc();
+    await wait(80);
+    if (hostedTrigger() || $("[data-testid=multi-env-permission-mode-list]")) {
+      esc();
+      await wait(80);
+    }
+    if (typeof dismiss === "function") await dismiss();
+  };
+  const openHostedMenu = async () => {
+    const existing = hostedTrigger();
+    if (existing) return existing;
+    const mt = modeTrigger();
+    if (!mt) return null;
+    press(mt);
+    for (let step = 0; step < 15; step++) {
+      await wait(100);
+      const found = hostedTrigger();
+      if (found) return found;
+    }
+    return null;
+  };
+  const openHostedSubmenu = async (sub) => {
+    const findList = () => {
+      const list = $("[data-testid=multi-env-permission-mode-list]");
+      return visible(list) ? list : null;
+    };
+    const existing = findList();
+    if (existing) return existing;
+    const hover = (el) => {
+      const Ctor = typeof PointerEvent === "function" ? PointerEvent : MouseEvent;
+      for (const type of ["pointerover", "pointerenter", "pointermove", "mousemove"]) {
+        try {
+          el.dispatchEvent(new Ctor(type, { bubbles: true, cancelable: true, view: window, ...(Ctor !== MouseEvent ? { pointerType: "mouse" } : {}) }));
+        } catch {}
+      }
+    };
+    hover(sub);
+    await wait(120);
+    let list = findList();
+    if (list) return list;
+    press(sub);
+    for (let step = 0; step < 10; step++) {
+      await wait(100);
+      list = findList();
+      if (list) return list;
+    }
+    if (typeof KeyboardEvent === "function" && typeof sub.dispatchEvent === "function") {
+      try { sub.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true, cancelable: true })); } catch {}
+      for (let step = 0; step < 10; step++) {
+        await wait(100);
+        list = findList();
+        if (list) return list;
+      }
+    }
+    return null;
+  };
+  const confirmPermitRe = /^(确定|确认|开启全部允许|开启始终允许|确认开启|全部允许)$/;
 `
 
 export const READ_AUTH = js(`${PERMIT_DOM}
-  const button = trigger();
   let storedMode;
   try { storedMode = JSON.parse(localStorage.getItem("doubao-authorization-mode") || "null")?.mode; } catch {}
   const modes = ${JSON.stringify({ ask: "ask_always", auto: "ask_risky", full: "always_allow" })};
-  return { uiPermit: button ? active(button) : "unknown", storedPermit: Object.keys(modes).find((permit) => modes[permit] === storedMode) || "unknown" };
+  const storedPermit = Object.keys(modes).find((permit) => modes[permit] === storedMode) || "unknown";
+  const button = trigger();
+  if (button) return { uiPermit: active(button), storedPermit };
+  const sub = await openHostedMenu();
+  if (sub) {
+    const uiPermit = permitFromText(sub.innerText || sub.textContent || "");
+    await closeMenus();
+    return { uiPermit, storedPermit };
+  }
+  return { uiPermit: "unknown", storedPermit };
 `)
 
 // PERMIT sets Doubao's task permission mode: 始终询问 / 按需确认 / 全部允许
 // (allow all: unrestricted internet + edit any local file). "全部允许" is what a
 // task asked to change files wants; "" leaves it alone. Note: this is Doubao's
-// own dropdown in the composer, independent of the client's permission mode.
+// own dropdown in the composer (or nested inside the mode menu on 147.0.7727.149+),
+// independent of the client's permission mode.
 export const PERMIT = (label) => js(`${PERMIT_DOM}
   const label = ${JSON.stringify(label)};
   const requested = Object.keys(labels).find((permit) => labels[permit] === label);
   let dialogConfirmed = false;
   const result = (error = "") => ({ ok: !error, error, dialogConfirmed });
   if (!requested) return result("invalid_permission_label");
-  const button = trigger();
-  if (!button || !enabled(button)) return result("no_permission_button");
-  if (active(button) === requested) return result();
   const dialogs = "[role=dialog],[role=alertdialog]";
-  const existing = new Set($$(dialogs).filter(visible));
-  press(button);
-  for (let step = 0; step < 20; step++) {
-    await wait(100);
-    const items = $$("[role=menuitem],[role=option]").filter((el) => enabled(el) && first(el) === label);
-    if (items.length !== 1) continue;
-    press(items[0]);
-    for (let check = 0; check < 20; check++) {
+  const confirmDialogIfAny = (existing) => {
+    if (label !== "全部允许" || dialogConfirmed) return false;
+    const opened = $$(dialogs).filter((el) => !existing.has(el) && visible(el) && /全部允许|始终允许/.test(el.innerText || ""));
+    const choices = opened.length === 1 ? $$(buttons, opened[0]).filter((el) => enabled(el) && confirmPermitRe.test(first(el))) : [];
+    if (choices.length === 1) { press(choices[0]); dialogConfirmed = true; return true; }
+    return false;
+  };
+  const button = trigger();
+  if (button) {
+    if (!enabled(button)) return result("no_permission_button");
+    if (active(button) === requested) return result();
+    const existing = new Set($$(dialogs).filter(visible));
+    press(button);
+    for (let step = 0; step < 20; step++) {
       await wait(100);
-      if (label === "全部允许" && !dialogConfirmed) {
-        const opened = $$(dialogs).filter((el) => !existing.has(el) && visible(el) && (el.innerText || "").includes(label));
-        const choices = opened.length === 1 ? $$(buttons, opened[0]).filter((el) => enabled(el) && /^(确定|确认|开启全部允许|确认开启|全部允许)$/.test(first(el))) : [];
-        if (choices.length === 1) { press(choices[0]); dialogConfirmed = true; }
+      const items = $$("[role=menuitem],[role=option]").filter((el) => enabled(el) && first(el) === label);
+      if (items.length !== 1) continue;
+      press(items[0]);
+      for (let check = 0; check < 20; check++) {
+        await wait(100);
+        confirmDialogIfAny(existing);
+        const current = trigger();
+        if (current && active(current) === requested) return result();
       }
-      const current = trigger();
-      if (current && active(current) === requested) return result();
+      return result("permission_not_applied");
     }
-    return result("permission_not_applied");
+    return result("no_permission_menu_item");
   }
-  return result("no_permission_menu_item");
+  const existing = new Set($$(dialogs).filter(visible));
+  const sub = await openHostedMenu();
+  if (!sub || !enabled(sub)) {
+    await closeMenus();
+    return result("no_permission_button");
+  }
+  if (permitFromText(sub.innerText || sub.textContent || "") === requested) {
+    await closeMenus();
+    return result();
+  }
+  const list = await openHostedSubmenu(sub);
+  const searchRoots = list ? [list, document] : [document];
+  let item = null;
+  for (let step = 0; step < 20 && !item; step++) {
+    for (const root of searchRoots) {
+      const items = $$("[role=menuitem],[role=option]", root).filter((el) => enabled(el) && first(el) === label);
+      if (items.length === 1) { item = items[0]; break; }
+    }
+    if (!item) await wait(100);
+  }
+  if (!item) {
+    await closeMenus();
+    return result("no_permission_menu_item");
+  }
+  press(item);
+  for (let check = 0; check < 20; check++) {
+    await wait(100);
+    confirmDialogIfAny(existing);
+    const current = hostedTrigger();
+    if (current && permitFromText(current.innerText || current.textContent || "") === requested) {
+      await closeMenus();
+      return result();
+    }
+    const openDialog = $$(dialogs).some((el) => !existing.has(el) && visible(el) && /全部允许|始终允许/.test(el.innerText || ""));
+    if (!current && !openDialog && (dialogConfirmed || check >= 4)) break;
+  }
+  await closeMenus();
+  const verify = await openHostedMenu();
+  const ok = !!(verify && permitFromText(verify.innerText || verify.textContent || "") === requested);
+  await closeMenus();
+  return ok ? result() : result("permission_not_applied");
 `)
 
 const CONFIRM_DOM = `
   const cardSelector = '[data-testid=tool_call_confirm],[data-testid=call_confirm],[data-block-type="10041"]';
-  const shown = (el) => el.isConnected && !el.hidden && el.getAttribute("aria-hidden") !== "true" && el.getClientRects().length > 0;
+  const allowBtnRe = /^(允许|允许一次|允许此类命令|始终允许|同意|确定|确认|继续|执行|Allow|Accept|Approve|Continue)$/;
+  const rejectBtnRe = /^(拒绝|不允许|取消|Reject|Deny)$/;
+  const escalationCueRe = /需要确认后才能继续执行|请确认是否允许|Agent\\s*需要执行以下命令|是否允许.*(?:执行|修改|访问|使用)|允许.*(?:命令|文件夹|工具)/;
+  const permitModalRe = /确定要切换到(?:全部|始终)允许|开启(?:全部|始终)允许[？?]/;
+  const shown = (el) => el && el.isConnected && !el.hidden && el.getAttribute("aria-hidden") !== "true" && el.getClientRects().length > 0;
   const key = Symbol.for("doubao-acp.confirm-card-instances");
   const ids = globalThis[key] ??= new WeakMap();
-  const readCard = () => {
-    const latest = $$("[data-testid=send_message],[data-testid=receive_message]").at(-1);
-    if (!latest?.matches("[data-testid=receive_message]")) return null;
-    const node = $$(cardSelector, latest).filter(shown).at(-1);
+  const registerCard = (node) => {
     if (!node) return null;
     const text = (node.innerText || "").trim();
     let entry = ids.get(node);
@@ -792,6 +936,28 @@ const CONFIRM_DOM = `
       ids.set(node, entry);
     }
     return { node, cardId: entry.cardId };
+  };
+  const readFloatingEscalation = () => {
+    const dialogs = $$("[role=dialog],[role=alertdialog]").filter(shown);
+    for (let i = dialogs.length - 1; i >= 0; i--) {
+      const node = dialogs[i];
+      const text = (node.innerText || "").trim();
+      if (!text || permitModalRe.test(text) || !escalationCueRe.test(text)) continue;
+      const btns = $$("button,[role=button]", node).filter(shown);
+      const hasAllow = btns.some((el) => allowBtnRe.test((el.innerText || "").trim()));
+      const hasReject = btns.some((el) => rejectBtnRe.test((el.innerText || "").trim()));
+      if (hasAllow && hasReject) return node;
+    }
+    return null;
+  };
+  const readCard = () => {
+    const latest = $$("[data-testid=send_message],[data-testid=receive_message]").at(-1);
+    if (latest?.matches("[data-testid=receive_message]")) {
+      const node = $$(cardSelector, latest).filter(shown).at(-1);
+      if (node) return registerCard(node);
+    }
+    const floating = readFloatingEscalation();
+    return floating ? registerCard(floating) : null;
   };
 `
 
@@ -804,13 +970,21 @@ export const CLICK_CONFIRM = (action, expectedCardId) => js(`${CONFIRM_DOM}
   if (${JSON.stringify(action)} !== "reject" && ${JSON.stringify(action)} !== "allow") return { ok: false, error: "invalid_action" };
   const card = readCard();
   if (!card || card.cardId !== ${JSON.stringify(expectedCardId) ?? "null"}) return { ok: false, error: "card_replaced" };
-  const pattern = ${JSON.stringify(action === "allow"
-    ? "^(允许|同意|确定|确认|继续|执行|Allow|Accept|Approve|Continue)$"
-    : "^(拒绝|不允许|取消|Reject|Deny)$")};
+  const isAllow = ${JSON.stringify(action === "allow")};
+  const pattern = isAllow ? allowBtnRe : rejectBtnRe;
   const buttons = $$("button,[role=button]", card.node).filter((el) =>
-    new RegExp(pattern).test((el.innerText || "").trim()) && shown(el) && !el.disabled && el.getAttribute("aria-disabled") !== "true");
-  if (buttons.length !== 1) return { ok: false, error: "button_unavailable" };
-  press(buttons[0]);
+    pattern.test((el.innerText || "").trim()) && shown(el) && !el.disabled && el.getAttribute("aria-disabled") !== "true");
+  if (!buttons.length) return { ok: false, error: "button_unavailable" };
+  const priorities = isAllow
+    ? [/^(允许|Allow)$/, /^(允许一次)$/, /^(同意|确定|确认|继续|执行|Accept|Approve|Continue)$/]
+    : [/^(拒绝|不允许|Reject|Deny)$/, /^(取消)$/];
+  let chosen = null;
+  for (const re of priorities) {
+    chosen = buttons.find((el) => re.test((el.innerText || "").trim()));
+    if (chosen) break;
+  }
+  if (!chosen) chosen = buttons[0];
+  press(chosen);
   return { ok: true };
 `)
 
@@ -1756,12 +1930,12 @@ export class Doubao {
   // window connect() gives. Otherwise it is a lease from the page pool: the
   // primary window only (primaryOnly) or any page, the one already on this
   // work's dialog first. The caller releases it when the turn is over.
-  async borrow(signal, { workScope, primaryOnly = false, timeoutMs = 0 } = {}) {
+  async borrow(signal, { workScope, primaryOnly = false, timeoutMs = 0, excludeTargetIds = null } = {}) {
     if (!this.parallel) return { page: await this.connect(signal), lease: null, degraded: false, release: async () => {} }
     const port = await this.app.start({ signal })
     scheduleHideWindow(this.app?.binary)
     this.pool ??= createPagePool(this.app.dataDir, { maxConcurrency: this.concurrency, log: this.log })
-    return this.pool.acquire({ port, workKey: workScope ? workKeyOf(workScope) : "", primaryOnly: primaryOnly || !workScope, signal, timeoutMs })
+    return this.pool.acquire({ port, workKey: workScope ? workKeyOf(workScope) : "", primaryOnly: primaryOnly || !workScope, signal, timeoutMs, excludeTargetIds })
   }
 
   // modelList is what the plugin offers: the list read last time, or the

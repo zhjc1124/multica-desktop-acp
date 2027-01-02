@@ -721,4 +721,31 @@ test("workConversation.resume recovers from transient busy flicker and still rej
   assert.deepEqual(stuckPage.navigated, [])
 })
 
+test("workConversation.resume waits up to busyWaitMs for a finishing turn", async (t) => {
+  const scope = ["cloud", "DEMO-BUSY-WAIT"]
+  const { db } = mappingFixture(t, scope, JSON.stringify({
+    v: 2,
+    conversationId: "12345",
+    url: "chrome://doubaowork-chat/chat/12345",
+  }))
+
+  let polls = 0
+  const page = {
+    current: "chrome://doubaowork-chat/chat/12345",
+    async eval(source) {
+      if (source === STATE) return { url: this.current, signedIn: true, input: true }
+      if (source === READ) {
+        polls += 1
+        return polls <= 4
+          ? { sends: 1, reply: true, finished: false, busy: true, id: "msg-9" }
+          : { sends: 1, reply: true, finished: true, busy: false, id: "msg-9" }
+      }
+      return "conversation not in the history list"
+    },
+    async call() { return {} },
+  }
+  assert.equal(await workConversation(db, scope, { resumeTimeoutMs: 400, busyWaitMs: 3000 }).resume(page), "msg-9")
+  assert.ok(polls >= 5)
+})
+
 

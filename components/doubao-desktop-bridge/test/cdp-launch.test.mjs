@@ -238,6 +238,33 @@ test("App.start fails closed instead of launching when start.lock is held past t
   assert.equal(fs.existsSync(lockFile), true)
 })
 
+test("App.start writes launched marker before port file during waitOn", async (t) => {
+  const dataDir = tmpDir(t)
+  const binary = path.join(dataDir, "Fake.exe")
+  fs.writeFileSync(binary, "")
+  const previous = process.env.DOUBAO_ACP_DESKTOP
+  process.env.DOUBAO_ACP_DESKTOP = "CodexProbe"
+  t.after(() => {
+    if (previous === undefined) delete process.env.DOUBAO_ACP_DESKTOP
+    else process.env.DOUBAO_ACP_DESKTOP = previous
+  })
+  const events = []
+  const origWriteFileSync = fs.writeFileSync
+  t.mock.method(fs, "writeFileSync", (file, data, ...rest) => {
+    if (String(file) === path.join(dataDir, "launched")) events.push("launched")
+    if (String(file) === path.join(dataDir, "port")) events.push("port")
+    return origWriteFileSync.call(fs, file, data, ...rest)
+  })
+  const app = new App({
+    binary, dataDir, platform: "win32", owns: () => true, others: () => [],
+    launchWin32: async () => ({ method: "breakaway_parent", pid: 4242 }),
+    fetchImpl: fakeFetch,
+  })
+  const port = await app.start()
+  assert.ok(port > 0)
+  assert.deepEqual(events, ["launched", "port"])
+})
+
 // Real Windows smoke test, opt-in so the offline suite never depends on
 // PowerShell Add-Type availability. Verifies the launch really detaches and
 // the returned PID is a live, killable process.

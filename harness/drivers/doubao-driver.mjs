@@ -28,10 +28,16 @@ const DOUBAO_ERROR_RULES = [
     re: /doubao_signed_out|未登录|没有登录态|登录已过期|请先登录|\b401\b|unauthorized|login required|session expired|needs_login/i,
   },
   {
+    kind: "busy",
+    scope: "session",
+    retryable: true,
+    re: /原工作对话仍在运行|当前对话仍在运行/,
+  },
+  {
     kind: "disconnect",
     scope: "process",
     retryable: true,
-    re: /exited with code|browser_unavailable|cdp_timeout|CDP 调用超时|DevTools connection (?:failed|closed)|ECONNREFUSED|connection refused|target closed|websocket.{0,12}closed|disconnected|isolated_instance_unverified|did not open its debugging port|app_start_timeout|isolated_launch_failed|exited early/i,
+    re: /exited with code|browser_unavailable|cdp_timeout|CDP 调用超时|DevTools connection (?:failed|closed)|ECONNREFUSED|connection refused|target closed|websocket.{0,12}closed|disconnected|unverified desktop|isolated_instance_unverified|did not open its debugging port|app_start_timeout|isolated_launch_failed|exited early/i,
   },
 ]
 

@@ -222,3 +222,13 @@ test("AC-4: idle secondary pages are closed past the limits; the primary never i
   assert.equal(view.primaryTargetId, primary)
   assert.equal(pool.stats().busy, 0)
 })
+
+test("excludeTargetIds skips an excluded idle tab and opens a fresh page", async (t) => {
+  const browser = fakeBrowser()
+  const primary = browser.add()
+  const { pool } = fixture(t, { maxConcurrency: 2 }, browser)
+  const h = await pool.acquire({ port: 1, workKey: "w2", excludeTargetIds: new Set([primary]) })
+  assert.notEqual(h.lease.targetId, primary)
+  assert.equal(browser.pages.size, 2)
+  await h.release()
+})

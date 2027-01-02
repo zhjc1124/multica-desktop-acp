@@ -3194,3 +3194,19 @@ test("parseDoubaoErrorStatus classifies DevTools connection closed as retryable 
   assert.equal(status?.scope, "process")
   assert.equal(status?.retryable, true)
 })
+
+test("parseDoubaoErrorStatus classifies busy session and unverified desktop errors as retryable", () => {
+  for (const msg of [
+    "豆包任务失败: 原工作对话仍在运行（conversationId=123），未重复写入",
+    "豆包任务失败: 当前对话仍在运行（conversationId=456），未打断并切换",
+  ]) {
+    const s = parseDoubaoErrorStatus(msg)
+    assert.equal(s?.kind, "busy")
+    assert.equal(s?.scope, "session")
+    assert.equal(s?.retryable, true)
+  }
+  const unv = parseDoubaoErrorStatus("Doubao is running on an unverified desktop for profile X")
+  assert.equal(unv?.kind, "disconnect")
+  assert.equal(unv?.scope, "process")
+  assert.equal(unv?.retryable, true)
+})
