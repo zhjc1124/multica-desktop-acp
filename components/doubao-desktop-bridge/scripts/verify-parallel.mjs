@@ -34,43 +34,134 @@ import { checkPermitCompliance } from "../src/confirm.mjs"
 import { MAX_CONCURRENCY } from "../src/concurrency.mjs"
 
 const repo = path.dirname(path.dirname(fileURLToPath(import.meta.url)))
-const args = process.argv.slice(2)
-const opt = (name, fallback) => {
-  const index = args.indexOf(`--${name}`)
-  return index >= 0 && args[index + 1] && !args[index + 1].startsWith("--") ? args[index + 1] : fallback
-}
-const mode = ["both", "cloud", "local"].includes(opt("mode", "both")) ? opt("mode", "both") : "both"
-const rounds = Math.min(5, Math.max(1, Number(opt("rounds", "2")) || 2))
-const project = opt("project", "multica")
-const model = opt("model", "glm-5.4")
-const asJson = opt("output", "json") === "json"
-// --harness-parallel adds the two-process harness segment (--concurrency 2).
-const harnessParallel = args.includes("--harness-parallel")
-// --runtime-parallel adds the entry-point segment; --skip-probe runs it alone.
-// --runtime-mode local runs that segment in local mode (items 8 and 9 of AC-2);
-// --runtime-default starts the runtime without --concurrency (default command
-// line); --project-dir names the folder bound to the project in local mode;
-// --manifest-dir writes the before/after project manifests of a local run.
-const runtimeParallel = args.includes("--runtime-parallel")
-const skipProbe = args.includes("--skip-probe")
-const runtimeMode = opt("runtime-mode", "cloud")
-const runtimeDefault = args.includes("--runtime-default")
-// The default command line forwards the runtime's max queue (4 today);
-// an explicit flag passes the value this script asks for.
-const runtimeConcurrency = runtimeDefault ? MAX_CONCURRENCY : 2
-const projectDirOpt = opt("project-dir", "")
-const manifestDirOpt = opt("manifest-dir", "")
-const cleanup = !args.includes("--no-cleanup")
-const stamp = () => `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+const PERMIT_VALUES = new Set(["ask", "auto", "full"])
+const PERMIT_MISMATCH_RE = /doubao_permit_mismatch|权限核验失败|permit_exceeds_requested/i
 
-if (skipProbe && !runtimeParallel) {
-  report({ ok: false, code: "parallel_probe_failed", error: "--skip-probe requires --runtime-parallel", summary: "并行实测未能完成，--skip-probe 需要与 --runtime-parallel 一起使用" })
-  process.exit(1)
+export function parseVerifyArgs(argv = []) {
+  const opt = (name, fallback) => {
+    const index = argv.indexOf(`--${name}`)
+    return index >= 0 && argv[index + 1] && !argv[index + 1].startsWith("--") ? argv[index + 1] : fallback
+  }
+  const mode = ["both", "cloud", "local"].includes(opt("mode", "both")) ? opt("mode", "both") : "both"
+  const rounds = Math.min(5, Math.max(1, Number(opt("rounds", "2")) || 2))
+  const project = opt("project", "multica")
+  const model = opt("model", "glm-5.4")
+  const asJson = opt("output", "json") === "json"
+  const harnessParallel = argv.includes("--harness-parallel")
+  const runtimeParallel = argv.includes("--runtime-parallel")
+  const cancelMidTurn = argv.includes("--cancel-mid-turn")
+  const crossProject = opt("cross-project", "")
+  const projectDirBOpt = opt("project-dir-b", "")
+  const crossPermit = opt("cross-permit", "")
+  const permitAOpt = opt("permit-a", "")
+  const skipProbe = argv.includes("--skip-probe")
+  const runtimeMode = opt("runtime-mode", "cloud")
+  const runtimeDefault = argv.includes("--runtime-default")
+  const runtimeConcurrency = runtimeDefault ? MAX_CONCURRENCY : 2
+  const projectDirOpt = opt("project-dir", "")
+  const manifestDirOpt = opt("manifest-dir", "")
+  const cleanup = !argv.includes("--no-cleanup")
+  const hasRuntimeSegment = runtimeParallel || cancelMidTurn || Boolean(crossProject) || Boolean(crossPermit)
+
+  if (skipProbe && !hasRuntimeSegment) {
+    throw Object.assign(new Error("--skip-probe requires --runtime-parallel, --cancel-mid-turn, --cross-project, or --cross-permit"), { code: "parallel_probe_failed" })
+  }
+  if (!["cloud", "local"].includes(runtimeMode)) {
+    throw Object.assign(new Error("--runtime-mode must be cloud or local"), { code: "parallel_probe_failed" })
+  }
+  if (crossProject && crossProject === project) {
+    throw Object.assign(new Error("--cross-project must differ from --project"), { code: "parallel_probe_failed" })
+  }
+  if (crossPermit && !PERMIT_VALUES.has(crossPermit)) {
+    throw Object.assign(new Error("--cross-permit must be ask, auto, or full"), { code: "parallel_probe_failed" })
+  }
+  if (permitAOpt && !PERMIT_VALUES.has(permitAOpt)) {
+    throw Object.assign(new Error("--permit-a must be ask, auto, or full"), { code: "parallel_probe_failed" })
+  }
+  if (crossPermit && permitAOpt && crossPermit === permitAOpt) {
+    throw Object.assign(new Error("--cross-permit must differ from --permit-a"), { code: "parallel_probe_failed" })
+  }
+  return {
+    mode, rounds, project, model, asJson, harnessParallel, runtimeParallel,
+    cancelMidTurn, crossProject, projectDirBOpt, crossPermit, permitAOpt,
+    skipProbe, runtimeMode, runtimeDefault, runtimeConcurrency, projectDirOpt,
+    manifestDirOpt, cleanup, hasRuntimeSegment,
+  }
 }
-if (!["cloud", "local"].includes(runtimeMode)) {
-  report({ ok: false, code: "parallel_probe_failed", error: "--runtime-mode must be cloud or local", summary: "并行实测未能完成，--runtime-mode 只能是 cloud 或 local" })
-  process.exit(1)
+
+export function evaluateCancelVerdict(record) {
+  const checks = record?.checks ?? {}
+  const unexpectedErrors = Array.isArray(record?.errors) ? record.errors : []
+  const ok = unexpectedErrors.length === 0
+    && checks.cancelledA === true
+    && checks.completedB === true
+    && checks.isolatedB === true
+    && checks.followUpB === true
+    && checks.cleanAfter === true
+  return ok ? "PASS" : "FAIL"
 }
+
+export function evaluateCrossProjectVerdict(record) {
+  const checks = record?.checks ?? {}
+  const errors = Array.isArray(record?.errors) ? record.errors : []
+  const ok = errors.length === 0
+    && checks.endTurn === true
+    && checks.twoBusyPages === true
+    && checks.overlap === true
+    && checks.isolated === true
+    && checks.fileIsolation === true
+    && checks.distinctDialogs === true
+    && checks.cleanAfter === true
+    && checks.projectManifests === true
+  return ok ? "PASS" : "FAIL"
+}
+
+export function evaluateCrossPermitVerdict(record) {
+  const checks = record?.checks ?? {}
+  const errors = Array.isArray(record?.errors) ? record.errors : []
+  if (
+    errors.length === 0
+    && checks.endTurn === true
+    && checks.isolated === true
+    && checks.cleanAfter === true
+  ) {
+    return "PASS"
+  }
+  if (
+    record?.permitMismatchObserved === true
+    && checks.cleanAfter === true
+    && record?.crossReplyLeak !== true
+  ) {
+    return "CONFLICT_DETECTED"
+  }
+  return "FAIL"
+}
+
+const isMain = Boolean(process.argv[1]) && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)
+let parsedArgs = {
+  mode: "both", rounds: 2, project: "multica", model: "glm-5.4", asJson: true,
+  harnessParallel: false, runtimeParallel: false, cancelMidTurn: false,
+  crossProject: "", projectDirBOpt: "", crossPermit: "", permitAOpt: "",
+  skipProbe: false, runtimeMode: "cloud", runtimeDefault: false,
+  runtimeConcurrency: 2, projectDirOpt: "", manifestDirOpt: "", cleanup: true,
+  hasRuntimeSegment: false,
+}
+if (isMain) {
+  try {
+    parsedArgs = parseVerifyArgs(process.argv.slice(2))
+  } catch (cause) {
+    const msg = String(cause?.message ?? cause)
+    process.stdout.write(JSON.stringify({ ok: false, code: cause?.code || "parallel_probe_failed", error: msg, summary: "并行实测未能完成，" + msg }, null, 2) + "\n")
+    process.exit(1)
+  }
+}
+const {
+  mode, rounds, project, model, asJson, harnessParallel, runtimeParallel,
+  cancelMidTurn, crossProject, projectDirBOpt, crossPermit, permitAOpt,
+  skipProbe, runtimeMode, runtimeDefault, runtimeConcurrency, projectDirOpt,
+  manifestDirOpt, cleanup,
+} = parsedArgs
+const stamp = () => `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
 
 let db
 let main
@@ -553,6 +644,377 @@ async function parallelRuntime() {
   return record
 }
 
+function assertRuntimePreconditions() {
+  if (!process.env.DOUBAO_ACP_DESKTOP) {
+    throw Object.assign(Error("DOUBAO_ACP_DESKTOP is not set; run this segment from the isolated-desktop launcher environment"), { code: "runtime_desktop_missing" })
+  }
+  for (const name of ["DOUBAO_LOCAL_PARALLEL", "DOUBAO_MAX_CONCURRENCY"]) {
+    if (process.env[name] !== undefined) {
+      throw Object.assign(Error(`${name} is set; unset it so the runtime and adapter start from their defaults`), { code: "runtime_env_preset" })
+    }
+  }
+  if (leaseStates().some((l) => l.state === "busy" || l.state === "creating")) {
+    throw Object.assign(Error("a page lease is busy or creating; run this segment while no turn is running"), { code: "runtime_busy" })
+  }
+}
+
+async function resolveBoundProjectDir(projectName, explicitDir = "") {
+  let dir = ""
+  if (explicitDir) {
+    dir = path.resolve(explicitDir)
+  } else {
+    const rows = await listProjectPaths(db, { signal: AbortSignal.timeout(60000) }).catch(() => [])
+    const binding = rows.find((row) => row.name === projectName)
+    if (binding?.path) dir = path.resolve(binding.path)
+  }
+  if (!dir || !fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) {
+    throw Object.assign(Error("bound project folder unavailable for project " + projectName + "; pass --project-dir / --project-dir-b with the bound folder"), { code: "runtime_project_missing" })
+  }
+  return fs.realpathSync(dir)
+}
+
+function spawnRuntime(runtimeArgs) {
+  const child = spawn(process.execPath, [
+    path.resolve(repo, "..", "..", "harness", "acp-runtime.mjs"),
+    ...runtimeArgs,
+  ], { stdio: ["pipe", "pipe", "pipe"] })
+  let stderr = ""
+  child.stderr.on("data", (d) => { stderr += d })
+  child.stdin.on("error", () => {})
+  const exited = new Promise((resolve) => {
+    child.once("exit", (code) => resolve(code ?? -1))
+    child.once("error", () => resolve(-1))
+  })
+  return { child, rpc: runtimeClient(child), exited, getStderr: () => stderr }
+}
+
+async function closeRuntime(handle, sessionIds = []) {
+  for (const sessionId of sessionIds) handle.rpc.notify("session/cancel", { sessionId })
+  try { handle.child.stdin.end() } catch { /* already closed */ }
+  const killTimer = setTimeout(() => { try { handle.child.kill() } catch { /* already gone */ } }, 60000)
+  killTimer.unref?.()
+  const exitCode = await handle.exited
+  clearTimeout(killTimer)
+  const stderr = handle.getStderr()
+  if (stderr.trim()) {
+    process.stderr.write("[runtime stderr]\n" + redact(stderr).trim().slice(-8000) + "\n")
+  }
+  return { exitCode, stderr }
+}
+
+async function parallelRuntimeCancel() {
+  const tag = stamp()
+  const markers = [`RTC-A-${tag}`, `RTC-B-${tag}`]
+  const issueIds = [randomUUID(), randomUUID()]
+  const scopes = issueIds.map((id) => `doubao:issue:${id}`)
+  const record = {
+    scenario: "cancel-mid-turn", mode: runtimeMode, scopes, cancelSentAt: 0,
+    busyBeforeCancel: 0, stopReasons: ["", ""], isolatedB: false,
+    followUpB: { ok: false, recalledMarker: false, sameDialog: false },
+    primaryAliveAfter: false, busyLeasesAfter: 0, exitCode: null,
+    checks: {}, errors: [], notes: [],
+  }
+  assertRuntimePreconditions()
+  let projectDir = ""
+  if (runtimeMode === "local") projectDir = await resolveBoundProjectDir(project, projectDirOpt)
+  const primaryBefore = electPrimary(await chatTargets()).primary || main?.target?.id || ""
+  const dirs = issueIds.map((id) => {
+    const dir = runtimeMode === "local"
+      ? fs.mkdtempSync(path.join(projectDir, "par-cancel-"))
+      : fs.mkdtempSync(path.join(os.tmpdir(), "par-cancel-"))
+    fs.mkdirSync(path.join(dir, ".multica"), { recursive: true })
+    fs.writeFileSync(path.join(dir, ".multica", "daemon_task_context.json"), JSON.stringify({ issue_id: id }))
+    return dir
+  })
+  const runtimeArgs = ["--driver", "doubao", "--adapter", "none", "--mode", runtimeMode, "--concurrency", "2"]
+  if (runtimeMode === "local") runtimeArgs.push("--project", project)
+  record.launch = { args: runtimeArgs }
+  const handle = spawnRuntime(runtimeArgs)
+  handle.child.on("error", (cause) => record.errors.push(redact(cause.message || String(cause))))
+  const sessionIds = []
+  try {
+    await withTimeout(handle.rpc.request("initialize", { protocolVersion: 1, clientCapabilities: {} }), 120000, "runtime initialize timed out")
+    for (const dir of dirs) {
+      const res = await withTimeout(handle.rpc.request("session/new", { cwd: dir }), 120000, "runtime session/new timed out")
+      sessionIds.push(res.sessionId)
+    }
+    const promptA = `${markers[0]}：请先依次详细分析以下 6 个主题（并发锁、连接池、重试退避、幂等性、超时控制、日志观测），每个主题写 3 句，最后再单独一行回复标记 ${markers[0]}。`
+    const promptB = `${markers[1]}：请记住这个测试标记，先思考几秒，再只回复该标记。`
+    const sentAt = Date.now()
+    const turnA = withTimeout(handle.rpc.request("session/prompt", { sessionId: sessionIds[0], prompt: [{ type: "text", text: promptA }] }), 240000, "cancel turn A timed out")
+    const turnB = withTimeout(handle.rpc.request("session/prompt", { sessionId: sessionIds[1], prompt: [{ type: "text", text: promptB }] }), 300000, "cancel turn B timed out")
+    let busy = 0
+    while (Date.now() - sentAt < 8000) {
+      busy = leaseStates().filter((l) => l.state === "busy").length
+      if (busy >= 2) break
+      if (busy >= 1 && Date.now() - sentAt >= 3000) break
+      await sleep(200)
+    }
+    record.busyBeforeCancel = busy
+    record.cancelSentAt = Date.now()
+    handle.rpc.notify("session/cancel", { sessionId: sessionIds[0] })
+    const [settledA, settledB] = await Promise.allSettled([turnA, turnB])
+    const resA = settledA.status === "fulfilled" ? settledA.value : null
+    const resB = settledB.status === "fulfilled" ? settledB.value : null
+    if (settledA.status === "rejected") record.errors.push("turnA: " + redact(settledA.reason?.message ?? settledA.reason))
+    if (settledB.status === "rejected") record.errors.push("turnB: " + redact(settledB.reason?.message ?? settledB.reason))
+    record.stopReasons = [resA?.stopReason || "", resB?.stopReason || ""]
+    const textB = String(resB?.finalText ?? "")
+    record.isolatedB = textB.includes(markers[1]) && !textB.includes(markers[0])
+    record.replyExcerptB = redact(textB).slice(0, 400)
+    const workScopeB = runtimeMode === "local" ? ["local", scopes[1], project] : ["cloud", scopes[1]]
+    const dialogB = mappingId(workScopeB)
+    record.dialogB = dialogB
+    if (resB?.stopReason === "end_turn") {
+      const followRes = await withTimeout(
+        handle.rpc.request("session/prompt", { sessionId: sessionIds[1], prompt: [{ type: "text", text: "请仅凭对话上下文，原样回复我上一条消息里的完整测试标记。只给标记，无需调用工具。" }] }),
+        180000, "cancel follow-up B timed out",
+      ).catch((cause) => { record.errors.push("followUpB: " + redact(cause?.message ?? cause)); return null })
+      record.followUpB.recalledMarker = String(followRes?.finalText ?? "").trim() === markers[1]
+      record.followUpB.sameDialog = Boolean(dialogB) && mappingId(workScopeB) === dialogB
+      record.followUpB.ok = record.followUpB.recalledMarker && record.followUpB.sameDialog
+    }
+  } catch (cause) {
+    record.errors.push(redact(cause?.message ?? cause))
+  } finally {
+    const closed = await closeRuntime(handle, sessionIds)
+    record.exitCode = closed.exitCode
+    for (const dir of dirs) {
+      try { fs.rmSync(dir, { recursive: true, force: true }) } catch { record.notes.push("temporary work folder was not removed: " + redact(dir)) }
+    }
+  }
+  const chatAfter = await chatTargets()
+  const recordedAfter = electPrimary(chatAfter).recorded
+  record.primaryAliveAfter = chatAfter.some((t) => t.id === primaryBefore || (!!recordedAfter && t.id === recordedAfter))
+  record.busyLeasesAfter = leaseStates().filter((l) => l.state === "busy" || l.state === "creating").length
+  record.checks = {
+    cancelledA: record.stopReasons[0] === "cancelled",
+    completedB: record.stopReasons[1] === "end_turn",
+    isolatedB: record.isolatedB,
+    followUpB: record.followUpB.ok,
+    cleanAfter: record.primaryAliveAfter && record.busyLeasesAfter === 0,
+  }
+  record.verdict = evaluateCancelVerdict(record)
+  return record
+}
+
+async function parallelRuntimeCrossProject() {
+  const tag = stamp()
+  const markers = [`RTXP-A-${tag}`, `RTXP-B-${tag}`]
+  const fileNames = ["par-cross-a.txt", "par-cross-b.txt"]
+  const projects = [project, crossProject]
+  const issueIds = [randomUUID(), randomUUID()]
+  const scopes = issueIds.map((id) => `doubao:issue:${id}`)
+  const record = {
+    scenario: "cross-project", projects, scopes, maxBusyLeases: 0, chatPagesAtPeak: 0,
+    bothBusyObserved: false, overlapMs: 0, isolated: false, fileIsolation: false,
+    conversationIds: ["", ""], stopReasons: ["", ""], primaryAliveAfter: false,
+    busyLeasesAfter: 0, exitCode: null, checks: {}, errors: [], notes: [],
+  }
+  assertRuntimePreconditions()
+  const projectDirA = await resolveBoundProjectDir(project, projectDirOpt)
+  const projectDirB = await resolveBoundProjectDir(crossProject, projectDirBOpt)
+  if (projectDirA.toLowerCase() === projectDirB.toLowerCase()) {
+    throw Object.assign(Error("cross-project folders must be distinct directories"), { code: "runtime_project_same" })
+  }
+  const projectDirs = [projectDirA, projectDirB]
+  const manifestsBefore = projectDirs.map(projectManifest)
+  const primaryBefore = electPrimary(await chatTargets()).primary || main?.target?.id || ""
+  const dirs = issueIds.map((id, i) => {
+    const dir = fs.mkdtempSync(path.join(projectDirs[i], `par-xp-${i}-`))
+    fs.mkdirSync(path.join(dir, ".multica"), { recursive: true })
+    fs.writeFileSync(path.join(dir, ".multica", "daemon_task_context.json"), JSON.stringify({ issue_id: id }))
+    return dir
+  })
+  const runtimeArgs = ["--driver", "doubao", "--adapter", "none", "--mode", "local", "--project", "auto", "--concurrency", "2"]
+  record.launch = { args: runtimeArgs }
+  const handle = spawnRuntime(runtimeArgs)
+  handle.child.on("error", (cause) => record.errors.push(redact(cause.message || String(cause))))
+  const sessionIds = []
+  const sentAt = [0, 0], replyAt = [0, 0], done = [false, false]
+  let stopSampling = false
+  let sampling = null
+  try {
+    await withTimeout(handle.rpc.request("initialize", { protocolVersion: 1, clientCapabilities: {} }), 120000, "runtime initialize timed out")
+    for (const dir of dirs) {
+      const res = await withTimeout(handle.rpc.request("session/new", { cwd: dir }), 120000, "runtime session/new timed out")
+      sessionIds.push(res.sessionId)
+    }
+    sampling = (async () => {
+      while (!stopSampling && (!done[0] || !done[1])) {
+        const busy = leaseStates().filter((l) => l.state === "busy").length
+        const chat = (await chatTargets()).length
+        record.maxBusyLeases = Math.max(record.maxBusyLeases, busy)
+        record.chatPagesAtPeak = Math.max(record.chatPagesAtPeak, chat)
+        if (busy >= 2 && chat >= 2) record.bothBusyObserved = true
+        await sleep(250)
+      }
+    })()
+    const turns = [0, 1].map((i) => {
+      sentAt[i] = Date.now()
+      const text = `请使用本地文件写入工具，仅在本会话工作目录 ${dirs[i]} 中创建一个新的纯文本文件 ${fileNames[i]}，内容为一行测试标记 ${markers[i]}。不要操作其他文件或目录，不要使用终端。成功后回复测试标记 ${markers[i]} 和目录 ${dirs[i]}。`
+      return withTimeout(
+        handle.rpc.request("session/prompt", { sessionId: sessionIds[i], prompt: [{ type: "text", text }] }),
+        300000, `cross-project turn ${i + 1} timed out`,
+      ).then((res) => { replyAt[i] = Date.now(); done[i] = true; return res }, (err) => { done[i] = true; throw err })
+    })
+    const settled = await Promise.allSettled(turns)
+    const results = settled.map((s) => {
+      if (s.status === "fulfilled") return s.value
+      record.errors.push(redact(s.reason?.message ?? s.reason))
+      return null
+    })
+    record.stopReasons = results.map((r) => r?.stopReason || "")
+    record.overlapMs = replyAt[0] && replyAt[1] ? Math.min(replyAt[0], replyAt[1]) - Math.max(sentAt[0], sentAt[1]) : 0
+    const texts = results.map((r) => String(r?.finalText ?? ""))
+    record.isolated = texts[0].includes(markers[0]) && !texts[0].includes(markers[1]) && texts[1].includes(markers[1]) && !texts[1].includes(markers[0])
+    record.fileChecks = dirs.map((dir, i) => {
+      const other = 1 - i
+      let own = null
+      try { own = fs.readFileSync(path.join(dir, fileNames[i]), "utf8").trim() } catch { own = null }
+      const otherFilePresent = fs.existsSync(path.join(dir, fileNames[other]))
+      return { dir: redact(dir), ownFile: own !== null, ownMarker: own === markers[i], otherFilePresent }
+    })
+    record.fileIsolation = record.fileChecks.every((c) => c.ownFile && c.ownMarker && !c.otherFilePresent)
+    record.conversationIds = scopes.map((scope, i) => mappingId(["local", scope, projects[i]]))
+  } catch (cause) {
+    record.errors.push(redact(cause?.message ?? cause))
+  } finally {
+    stopSampling = true
+    if (sampling) await sampling.catch(() => {})
+    const closed = await closeRuntime(handle, sessionIds)
+    record.exitCode = closed.exitCode
+    for (const dir of dirs) {
+      try { fs.rmSync(dir, { recursive: true, force: true }) } catch { record.notes.push("temporary work folder was not removed: " + redact(dir)) }
+    }
+  }
+  const manifestsAfter = projectDirs.map(projectManifest)
+  const manifestsUnchanged = manifestsAfter.map((after, i) => {
+    const beforeSet = new Set(manifestsBefore[i])
+    const afterSet = new Set(after)
+    return after.every((x) => beforeSet.has(x)) && manifestsBefore[i].every((x) => afterSet.has(x))
+  })
+  record.manifestsUnchanged = manifestsUnchanged
+  const chatAfter = await chatTargets()
+  const recordedAfter = electPrimary(chatAfter).recorded
+  record.primaryAliveAfter = chatAfter.some((t) => t.id === primaryBefore || (!!recordedAfter && t.id === recordedAfter))
+  record.busyLeasesAfter = leaseStates().filter((l) => l.state === "busy" || l.state === "creating").length
+  record.checks = {
+    endTurn: record.stopReasons.every((r) => r === "end_turn"),
+    twoBusyPages: record.bothBusyObserved,
+    overlap: record.overlapMs > 0,
+    isolated: record.isolated,
+    fileIsolation: record.fileIsolation,
+    distinctDialogs: Boolean(record.conversationIds[0] && record.conversationIds[1] && record.conversationIds[0] !== record.conversationIds[1]),
+    cleanAfter: record.primaryAliveAfter && record.busyLeasesAfter === 0,
+    projectManifests: manifestsUnchanged.every(Boolean),
+  }
+  record.verdict = evaluateCrossProjectVerdict(record)
+  return record
+}
+
+async function parallelRuntimeCrossPermit() {
+  const tag = stamp()
+  const effectivePermitA = permitAOpt || permit
+  if (effectivePermitA === crossPermit) {
+    throw Object.assign(Error(`cross-permit (${crossPermit}) matches permitA (${effectivePermitA}); pass --permit-a with a different value`), { code: "parallel_probe_failed" })
+  }
+  const permits = [effectivePermitA, crossPermit]
+  const markers = [`RTXM-A-${tag}`, `RTXM-B-${tag}`]
+  const issueIds = [randomUUID(), randomUUID()]
+  const scopes = issueIds.map((id) => `doubao:issue:${id}`)
+  const record = {
+    scenario: "cross-permit", mode: runtimeMode, permits, scopes,
+    maxBusyLeases: 0, bothBusyObserved: false, stopReasons: ["", ""],
+    isolated: false, crossReplyLeak: false, permitMismatchObserved: false,
+    primaryAliveAfter: false, busyLeasesAfter: 0, exitCode: null,
+    checks: {}, errors: [], notes: [],
+  }
+  assertRuntimePreconditions()
+  let projectDir = ""
+  if (runtimeMode === "local") projectDir = await resolveBoundProjectDir(project, projectDirOpt)
+  const primaryBefore = electPrimary(await chatTargets()).primary || main?.target?.id || ""
+  const dirs = issueIds.map((id) => {
+    const dir = runtimeMode === "local"
+      ? fs.mkdtempSync(path.join(projectDir, "par-xperm-"))
+      : fs.mkdtempSync(path.join(os.tmpdir(), "par-xperm-"))
+    fs.mkdirSync(path.join(dir, ".multica"), { recursive: true })
+    fs.writeFileSync(path.join(dir, ".multica", "daemon_task_context.json"), JSON.stringify({ issue_id: id }))
+    return dir
+  })
+  const runtimeArgs = ["--driver", "doubao", "--adapter", "none", "--mode", runtimeMode, "--concurrency", "2"]
+  if (runtimeMode === "local") runtimeArgs.push("--project", project)
+  record.launch = { args: runtimeArgs }
+  const handle = spawnRuntime(runtimeArgs)
+  handle.child.on("error", (cause) => record.errors.push(redact(cause.message || String(cause))))
+  const sessionIds = []
+  const done = [false, false]
+  let stopSampling = false
+  let sampling = null
+  try {
+    await withTimeout(handle.rpc.request("initialize", { protocolVersion: 1, clientCapabilities: {} }), 120000, "runtime initialize timed out")
+    for (let i = 0; i < 2; i++) {
+      const res = await withTimeout(handle.rpc.request("session/new", { cwd: dirs[i] }), 120000, "runtime session/new timed out")
+      sessionIds.push(res.sessionId)
+      await withTimeout(
+        handle.rpc.request("session/set_config_option", { sessionId: res.sessionId, configId: "permit", value: permits[i] }),
+        30000, `set permit ${permits[i]} timed out`,
+      )
+    }
+    sampling = (async () => {
+      while (!stopSampling && (!done[0] || !done[1])) {
+        const busy = leaseStates().filter((l) => l.state === "busy").length
+        record.maxBusyLeases = Math.max(record.maxBusyLeases, busy)
+        if (busy >= 2) record.bothBusyObserved = true
+        await sleep(250)
+      }
+    })()
+    const turns = [0, 1].map((i) =>
+      withTimeout(
+        handle.rpc.request("session/prompt", { sessionId: sessionIds[i], prompt: [{ type: "text", text: `${markers[i]}：请记住这个测试标记，先思考几秒，再只回复该标记。` }] }),
+        240000, `cross-permit turn ${i + 1} timed out`,
+      ).then((res) => { done[i] = true; return res }, (err) => { done[i] = true; throw err }),
+    )
+    const settled = await Promise.allSettled(turns)
+    const results = settled.map((s) => {
+      if (s.status === "fulfilled") return s.value
+      const msg = redact(s.reason?.message ?? s.reason)
+      record.errors.push(msg)
+      if (PERMIT_MISMATCH_RE.test(msg)) record.permitMismatchObserved = true
+      return null
+    })
+    record.stopReasons = results.map((r) => r?.stopReason || "")
+    const texts = results.map((r) => String(r?.finalText ?? ""))
+    record.crossReplyLeak = (texts[0].includes(markers[1]) || texts[1].includes(markers[0]))
+    record.isolated = texts[0].includes(markers[0]) && !texts[0].includes(markers[1]) && texts[1].includes(markers[1]) && !texts[1].includes(markers[0])
+    record.replyExcerpt = texts.map((t) => redact(t).slice(0, 400))
+  } catch (cause) {
+    const msg = redact(cause?.message ?? cause)
+    record.errors.push(msg)
+    if (PERMIT_MISMATCH_RE.test(msg)) record.permitMismatchObserved = true
+  } finally {
+    stopSampling = true
+    if (sampling) await sampling.catch(() => {})
+    const closed = await closeRuntime(handle, sessionIds)
+    record.exitCode = closed.exitCode
+    if (PERMIT_MISMATCH_RE.test(closed.stderr)) record.permitMismatchObserved = true
+    for (const dir of dirs) {
+      try { fs.rmSync(dir, { recursive: true, force: true }) } catch { record.notes.push("temporary work folder was not removed: " + redact(dir)) }
+    }
+  }
+  const chatAfter = await chatTargets()
+  const recordedAfter = electPrimary(chatAfter).recorded
+  record.primaryAliveAfter = chatAfter.some((t) => t.id === primaryBefore || (!!recordedAfter && t.id === recordedAfter))
+  record.busyLeasesAfter = leaseStates().filter((l) => l.state === "busy" || l.state === "creating").length
+  record.checks = {
+    endTurn: record.stopReasons.every((r) => r === "end_turn"),
+    isolated: record.isolated,
+    cleanAfter: record.primaryAliveAfter && record.busyLeasesAfter === 0,
+  }
+  record.verdict = evaluateCrossPermitVerdict(record)
+  return record
+}
+
 async function openTarget(ids, pages) {
   const { targetId } = await browserCall(port, "Target.createTarget", { url: NEW_PAGE_URL })
   if (!targetId || targetId === main.target.id) throw Error("expected a new page")
@@ -776,7 +1238,7 @@ function redact(value) {
   return String(value).replaceAll(os.homedir(), "<home>").replaceAll(os.homedir().replaceAll("\\", "/"), "<home>")
 }
 
-try {
+if (isMain) try {
   db = new Doubao()
   const signal = AbortSignal.timeout(120000)
   port = await db.app.start({ signal })
@@ -799,6 +1261,9 @@ try {
   const base = skipProbe ? null : await baseline()
   const harness = harnessParallel && !skipProbe ? await parallelHarness() : undefined
   const runtime = runtimeParallel ? await parallelRuntime() : undefined
+  const cancelResult = cancelMidTurn ? await parallelRuntimeCancel() : undefined
+  const crossProjectResult = crossProject ? await parallelRuntimeCrossProject() : undefined
+  const crossPermitResult = crossPermit ? await parallelRuntimeCrossPermit() : undefined
   const perMode = {}
   if (!skipProbe) {
     modelLabel = (await resolveModel(db, model, { signal: AbortSignal.timeout(60000) })).label
@@ -816,8 +1281,18 @@ try {
   const after = await main.eval(STATE).catch(() => null)
   const windowAliveAfter = !!after && !!(await db.app.running())
   const signedInAfter = !!after?.signedIn
+  const segmentVerdicts = [
+    runtime?.verdict,
+    cancelResult?.verdict,
+    crossProjectResult?.verdict,
+    crossPermitResult?.verdict,
+  ].filter(Boolean)
   const overall = skipProbe
-    ? (runtime?.verdict === "PASS" && windowAliveAfter && signedInAfter ? "PASS" : "FAIL")
+    ? (segmentVerdicts.length > 0 && segmentVerdicts.every((v) => v === "PASS") && windowAliveAfter && signedInAfter
+        ? "PASS"
+        : segmentVerdicts.includes("CONFLICT_DETECTED") && !segmentVerdicts.includes("FAIL") && windowAliveAfter && signedInAfter
+          ? "CONFLICT_DETECTED"
+          : "FAIL")
     : (windowAliveAfter && signedInAfter ? verdict(Object.values(perMode).flatMap(m => m.rounds)) : "FAIL")
   report({
     ok: true,
@@ -825,6 +1300,9 @@ try {
     ...(base && { baseline: base }),
     ...(harnessParallel && !skipProbe && { harness }),
     ...(runtimeParallel && { runtime }),
+    ...(cancelMidTurn && { cancelMidTurn: cancelResult }),
+    ...(crossProject && { crossProject: crossProjectResult }),
+    ...(crossPermit && { crossPermit: crossPermitResult }),
     ...(!skipProbe && { multiPage: { verdict: overall, modes: perMode } }),
     windowAliveAfter, signedInAfter,
     summary: skipProbe

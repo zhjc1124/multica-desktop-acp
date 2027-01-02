@@ -63,6 +63,8 @@ export function parseRuntimeArgs(argv = []) {
       geminiAssistEnabled = false
     } else if (token === "--context-delta") {
       contextDelta = true
+    } else if (token === "--no-context-delta") {
+      contextDelta = false
     } else if (token === "--timeout-ms") {
       const n = Number(next())
       if (Number.isFinite(n) && n >= 0) timeoutMs = n
@@ -107,7 +109,9 @@ export function parseRuntimeArgs(argv = []) {
 export function buildDoubaoArgs(options = {}) {
   const effectiveMode = options.mode || "local"
   const effectivePermit = options.permit || "full"
-  const effectiveProject = options.project || (effectiveMode === "local" ? "multica" : "")
+  const rawProject = String(options.project || "").trim()
+  const autoProject = /^auto$/i.test(rawProject)
+  const effectiveProject = autoProject ? "" : (rawProject || (effectiveMode === "local" ? "multica" : ""))
   const extraArgs = [...(options.passthrough ?? [])]
   extraArgs.push("--mode", effectiveMode)
   if (effectiveMode === "local" && effectiveProject) extraArgs.push("--project", effectiveProject)

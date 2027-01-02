@@ -12,5 +12,5 @@ if defined DOUBAO_ACP_COMMAND (
   call "%DOUBAO_ACP_COMMAND%" %*
   exit /b %errorlevel%
 )
-node "%AGENT_ROOT%\harness\acp-runtime.mjs" --driver doubao %*
+node "%AGENT_ROOT%\harness\acp-runtime.mjs" --driver doubao --context-delta %*
 exit /b %errorlevel%

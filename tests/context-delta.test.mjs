@@ -1003,11 +1003,26 @@ test("gemini: an unchanged repository replaces the git snapshot by one line; any
   assert.equal("gitSnapshot" in cancelled, false)
 })
 
-test("acp runtime: --context-delta is parsed and kept out of the passthrough", () => {
+test("acp runtime: --context-delta and --no-context-delta are parsed and kept out of the passthrough", () => {
   const parsed = parseRuntimeArgs(["--context-delta", "--foo", "bar"])
   assert.equal(parsed.contextDelta, true)
   assert.ok(!parsed.passthrough.includes("--context-delta"))
   assert.equal(parseRuntimeArgs(["--foo"]).contextDelta, false)
+
+  const disabled = parseRuntimeArgs(["--context-delta", "--no-context-delta", "--foo"])
+  assert.equal(disabled.contextDelta, false)
+  assert.ok(!disabled.passthrough.includes("--no-context-delta"))
+
+  const reenabled = parseRuntimeArgs(["--context-delta", "--no-context-delta", "--context-delta"])
+  assert.equal(reenabled.contextDelta, true)
+})
+
+test("default launcher scripts enable --context-delta before user arguments", () => {
+  const repoRoot = path.resolve(import.meta.dirname, "..")
+  for (const rel of ["scripts/doubao-isolated-acp.cmd", "scripts/gemini-acp.cmd"]) {
+    const content = fs.readFileSync(path.join(repoRoot, rel), "utf8")
+    assert.match(content, /acp-runtime\.mjs"\s+--driver\s+(?:doubao|gemini)\s+--context-delta\s+%\*/)
+  }
 })
 
 test("bridge: blocked and restricted skills are never inlined for Gemini even inside a git repo or without attachFolder", async (t) => {
