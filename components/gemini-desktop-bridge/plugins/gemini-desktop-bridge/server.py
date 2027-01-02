@@ -97,10 +97,27 @@ def gemini_executable():
     return max(installations)[1]
 
 
-def _write_json_atomic(path, payload):
-    temp = path.with_suffix(path.suffix + ".tmp")
-    temp.write_text(json.dumps(payload, ensure_ascii=True), encoding="utf-8")
-    os.replace(temp, path)
+def _write_json_atomic(path, payload, *, ensure_ascii=True, indent=None, separators=None):
+    temp = path.with_name(f"{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+    text = json.dumps(payload, ensure_ascii=ensure_ascii, indent=indent, separators=separators)
+    try:
+        temp.write_text(text, encoding="utf-8")
+        for attempt in range(6):
+            try:
+                os.replace(temp, path)
+                return
+            except OSError as error:
+                winerror = getattr(error, "winerror", None)
+                retryable = isinstance(error, PermissionError) or winerror in (5, 32)
+                if not retryable or attempt >= 5:
+                    raise
+                time.sleep(min(0.3, 0.02 * (2 ** attempt)))
+    except OSError:
+        try:
+            temp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 class _PersistentWorker:
@@ -411,15 +428,9 @@ def read_job(job_id):
 def save_job(job):
     waiting = pending_file(job["job_id"])
     path = waiting if job["status"] == "queued" else job_file(job["job_id"])
-    temp = path.with_suffix(".tmp")
     try:
-        temp.write_text(json.dumps(job, ensure_ascii=False), encoding="utf-8")
-        os.replace(temp, path)
+        _write_json_atomic(path, job, ensure_ascii=False)
     except OSError as error:
-        try:
-            temp.unlink(missing_ok=True)
-        except OSError:
-            pass
         raise StateWriteError("Cannot persist the Gemini job. Check the local state directory.") from error
     if path != waiting:
         # Commit the real record first. Even after a crash it always wins on restart.
@@ -469,9 +480,7 @@ def scan_jobs():
     if history != cached:
         # An index write failure affects only the cost of the next scan.
         try:
-            temp = index.with_suffix(".tmp")
-            temp.write_text(json.dumps(history, separators=(",", ":")), encoding="utf-8")
-            os.replace(temp, index)
+            _write_json_atomic(index, history, ensure_ascii=True, separators=(",", ":"))
         except OSError:
             pass
     outstanding.sort(key=lambda item: (item["queued_ns"] if type(item.get("queued_ns")) is int else 0,
@@ -534,15 +543,10 @@ def save_scope_conversation(scope, conversation, folder=None, model=None):
         "model": model,
         "updated_ns": time.time_ns(),
     }
-    temp = path.with_suffix(".tmp")
     try:
-        temp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(temp, path)
-    except OSError:
-        try:
-            temp.unlink(missing_ok=True)
-        except OSError:
-            pass
+        _write_json_atomic(path, data, ensure_ascii=False, indent=2)
+    except OSError as error:
+        print(f"[gemini-bridge] warning: failed to save scope conversation mapping: {error}", file=sys.stderr, flush=True)
 
 
 def clear_scope_conversation(scope, expected_conversation=None):
@@ -563,15 +567,10 @@ def clear_scope_conversation(scope, expected_conversation=None):
         if stored != expected_conversation:
             return
     data.pop(scope, None)
-    temp = path.with_suffix(".tmp")
     try:
-        temp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(temp, path)
-    except OSError:
-        try:
-            temp.unlink(missing_ok=True)
-        except OSError:
-            pass
+        _write_json_atomic(path, data, ensure_ascii=False, indent=2)
+    except OSError as error:
+        print(f"[gemini-bridge] warning: failed to clear scope conversation mapping: {error}", file=sys.stderr, flush=True)
 
 
 def address_was_used(address):
@@ -1378,6 +1377,8 @@ TOOLS = [
 
 
 def call_tool(name, arguments, interrupt=None):
+    if interrupt is not None and interrupt.is_set() and name in {"start_task", "get_job", "stop_job", "get_quota", "list_jobs", "chat"}:
+        return {"status": "cancelled", "reason": "request_cancelled", "message": "Request was cancelled before execution."}
     if name == "status":
         return status()
     if name == "list_models":
@@ -1390,6 +1391,8 @@ def call_tool(name, arguments, interrupt=None):
         return chat(arguments["prompt"], arguments.get("timeout_seconds", 45), interrupt=interrupt,
                     model=arguments.get("model"), reasoning_effort=arguments.get("reasoning_effort"))
     if name == "start_task":
+        if interrupt is not None and interrupt.is_set():
+            return {"status": "cancelled", "reason": "request_cancelled", "message": "Request was cancelled before submission."}
         return start("task", arguments["prompt"], arguments.get("model"), arguments.get("reasoning_effort"),
                      folder=arguments.get("folder"), scope=arguments.get("scope"))
     if name == "get_job":
@@ -1461,7 +1464,7 @@ def serve():
                 print(json.dumps(reply, ensure_ascii=True), flush=True)
 
     # A long chat wait must not block pings, status or polling from another window.
-    with ThreadPoolExecutor(max_workers=6) as pool:
+    with ThreadPoolExecutor(max_workers=10) as pool:
         try:
             for line in sys.stdin:
                 try:

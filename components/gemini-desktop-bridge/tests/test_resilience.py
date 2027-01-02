@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -149,36 +150,60 @@ class RecoveryTests(unittest.TestCase):
     def test_write_failure_after_send_keeps_id_and_never_returns_old_answer(self):
         b = self.bridge
         real_replace = b.os.replace
-        deny_once = False
+        deny_persist = False
         def commit(source, target):
-            nonlocal deny_once
-            if deny_once and target.name.startswith("gd-"):
-                deny_once = False
+            if deny_persist and target.name.startswith("gd-"):
                 raise PermissionError("simulated locked record")
             return real_replace(source, target)
 
         responses = iter([{"status": "completed", "answer": "old", "conversation": "A"},
                           {"status": "completed", "answer": "correct", "conversation": "B"}])
         def worker(action, **kwargs):
-            nonlocal deny_once
+            nonlocal deny_persist
             if action == "submit":
                 b.checkpoint_file(kwargs["job_id"]).write_text('{"previous":"A"}', encoding="utf-8")
-                deny_once = True
+                deny_persist = True
                 return {"status": "running", "conversation": "B"}
+            deny_persist = False
             return next(responses)
 
-        with patch.object(b, "desktop", side_effect=worker) as api, patch.object(b.os, "replace", side_effect=commit):
+        with patch.object(b, "desktop", side_effect=worker) as api, patch.object(b.os, "replace", side_effect=commit), patch.object(b.time, "sleep"):
             started = b.start("task", "same")
             self.assertEqual(started["status"], "unavailable")
             self.assertEqual(started["reason"], "state_write_failed")
             key = started["job_id"]
             self.assertEqual(b.read_job(key)["status"], "submitting")
-            self.assertFalse(b.job_file(key).with_suffix(".tmp").exists())
+            self.assertEqual(list(b.STATE.glob(f"{b.job_file(key).name}.*.tmp")), [])
             self.assertTrue(b.checkpoint_file(key).exists())
             self.assertNotIn("answer", b.get_job(key))
             self.assertEqual(b.get_job(key)["answer"], "correct")
             self.assertFalse(b.checkpoint_file(key).exists())
             self.assertEqual([c.args[0] for c in api.call_args_list], ["submit", "poll", "poll"])
+
+    def test_write_json_atomic_retries_transient_permission_error(self):
+        target = self.bridge.STATE / "atomic-retry.json"
+        real_replace = self.bridge.os.replace
+        attempts = 0
+        def flaky_replace(src, dst):
+            nonlocal attempts
+            attempts += 1
+            if attempts < 3:
+                raise PermissionError("transient reader lock")
+            return real_replace(src, dst)
+        with patch.object(self.bridge.os, "replace", side_effect=flaky_replace), \
+             patch.object(self.bridge.time, "sleep"):
+            self.bridge._write_json_atomic(target, {"ok": True})
+        self.assertEqual(attempts, 3)
+        self.assertEqual(json.loads(target.read_text(encoding="utf-8")), {"ok": True})
+
+    def test_call_tool_skips_execution_when_cancelled(self):
+        interrupt = threading.Event()
+        interrupt.set()
+        with patch.object(self.bridge, "start") as start_mock:
+            res = self.bridge.call_tool("start_task", {"prompt": "hi"}, interrupt=interrupt)
+        self.assertEqual(res["status"], "cancelled")
+        self.assertEqual(res["reason"], "request_cancelled")
+        start_mock.assert_not_called()
 
     def test_stop_verifies_address_before_requesting_cancellation(self):
         with patch.object(self.bridge, "desktop", side_effect=[

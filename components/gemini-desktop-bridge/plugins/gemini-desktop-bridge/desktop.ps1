@@ -1750,14 +1750,14 @@ function Submit-Prompt([string]$prompt, [string]$mode, [string]$requestedModel, 
         if ($previousUrl -cne $continueUrl) { [void](Open-SavedConversation $nodes $continueUrl) }
         $reuseTimer = [Diagnostics.Stopwatch]::StartNew()
         $blocker = ''
-        while ($reuseTimer.Elapsed.TotalSeconds -lt 3) {
+        while ($reuseTimer.Elapsed.TotalSeconds -lt 6) {
             $nodes = @(Get-Nodes)
             $blocker = Get-ReuseBlocker $nodes $continueUrl $folder
             if (!$blocker) { $reusing = $true; break }
             Start-Sleep -Milliseconds 150
         }
         if (!$reusing) {
-            return @{status='unavailable'; reason='conversation_unavailable'; message="The saved conversation could not be reused within 3 seconds because $blocker. No prompt was sent."}
+            return @{status='unavailable'; reason='conversation_unavailable'; message="The saved conversation could not be reused within 6 seconds because $blocker. No prompt was sent."}
         }
     }
 
@@ -2049,7 +2049,9 @@ function Submit-Prompt([string]$prompt, [string]$mode, [string]$requestedModel, 
     }
     if ($verifiedIdentity) {
         # Same-process fast-completion wait: avoids several cold pwsh/Roslyn boots for quick replies.
-        $fastWaitSeconds = if ($script:persistentMode) { 3 } else { 15 }
+        $maxRunningEnv = 1
+        [void][int]::TryParse([string]$env:GEMINI_BRIDGE_MAX_RUNNING, [ref]$maxRunningEnv)
+        $fastWaitSeconds = if ($script:persistentMode -and $maxRunningEnv -gt 1) { 0.5 } elseif ($script:persistentMode) { 3 } else { 15 }
         $fastTimer = [Diagnostics.Stopwatch]::StartNew()
         while ($fastTimer.Elapsed.TotalSeconds -lt $fastWaitSeconds) {
             if (Get-Confirmation $nodes) { return (@{status='needs_confirmation'; message='Complete the Gemini task onboarding dialog to proceed.'} + $verifiedIdentity + $selection) }
@@ -2240,13 +2242,16 @@ function Get-QuotaInfo($initialNodes = $null) {
                     $composer = Find-Composer @(Get-Nodes)
                 }
                 if (!$composer) {
-                    $newChatBtn = Find-Named @(Get-Nodes) @('发起新对话', 'New chat') $types::Hyperlink
-                    if ($newChatBtn) {
-                        [GeminiNative]::AssertIsolated()
-                        Invoke-Control $newChatBtn
-                        for ($i = 0; $i -lt 8 -and !$composer; $i++) {
-                            Start-Sleep -Milliseconds 250
-                            $composer = Find-Composer @(Get-Nodes)
+                    $curNodes = @(Get-Nodes)
+                    if (!(Get-Busy $curNodes)) {
+                        $newChatBtn = Find-Named $curNodes @('发起新对话', 'New chat') $types::Hyperlink
+                        if ($newChatBtn) {
+                            [GeminiNative]::AssertIsolated()
+                            Invoke-Control $newChatBtn
+                            for ($i = 0; $i -lt 8 -and !$composer; $i++) {
+                                Start-Sleep -Milliseconds 250
+                                $composer = Find-Composer @(Get-Nodes)
+                            }
                         }
                     }
                 }

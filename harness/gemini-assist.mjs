@@ -5,6 +5,7 @@ import os from "node:os"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
 import { scrubMulticaEnv } from "./desktop-harness.mjs"
+import { killProcessTree } from "./process-utils.mjs"
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..")
 const IS_WIN = process.platform === "win32"
@@ -369,11 +370,11 @@ function defaultExecSafe(command, args, { cwd, timeoutMs = DEFAULT_COMMAND_TIMEO
 
     const onAbort = () => {
       aborted = true
-      try { child.kill() } catch {}
+      killProcessTree(child)
     }
     if (signal?.aborted) {
       aborted = true
-      try { child.kill() } catch {}
+      killProcessTree(child)
       return finish(-1)
     }
     signal?.addEventListener("abort", onAbort, { once: true })
@@ -381,7 +382,7 @@ function defaultExecSafe(command, args, { cwd, timeoutMs = DEFAULT_COMMAND_TIMEO
     if (timeoutMs > 0) {
       timer = setTimeout(() => {
         timedOut = true
-        try { child.kill() } catch {}
+        killProcessTree(child)
       }, timeoutMs)
       timer.unref?.()
     }
@@ -592,15 +593,20 @@ export function computeTurnTouchedFiles(beforeFp, afterFp) {
   return [...touched]
 }
 
-export async function collectGitSnapshot(repoDir, { prompt = "", config = normalizeGeminiAssistConfig(), execImpl, signal } = {}) {
+export async function collectGitSnapshot(repoDir, { prompt = "", config = normalizeGeminiAssistConfig(), execImpl, signal, fingerprint = null } = {}) {
   if (!repoDir) return ""
   const maxSnapshotChars = config.maxSnapshotChars || DEFAULT_MAX_SNAPSHOT_CHARS
   const maxDiffChars = config.maxDiffChars || DEFAULT_MAX_DIFF_CHARS
 
+  const reuseFp = Boolean(fingerprint?.available)
   const [branchRes, headRes, statusRes, logRes, diffStatRes, stagedStatRes] = await Promise.all([
     execSafe("git", ["rev-parse", "--abbrev-ref", "HEAD"], { cwd: repoDir, timeoutMs: 10000, maxChars: 200, execImpl, signal }),
-    execSafe("git", ["rev-parse", "--short", "HEAD"], { cwd: repoDir, timeoutMs: 10000, maxChars: 100, execImpl, signal }),
-    execSafe("git", ["status", "--short"], { cwd: repoDir, timeoutMs: 15000, maxChars: 3000, execImpl, signal }),
+    reuseFp
+      ? Promise.resolve({ ok: true, stdout: fingerprint.headSha ? fingerprint.headSha.slice(0, 7) : "" })
+      : execSafe("git", ["rev-parse", "--short", "HEAD"], { cwd: repoDir, timeoutMs: 10000, maxChars: 100, execImpl, signal }),
+    reuseFp
+      ? Promise.resolve({ ok: true, stdout: fingerprint.statusText || "" })
+      : execSafe("git", ["status", "--short"], { cwd: repoDir, timeoutMs: 15000, maxChars: 3000, execImpl, signal }),
     execSafe("git", ["log", "-n", "8", "--oneline"], { cwd: repoDir, timeoutMs: 15000, maxChars: 2000, execImpl, signal }),
     execSafe("git", ["diff", "--stat"], { cwd: repoDir, timeoutMs: 15000, maxChars: 2000, execImpl, signal }),
     execSafe("git", ["diff", "--cached", "--stat"], { cwd: repoDir, timeoutMs: 15000, maxChars: 2000, execImpl, signal }),

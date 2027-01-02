@@ -560,16 +560,13 @@ function readCacheFromDisk(filePath) {
   return null
 }
 
+import { atomicWriteSyncWithRetry } from "./process-utils.mjs"
+
 function writeCacheToDisk(filePath, entry) {
   if (!filePath) return
-  const tmp = `${filePath}.tmp`
   try {
-    fs.mkdirSync(path.dirname(filePath), { recursive: true })
-    fs.writeFileSync(tmp, JSON.stringify(entry), "utf8")
-    fs.renameSync(tmp, filePath)
-  } catch {
-    try { fs.unlinkSync(tmp) } catch {}
-  }
+    atomicWriteSyncWithRetry(fs, path, filePath, JSON.stringify(entry), { encoding: "utf8" })
+  } catch {}
 }
 
 function computeRemainingMargin(summary, effectiveCaps) {
@@ -600,6 +597,7 @@ export function createGeminiQuotaGuard({
   log = () => {},
 } = {}) {
   let memoryCache = null
+  let inFlightFetch = null
 
   function getConfig() {
     return typeof configLoader === "function"
@@ -677,7 +675,12 @@ export function createGeminiQuotaGuard({
 
       let live = null
       try {
-        live = await fetchQuota()
+        if (!inFlightFetch) {
+          inFlightFetch = Promise.resolve()
+            .then(() => fetchQuota())
+            .finally(() => { inFlightFetch = null })
+        }
+        live = await inFlightFetch
       } catch (err) {
         if (cfg.failClosed) {
           throw makeGuardError(`Gemini quota check failed (failClosed=true): ${err?.message ?? err}`, { reason: "quota_fetch_error" })
@@ -688,6 +691,19 @@ export function createGeminiQuotaGuard({
 
       if (!live || live.status !== "ready") {
         const reason = live?.status || "quota_unavailable"
+        if (
+          reason === "busy" &&
+          cached &&
+          cached.summary?.status === "ready" &&
+          !hasAnyCycleResetPassed(cached.summary, nowMs)
+        ) {
+          const busyFallbackEval = evaluateQuotaGuard({ config: cfg, summary: cached.summary, now })
+          const maxStaleMs = Math.max(cfg.safeCacheTtlMs * 2, 10 * 60 * 1000)
+          if (!busyFallbackEval.blocked && nowMs - cached.fetchedAtMs < maxStaleMs) {
+            log("quota-guard info: desktop busy, reusing recent quota cache")
+            return { ...busyFallbackEval, fromCache: true, staleBusyFallback: true }
+          }
+        }
         if (cfg.failClosed) {
           throw makeGuardError(`Gemini quota check unavailable (${reason}, failClosed=true).`, { reason })
         }

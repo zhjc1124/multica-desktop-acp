@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process"
-import { writeFile, readFile, unlink, mkdir } from "node:fs/promises"
+import { writeFile, readFile, unlink, mkdir, readdir } from "node:fs/promises"
 import { existsSync, readFileSync } from "node:fs"
 import readline from "node:readline"
 import path from "node:path"
@@ -663,6 +663,71 @@ export function createGeminiDriver({
     ? (stateDir ? path.resolve(stateDir) : "")
     : resolveBridgeStateDir(bridgeEnv)
   const activeJobs = new Map()
+  const repoChains = new Map()
+
+  async function runSerializedByRepo(repoDir, signal, fn) {
+    const key = path.resolve(repoDir).toLowerCase()
+    const prev = repoChains.get(key) || Promise.resolve()
+    let releaseCurrent
+    const current = new Promise((resolve) => { releaseCurrent = resolve })
+    const tail = prev.then(() => current, () => current)
+    repoChains.set(key, tail)
+    try {
+      if (signal?.aborted) return { stopReason: "cancelled", finalText: "" }
+      if (signal) {
+        await new Promise((resolve, reject) => {
+          const onAbort = () => reject(signal.reason ?? Object.assign(new Error("aborted"), { name: "AbortError" }))
+          signal.addEventListener("abort", onAbort, { once: true })
+          prev.then(
+            () => { signal.removeEventListener("abort", onAbort); resolve() },
+            () => { signal.removeEventListener("abort", onAbort); resolve() },
+          )
+        })
+      } else {
+        await prev
+      }
+      if (signal?.aborted) return { stopReason: "cancelled", finalText: "" }
+      return await fn()
+    } catch (err) {
+      if (signal?.aborted) return { stopReason: "cancelled", finalText: "" }
+      throw err
+    } finally {
+      releaseCurrent()
+      if (repoChains.get(key) === tail) repoChains.delete(key)
+    }
+  }
+
+  async function findGhostJobId({ scopeKey, submitStartedNs }) {
+    if (!resolvedStateDir || !existsSync(resolvedStateDir)) return ""
+    let entries
+    try {
+      entries = await readdir(resolvedStateDir)
+    } catch {
+      return ""
+    }
+    const minQueuedNs = submitStartedNs - 5_000_000_000n
+    let best = null
+    for (const name of entries) {
+      if (!/^(?:pending-)?gd-[0-9a-f]{32}\.json$/.test(name)) continue
+      try {
+        const raw = JSON.parse(await readFile(path.join(resolvedStateDir, name), "utf8"))
+        if (!raw || typeof raw !== "object" || TERMINAL_STATES.has(raw.status)) continue
+        const queuedNs = typeof raw.queued_ns === "number" && Number.isFinite(raw.queued_ns)
+          ? BigInt(Math.trunc(raw.queued_ns))
+          : typeof raw.queued_ns === "string" && /^\d+$/.test(raw.queued_ns)
+            ? BigInt(raw.queued_ns)
+            : 0n
+        if (queuedNs < minQueuedNs) continue
+        if (scopeKey && raw.scope !== scopeKey) continue
+        if (!best || queuedNs > best.queuedNs) {
+          best = { jobId: raw.job_id || name.replace(/^pending-/, "").replace(/\.json$/, ""), queuedNs }
+        }
+      } catch {
+        // skip unreadable or mid-write record
+      }
+    }
+    return best?.jobId || ""
+  }
 
   // A folder-search permission card is never approved. Entries that see a live
   // needs_confirmation job release local tracking first; terminal entries only log.
@@ -725,6 +790,7 @@ export function createGeminiDriver({
     await writeFile(promptFile, effectivePrompt, "utf8")
 
     let state
+    const submitStartedNs = BigInt(Date.now()) * 1_000_000n
     try {
       const args = ["task", "--prompt-file", promptFile]
       if (attachFolder) args.push("--folder", attachFolder)
@@ -733,6 +799,23 @@ export function createGeminiDriver({
       if (session.effort && session.effort !== "auto") args.push("--reasoning-effort", session.effort)
       log(`gemini submit folder=${attachFolder || "(none)"} scope=${scopeKey || "(none)"} taskCwd=${taskCwd || "(none)"} model=${session.model} effort=${session.effort}`)
       state = await callBridge(args, { timeoutMs: submitTimeoutMs })
+    } catch (err) {
+      const msg = String(err?.message ?? err)
+      if (/timed out/i.test(msg)) {
+        const ghostJobId = await findGhostJobId({ scopeKey, submitStartedNs })
+        if (ghostJobId) {
+          log(`gemini submit timeout recovered ghost job=${ghostJobId} aborted=${Boolean(signal?.aborted)}`)
+          if (signal?.aborted) {
+            await callBridge(["stop", ghostJobId], { timeoutMs: 30000 }).catch(() => {})
+            return { stopReason: "cancelled", answer: "" }
+          }
+          state = { job_id: ghostJobId, status: "running" }
+        } else {
+          throw err
+        }
+      } else {
+        throw err
+      }
     } finally {
       await unlink(promptFile).catch(() => {})
     }
@@ -776,9 +859,13 @@ export function createGeminiDriver({
           continue
         }
         pollCount += 1
-        const delay = pollIntervalMs >= 500
+        const baseDelay = pollIntervalMs >= 500
           ? (pollCount <= 5 ? Math.min(pollIntervalMs, 1000) : pollCount <= 20 ? Math.max(pollIntervalMs, 1500) : Math.max(pollIntervalMs, 2500))
           : pollIntervalMs
+        const scale = pollIntervalMs >= 500 && activeJobs.size > 1
+          ? Math.min(2.5, 1 + (activeJobs.size - 1) * 0.5)
+          : 1
+        const delay = Math.round(baseDelay * scale)
         await sleep(delay, signal)
         if (signal?.aborted) continue
         try {
@@ -960,6 +1047,7 @@ export function createGeminiDriver({
         }
       }
 
+      return runSerializedByRepo(repoDir, signal, async () => {
       const beforeFp = await captureRepoFingerprint(repoDir, { execImpl: assistExecImpl, signal })
       // The snapshot describes the state captured in beforeFp. When the ledger
       // says this conversation already received a snapshot of exactly that
@@ -973,7 +1061,7 @@ export function createGeminiDriver({
         ? ""
         : snapshotUnchanged
           ? buildUnchangedSnapshotLine(repoDir, beforeFp)
-          : await collectGitSnapshot(repoDir, { prompt, config: assistCfg, execImpl: assistExecImpl, signal })
+          : await collectGitSnapshot(repoDir, { prompt, config: assistCfg, execImpl: assistExecImpl, signal, fingerprint: beforeFp })
       const verifyTargets = resolveVerifyCommands(repoDir, assistCfg).map((c) => c.name)
       const proxyGuide = assistCfg.commandProxy && assistCfg.maxProxyRounds > 0
         ? buildCommandProxyInstructions({
@@ -1137,6 +1225,7 @@ export function createGeminiDriver({
         ...(lastConversationId ? { conversationId: lastConversationId } : {}),
         ...(turnGitSnapshot ? { gitSnapshot: { repoDir, fingerprint: turnGitSnapshot } } : {}),
       }
+      })
     },
     // peekConversation reads which conversation a scope is currently bound to,
     // without starting or driving anything: the conversation URL, or null when

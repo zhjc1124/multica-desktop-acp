@@ -452,3 +452,82 @@ test("loadGeminiAssistConfig reads geminiAssist section and applies env override
   assert.equal(loaded.maxSelfHealRounds, 1)
   assert.equal(loaded.autoSelfHeal, false)
 })
+
+test("gemini driver recovers ghost job on submit timeout and stops it when aborted", async (t) => {
+  const dir = makeTempDir(t)
+  const stateDir = makeTempDir(t)
+  const ghostId = "gd-0123456789abcdef0123456789abcdef"
+  const calls = []
+  const driver = createGeminiDriver({
+    pollIntervalMs: 5,
+    submitTimeoutMs: 50,
+    workDir: dir,
+    stateDir,
+    assistConfig: { enabled: false },
+    runBridge: async (args) => {
+      calls.push(args)
+      if (args[0] === "task") {
+        fs.writeFileSync(
+          path.join(stateDir, `${ghostId}.json`),
+          JSON.stringify({
+            job_id: ghostId,
+            status: "running",
+            scope: "agent:issue:ghost1",
+            queued_ns: Date.now() * 1_000_000,
+          }),
+        )
+        throw new Error("Gemini bridge command timed out after 50ms.")
+      }
+      if (args[0] === "get" && args[1] === ghostId) {
+        return { job_id: ghostId, status: "completed", answer: "recovered ok" }
+      }
+      if (args[0] === "stop" && args[1] === ghostId) {
+        return { job_id: ghostId, status: "cancelled" }
+      }
+      throw new Error(`unexpected: ${args.join(" ")}`)
+    },
+  })
+  const session = await driver.createSession()
+  const res = await driver.runTurn({
+    sessionId: "s-ghost",
+    session,
+    prompt: "hello",
+    cwd: dir,
+    scopeKey: "agent:issue:ghost1",
+    signal: new AbortController().signal,
+  })
+  assert.equal(res.stopReason, "end_turn")
+  assert.equal(res.finalText, "recovered ok")
+  assert.ok(calls.some((c) => c[0] === "get" && c[1] === ghostId))
+})
+
+test("gemini driver serializes concurrent Assist turns on the same git repo", async (t) => {
+  const repo = makeTempDir(t)
+  initTempGitRepo(repo, { "a.js": "export const x = 1\n" })
+  let active = 0
+  let maxActive = 0
+  const driver = createGeminiDriver({
+    pollIntervalMs: 5,
+    workDir: repo,
+    assistConfig: { enabled: true, preSnapshot: true, postVerify: false, commandProxy: false },
+    runBridge: async (args) => {
+      if (args[0] === "task") {
+        active += 1
+        maxActive = Math.max(maxActive, active)
+        await new Promise((r) => setTimeout(r, 40))
+        active -= 1
+        return { job_id: `gd-${Math.random().toString(16).slice(2, 10)}`, status: "completed", answer: "ok" }
+      }
+      throw new Error(`unexpected: ${args.join(" ")}`)
+    },
+  })
+  const s1 = await driver.createSession()
+  const s2 = await driver.createSession()
+  const [r1, r2] = await Promise.all([
+    driver.runTurn({ sessionId: "s1", session: s1, prompt: "first", cwd: repo, scopeKey: "k1", signal: new AbortController().signal }),
+    driver.runTurn({ sessionId: "s2", session: s2, prompt: "second", cwd: repo, scopeKey: "k2", signal: new AbortController().signal }),
+  ])
+  assert.equal(r1.stopReason, "end_turn")
+  assert.equal(r2.stopReason, "end_turn")
+  assert.equal(maxActive, 1)
+})
