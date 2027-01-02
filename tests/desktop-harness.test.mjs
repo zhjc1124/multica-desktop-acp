@@ -3451,3 +3451,66 @@ test("gemini verify-parallel parses --cancel-mid-turn and evaluates cancel verdi
     "FAIL",
   )
 })
+
+test("issue bridge deliver passes --allow-external-file for external replyDir with legacy CLI fallback", async () => {
+  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "multica-deliver-cwd-"))
+  const externalReplyDir = fs.mkdtempSync(path.join(os.tmpdir(), "multica-deliver-ext-"))
+  const insideReplyDir = path.join(workDir, "replies")
+  const issueId = "01a20000-0000-7000-8000-000000000099"
+  const parentId = "01a20000-0000-7000-8000-0000000000aa"
+  const body = "QA report content"
+
+  try {
+    // 1. External replyDir -> includes --allow-external-file alongside --content-file.
+    const extCalls = []
+    const extBridge = createMulticaIssueBridge({
+      replyDir: externalReplyDir,
+      cliRunner: async (args) => {
+        extCalls.push(args)
+        const file = args[args.indexOf("--content-file") + 1]
+        assert.equal(fs.readFileSync(file, "utf8"), body)
+        return JSON.stringify({ id: "c-ext-1" })
+      },
+    })
+    const extRes = await extBridge.deliver({ issueId, parentCommentId: parentId, answer: body, cwd: workDir, taskId: "t-ext-1" })
+    assert.equal(extRes.id, "c-ext-1")
+    assert.equal(extCalls.length, 1)
+    assert.ok(extCalls[0].includes("--allow-external-file"))
+    assert.ok(extCalls[0].includes("--content-file"))
+
+    // 2. Legacy CLI rejecting --allow-external-file -> retries once without flag and succeeds.
+    const legacyCalls = []
+    const legacyBridge = createMulticaIssueBridge({
+      replyDir: externalReplyDir,
+      cliRunner: async (args) => {
+        legacyCalls.push(args)
+        if (args.includes("--allow-external-file")) {
+          throw new Error("multica CLI failed (1): Error: unknown flag: --allow-external-file")
+        }
+        return JSON.stringify({ id: "c-legacy-1" })
+      },
+    })
+    const legacyRes = await legacyBridge.deliver({ issueId, parentCommentId: parentId, answer: body, cwd: workDir, taskId: "t-legacy-1" })
+    assert.equal(legacyRes.id, "c-legacy-1")
+    assert.equal(legacyCalls.length, 2)
+    assert.ok(legacyCalls[0].includes("--allow-external-file"))
+    assert.ok(!legacyCalls[1].includes("--allow-external-file"))
+
+    // 3. replyDir inside cwd -> omits --allow-external-file.
+    const insideCalls = []
+    const insideBridge = createMulticaIssueBridge({
+      replyDir: insideReplyDir,
+      cliRunner: async (args) => {
+        insideCalls.push(args)
+        return JSON.stringify({ id: "c-in-1" })
+      },
+    })
+    const insideRes = await insideBridge.deliver({ issueId, parentCommentId: parentId, answer: body, cwd: workDir, taskId: "t-in-1" })
+    assert.equal(insideRes.id, "c-in-1")
+    assert.equal(insideCalls.length, 1)
+    assert.ok(!insideCalls[0].includes("--allow-external-file"))
+  } finally {
+    fs.rmSync(workDir, { recursive: true, force: true })
+    fs.rmSync(externalReplyDir, { recursive: true, force: true })
+  }
+})

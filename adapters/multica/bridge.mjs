@@ -2493,28 +2493,63 @@ export function createMulticaIssueBridge({
         }
       }
       const targetDir = cwd && fs.existsSync(cwd) ? cwd : process.cwd()
+      const safeTaskId = String(taskId || "reply").replace(/[^A-Za-z0-9_-]/g, "")
+      const writeDraftToDir = (dir) => {
+        fs.mkdirSync(dir, { recursive: true })
+        const file = path.join(dir, `.multica-reply-${safeTaskId}.md`)
+        fs.writeFileSync(file, body, "utf8")
+        return {
+          dir,
+          file,
+          failedFile: path.join(dir, `.multica-failed-reply-${safeTaskId}.md`),
+        }
+      }
       let replyBaseDir = replyDir || path.join(env.LOCALAPPDATA || os.tmpdir(), "multica-desktop-acp", "replies")
+      let replyFile
+      let failedReplyFile
       try {
-        fs.mkdirSync(replyBaseDir, { recursive: true })
+        ;({ dir: replyBaseDir, file: replyFile, failedFile: failedReplyFile } = writeDraftToDir(replyBaseDir))
       } catch (err) {
         if (!replyDir && (err?.code === "EPERM" || err?.code === "EACCES" || err?.code === "ENOENT")) {
-          replyBaseDir = path.join(os.tmpdir(), "multica-desktop-acp", "replies")
-          fs.mkdirSync(replyBaseDir, { recursive: true })
+          const fallbackDir = path.join(os.tmpdir(), "multica-desktop-acp", "replies")
+          ;({ dir: replyBaseDir, file: replyFile, failedFile: failedReplyFile } = writeDraftToDir(fallbackDir))
         } else {
           throw err
         }
       }
-      const safeTaskId = String(taskId || "reply").replace(/[^A-Za-z0-9_-]/g, "")
-      const replyFile = path.join(replyBaseDir, `.multica-reply-${safeTaskId}.md`)
-      const failedReplyFile = path.join(replyBaseDir, `.multica-failed-reply-${safeTaskId}.md`)
-      const buildArgs = (targetParentId) => {
+      const isWin = process.platform === "win32"
+      const relReply = isWin
+        ? path.win32.relative(path.resolve(targetDir).toLowerCase(), path.resolve(replyFile).toLowerCase())
+        : path.relative(path.resolve(targetDir), path.resolve(replyFile))
+      const needsExternalFileFlag =
+        relReply.startsWith("..") || path.isAbsolute(relReply) || path.win32.isAbsolute(relReply)
+      const buildArgs = (targetParentId, { allowExternalFile = needsExternalFileFlag } = {}) => {
         const idempotencyKey = createHash("sha256")
           .update(`${issueId}\0${targetParentId || ""}\0${body}`, "utf8")
           .digest("hex")
         const args = ["issue", "comment", "add", issueId]
         if (targetParentId) args.push("--parent", targetParentId)
-        args.push("--content-file", replyFile, "--idempotency-key", idempotencyKey, "--output", "json")
+        args.push("--content-file", replyFile)
+        if (allowExternalFile) args.push("--allow-external-file")
+        args.push("--idempotency-key", idempotencyKey, "--output", "json")
         return args
+      }
+      const runDelivery = async (targetParentId) => {
+        try {
+          return await runCli(buildArgs(targetParentId, { allowExternalFile: needsExternalFileFlag }), {
+            cwd: targetDir,
+            ...(signal ? { signal } : {}),
+          })
+        } catch (err) {
+          if (needsExternalFileFlag && /unknown flag:.*--allow-external-file/i.test(String(err?.message ?? err))) {
+            log("issue-bridge warn: multica CLI does not support --allow-external-file, retrying without it")
+            return await runCli(buildArgs(targetParentId, { allowExternalFile: false }), {
+              cwd: targetDir,
+              ...(signal ? { signal } : {}),
+            })
+          }
+          throw err
+        }
       }
       const preserveDraftAndThrow = (cause) => {
         let savedDraftPath = ""
@@ -2538,11 +2573,10 @@ export function createMulticaIssueBridge({
         throw wrapped
       }
 
-      fs.writeFileSync(replyFile, body, "utf8")
       let delivered = false
 
       try {
-        const out = await runCli(buildArgs(parentCommentId), { cwd: targetDir, ...(signal ? { signal } : {}) })
+        const out = await runDelivery(parentCommentId)
         delivered = true
         return safeJsonParse(out) ?? { ok: true }
       } catch (err) {
@@ -2551,7 +2585,7 @@ export function createMulticaIssueBridge({
         if (expectedParentId && expectedParentId.toLowerCase() !== String(parentCommentId || "").toLowerCase()) {
           log(`issue-bridge warn: parent_id conflict (${parentCommentId || "(top-level)"} -> ${expectedParentId}), retrying delivery once`)
           try {
-            const retryOut = await runCli(buildArgs(expectedParentId), { cwd: targetDir, ...(signal ? { signal } : {}) })
+            const retryOut = await runDelivery(expectedParentId)
             delivered = true
             return safeJsonParse(retryOut) ?? { ok: true }
           } catch (retryErr) {
