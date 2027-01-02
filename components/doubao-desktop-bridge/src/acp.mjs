@@ -241,6 +241,15 @@ export function createAcpAgent({
   }
 
   // cancel 中止该会话正在跑和排队中的全部 turn；其他会话不受影响。
+  const MAX_SESSIONS = 200
+  const evictIdleSessions = () => {
+    if (sessions.size <= MAX_SESSIONS) return
+    for (const [sid, s] of sessions) {
+      if (sessions.size <= MAX_SESSIONS) break
+      if (s.turns.size === 0) sessions.delete(sid)
+    }
+  }
+
   const cancel = (sessionId) => {
     const session = sessions.get(sessionId)
     if (!session) return false
@@ -261,6 +270,7 @@ export function createAcpAgent({
     }
     if (m === "authenticate") return result(msg.id, {})
     if (m === "session/new") {
+      evictIdleSessions()
       const sessionId = "sess_" + Math.random().toString(36).slice(2, 12)
       const session = {
         id: sessionId,
@@ -355,7 +365,19 @@ export function createAcpAgent({
       cancel(msg.params?.sessionId)
       return
     }
-    if (m === "session/load") return result(msg.id, {})
+    if (m === "session/close") {
+      const sid = msg.params?.sessionId
+      if (sid && sessions.has(sid)) {
+        cancel(sid)
+        sessions.delete(sid)
+      }
+      if (msg.id !== undefined) return result(msg.id, {})
+      return
+    }
+    if (m === "session/load") {
+      evictIdleSessions()
+      return result(msg.id, {})
+    }
     if (msg.id !== undefined) fail(msg.id, -32601, "method not found: " + m)
   }
 

@@ -8,11 +8,20 @@
 // debugging port is one this driver picked and saved beside the profile,
 // so a later request finds the same running app instead of starting
 // another.
-import { execFileSync, spawn as nodeSpawn } from "node:child_process"
+import { execFile, execFileSync, spawn as nodeSpawn } from "node:child_process"
 import fs from "node:fs"
 import net from "node:net"
 import os from "node:os"
 import path from "node:path"
+import { writeFileAtomicSync } from "./lock.mjs"
+
+const execFileAsync = (cmd, args, opts) =>
+  new Promise((resolve, reject) => {
+    execFile(cmd, args, opts, (err, stdout, stderr) => {
+      if (err) return reject(err)
+      resolve(stdout ?? "")
+    })
+  })
 
 // sleep waits ms, or rejects at once when signal is (or becomes) aborted.
 const sleep = (ms, signal) =>
@@ -71,6 +80,26 @@ export function copies(binary, platform = process.platform, run = execFileSync) 
   let out = ""
   try {
     out = run("ps", ["-axww", "-o", "command="], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] })
+  } catch {
+    return []
+  }
+  return String(out).split("\n").map((l) => l.trim()).filter((l) => l === binary || l.startsWith(binary + " "))
+}
+
+export async function copiesAsync(binary, platform = process.platform, run = execFileAsync) {
+  if (platform === "win32") {
+    const exe = path.win32.basename(binary).replace(/'/g, "''")
+    let out = ""
+    try {
+      out = await run("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", `[Console]::OutputEncoding = [Text.Encoding]::UTF8; Get-CimInstance Win32_Process -Filter "Name='${exe}'" -ErrorAction SilentlyContinue | ForEach-Object { $_.CommandLine }`], { encoding: "utf8", timeout: 15000, windowsHide: true })
+    } catch {
+      return []
+    }
+    return String(out).split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.includes("--type="))
+  }
+  let out = ""
+  try {
+    out = await run("ps", ["-axww", "-o", "command="], { encoding: "utf8" })
   } catch {
     return []
   }
@@ -275,6 +304,60 @@ export function launchDetachedWin32(command, argv, { desktopName = "", run = exe
   return { method: "spawn", warning: "breakaway_fallback:spawn" }
 }
 
+export async function launchDetachedWin32Async(command, argv, { desktopName = "", run = execFileAsync, fsImpl = fs, tmp = os.tmpdir, stamp = () => `${Date.now()}-${Math.random().toString(36).slice(2, 8)}` } = {}) {
+  const helper = process.env.DOUBAO_ACP_DESKTOP_HELPER || ""
+  if (desktopName && helper) {
+    const python = process.env.DOUBAO_ACP_PYTHON || "py.exe"
+    const pythonBase = path.win32.basename(python).toLowerCase()
+    const pyArgs = (pythonBase === "py" || pythonBase === "py.exe")
+      ? ["-3", helper, "--desktop", desktopName, "--command-json", JSON.stringify([command, ...argv])]
+      : [helper, "--desktop", desktopName, "--command-json", JSON.stringify([command, ...argv])]
+    try {
+      const output = await run(python, pyArgs, {
+        encoding: "utf8", timeout: 25000, windowsHide: true,
+      })
+      const result = JSON.parse(String(output).trim().split(/\r?\n/).at(-1))
+      const validMethod = result.launch_method === "breakaway" || result.launch_method === "breakaway_parent" || result.launch_method === "isolated_no_breakaway"
+      if (!Number.isInteger(result.pid) || result.desktop !== desktopName || result.input_desktop === desktopName || !validMethod) {
+        return { method: "failed", error: "Desktop helper returned an invalid launch result." }
+      }
+      if (result.exited_early) {
+        return { method: "failed", error: `Isolated process exited early (code ${result.exit_code}); refusing the default desktop.` }
+      }
+      return { method: result.launch_method, pid: result.pid, desktop: result.desktop, inputDesktop: result.input_desktop }
+    } catch (error) {
+      return { method: "failed", error: `Isolated desktop helper failed (${error?.message ?? error}); refusing the default desktop.` }
+    }
+  }
+  if (desktopName) return { method: "failed", error: "DOUBAO_ACP_DESKTOP_HELPER is required; refusing the default desktop." }
+  const id = `doubao-launch-${stamp()}`
+  const file = path.join(tmp(), `${id}.ps1`)
+  const outFile = path.join(tmp(), `${id}.out`)
+  const script = win32LaunchScript(command, argv, outFile)
+  let out = ""
+  try {
+    fsImpl.writeFileSync(file, script, "utf8")
+    await run("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", file, outFile], {
+      timeout: 20000, windowsHide: true,
+    })
+    out = String(fsImpl.readFileSync(outFile, "utf8") ?? "")
+  } catch (error) {
+    return desktopName
+      ? { method: "failed", error: `Isolated desktop launcher failed (${error?.message ?? error}); refusing the default desktop.` }
+      : { method: "spawn", warning: "breakaway_fallback:spawn" }
+  } finally {
+    for (const f of [file, outFile]) { try { fsImpl.unlinkSync(f) } catch {} }
+  }
+  const breakaway = /^OK=(\d+)$/m.exec(out)
+  if (breakaway) return { method: "breakaway", pid: Number(breakaway[1]) }
+  const shell = /^SHELL_OK=(\d+)$/m.exec(out)
+  if (shell) return { method: "shell", pid: Number(shell[1]), warning: "breakaway_fallback:shell" }
+  const isolatedFailure = /^ISOLATED_LAUNCH_FAILED=(.+)$/m.exec(out)
+  if (isolatedFailure) return { method: "failed", error: isolatedFailure[1] }
+  if (desktopName) return { method: "failed", error: "Isolated desktop launch failed; refusing the default desktop." }
+  return { method: "spawn", warning: "breakaway_fallback:spawn" }
+}
+
 // App starts and finds one Chromium-based desktop app run from its own
 // profile.
 //   binary   the executable
@@ -286,10 +369,11 @@ export function launchDetachedWin32(command, argv, { desktopName = "", run = exe
 //            that isn't on this profile keeps a single-instance app (as
 //            Doubao is) from starting a second copy at all
 export class App {
-  constructor({ binary, dataDir, owns, args = [], spawn = nodeSpawn, fetchImpl = fetch, others, platform = process.platform, launchWin32 = launchDetachedWin32 }) {
-    Object.assign(this, { binary, dataDir, owns, args, spawn, fetchImpl, platform, launchWin32 })
+  constructor({ binary, dataDir, owns, args = [], spawn = nodeSpawn, fetchImpl = fetch, others, platform = process.platform, launchWin32 }) {
+    Object.assign(this, { binary, dataDir, owns, args, spawn, fetchImpl, platform })
+    this.launchWin32 = launchWin32 ?? launchDetachedWin32Async
     this.desktopName = process.env.DOUBAO_ACP_DESKTOP || ""
-    this.others = others ?? (() => copies(binary, platform))
+    this.others = others ?? (() => copiesAsync(binary, platform))
     this.profile = path.join(dataDir, "profile")
     this.portFile = path.join(dataDir, "port")
     this.launchedFile = path.join(dataDir, "launched")
@@ -373,7 +457,7 @@ export class App {
       const list = await targets(port, this.fetchImpl)
       if (list && this.owns(list)) {
         if (typeof onReady === "function") onReady()
-        fs.writeFileSync(this.portFile, String(port))
+        writeFileAtomicSync(this.portFile, String(port))
         return port
       }
     }
@@ -425,19 +509,30 @@ export class App {
   }
 
   async start({ timeout = 45000, signal } = {}) {
+    signal?.throwIfAborted()
     const up = await this.running()
     if (up) {
       if (this.staleCopy(up)) throw this.staleError()
       return up
     }
-    if (this._startInFlight) return this._startInFlight
-    const task = this._startSerialized({ timeout, signal })
-    this._startInFlight = task
-    try {
-      return await task
-    } finally {
-      if (this._startInFlight === task) this._startInFlight = null
+    if (!this._startInFlight) {
+      const task = this._startSerialized({ timeout })
+      this._startInFlight = task
+      task.finally(() => {
+        if (this._startInFlight === task) this._startInFlight = null
+      }).catch(() => {})
     }
+    const shared = this._startInFlight
+    if (!signal) return shared
+    return await new Promise((resolve, reject) => {
+      const onAbort = () => reject(signal.reason ?? Object.assign(Error("aborted"), { name: "AbortError" }))
+      if (signal.aborted) return onAbort()
+      signal.addEventListener("abort", onAbort, { once: true })
+      shared.then(
+        (val) => { signal.removeEventListener("abort", onAbort); resolve(val) },
+        (err) => { signal.removeEventListener("abort", onAbort); reject(err) },
+      )
+    })
   }
 
   async _startSerialized({ timeout = 45000, signal } = {}) {
@@ -460,7 +555,7 @@ export class App {
       }
       if (!fs.existsSync(this.binary)) throw Object.assign(Error(`${this.binary} is not installed`), { code: "app_missing" })
       const mine = `--user-data-dir=${this.profile}`
-      const others = this.others()
+      const others = await this.others()
       const own = others.map(portIn).find((n, i) => n && others[i].includes(mine))
       if (own) {
         this.assertDesktop(own)
@@ -482,7 +577,7 @@ export class App {
       const mark = () => {
         // the copy is started the way launch() says, whether or not it comes
         // up: a later start may reuse it, and the port says which copy it is
-        try { fs.writeFileSync(this.launchedFile, `${this.desktopName ? `desktop=${this.desktopName} ` : ""}${bundle ? "open" : "spawn"} ${port}`) } catch {}
+        try { writeFileAtomicSync(this.launchedFile, `${this.desktopName ? `desktop=${this.desktopName} ` : ""}${bundle ? "open" : "spawn"} ${port}`) } catch {}
       }
       // On Windows the app must leave the caller's job object: a job with
       // KILL_ON_JOB_CLOSE would otherwise kill the window the moment this turn
@@ -575,35 +670,64 @@ export async function browserCall(port, method, params = {}, { fetchImpl = fetch
 
 // Page is one CDP session on a page target.
 export class Page {
-  static async open(port, pick, { fetchImpl = fetch, WebSocketImpl = globalThis.WebSocket } = {}) {
+  static async open(port, pick, { fetchImpl = fetch, WebSocketImpl = globalThis.WebSocket, timeoutMs = 15000, signal } = {}) {
     const list = (await targets(port, fetchImpl)) ?? []
     const t = list.find((x) => x.type === "page" && pick(x))
     if (!t?.webSocketDebuggerUrl) return null
-    const page = new Page(t, WebSocketImpl)
+    const page = new Page(t, WebSocketImpl, { timeoutMs, signal })
     await page.ready
     return page
   }
 
   // openById opens the page whose target id is exactly targetId, or null
   // when no such page answers on port.
-  static async openById(port, targetId, { fetchImpl = fetch, WebSocketImpl = globalThis.WebSocket } = {}) {
+  static async openById(port, targetId, { fetchImpl = fetch, WebSocketImpl = globalThis.WebSocket, timeoutMs = 15000, signal } = {}) {
     const list = (await targets(port, fetchImpl)) ?? []
     const t = list.find((x) => x.id === targetId && x.webSocketDebuggerUrl)
     if (!t) return null
-    const page = new Page(t, WebSocketImpl)
+    const page = new Page(t, WebSocketImpl, { timeoutMs, signal })
     await page.ready
     return page
   }
 
-  constructor(target, WebSocketImpl) {
+  constructor(target, WebSocketImpl, { timeoutMs = 15000, signal } = {}) {
     this.target = target
     this.id = 0
     this.pending = new Map()
     this.closed = false
     this.ws = new WebSocketImpl(target.webSocketDebuggerUrl)
+    let readySettled = false
+    let readyReject = null
     this.ready = new Promise((resolve, reject) => {
-      this.ws.onopen = () => resolve()
-      this.ws.onerror = (e) => reject(Error("DevTools connection failed: " + (e?.message ?? "error")))
+      let timer = null
+      const finish = (fn, value) => {
+        if (readySettled) return
+        readySettled = true
+        if (timer) clearTimeout(timer)
+        signal?.removeEventListener?.("abort", onAbort)
+        fn(value)
+      }
+      const onAbort = () => {
+        this.closed = true
+        try { this.ws.close() } catch {}
+        finish(reject, signal.reason ?? Object.assign(Error("aborted"), { name: "AbortError" }))
+      }
+      readyReject = (err) => finish(reject, err)
+      if (timeoutMs > 0) {
+        timer = setTimeout(() => {
+          this.closed = true
+          try { this.ws.close() } catch {}
+          finish(reject, Object.assign(Error(`DevTools connection timed out (> ${Math.round(timeoutMs / 1000)}s)`), { code: "cdp_timeout" }))
+        }, timeoutMs)
+        timer.unref?.()
+      }
+      if (signal?.aborted) {
+        onAbort()
+        return
+      }
+      signal?.addEventListener?.("abort", onAbort, { once: true })
+      this.ws.onopen = () => finish(resolve)
+      this.ws.onerror = (e) => finish(reject, Error("DevTools connection failed: " + (e?.message ?? "error")))
     })
     this.ws.onmessage = (m) => {
       let d
@@ -617,6 +741,7 @@ export class Page {
     }
     this.ws.onclose = () => {
       this.closed = true
+      if (!readySettled) readyReject?.(Error("DevTools connection closed before open"))
       for (const p of this.pending.values()) {
         clearTimeout(p.timer)
         p.reject(Error("DevTools connection closed"))
@@ -637,7 +762,13 @@ export class Page {
       }, timeoutMs)
       timer.unref?.()
       this.pending.set(id, { resolve, reject, method, timer })
-      this.ws.send(JSON.stringify({ id, method, params }))
+      try {
+        this.ws.send(JSON.stringify({ id, method, params }))
+      } catch (err) {
+        this.pending.delete(id)
+        clearTimeout(timer)
+        reject(err)
+      }
     })
   }
 

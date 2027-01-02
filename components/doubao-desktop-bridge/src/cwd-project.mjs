@@ -1,7 +1,12 @@
 // cwdToProject: given a desired working directory, find an existing Doubao
 // project bound to it (or with the same folder name) by reading the
 // conversation snapshot IndexedDB. Returns {name, path} or null.
+import { Page } from "./cdp.mjs"
+import { isChat } from "./chat-url.mjs"
+
 const isWin = process.platform === "win32"
+const PROJECT_CACHE_TTL_MS = 60 * 1000
+const projectRowsCache = new Map()
 
 // norm makes a path comparable: absolute-ish, one separator kind, and on
 // Windows (whose paths are case-insensitive) lowercased. On POSIX the case
@@ -52,10 +57,32 @@ function parseAtp(atp) {
   return { folderName, path }
 }
 
-export async function listProjectPaths(db, { signal } = {}) {
-  const page = await db.connect(signal)
+export async function listProjectPaths(db, { signal, cacheTtlMs = PROJECT_CACHE_TTL_MS } = {}) {
+  const cacheKey = db?.app?.dataDir || ""
+  if (cacheKey && cacheTtlMs > 0) {
+    const hit = projectRowsCache.get(cacheKey)
+    if (hit && Date.now() - hit.at < cacheTtlMs) return hit.rows
+  }
+  let page = null
+  let ownsPage = false
+  if (db?.app?.start) {
+    const port = await db.app.start({ signal })
+    const open = typeof db.openPage === "function" ? db.openPage.bind(db) : Page.open
+    page = await open(port, (t) => isChat(t.url))
+    ownsPage = true
+  } else {
+    page = await db.connect(signal)
+    ownsPage = page !== db.page
+  }
+  if (!page) return []
   let rows = []
-  try { rows = (await page.eval(FIND_PARAMS)) || [] } finally { try { page.close() } catch {} }
+  try {
+    rows = (await page.eval(FIND_PARAMS)) || []
+  } finally {
+    if (ownsPage) {
+      try { page.close?.() } catch {}
+    }
+  }
   // 每个项目可能有多条历史记录（含聊天草稿的垃圾路径）。优先选
   // folder_name===项目名 且路径不是豆包聊天暂存目录的那条。
   const isJunk = (p) => /(\.doubao[\/\\]|DoubaoWork[\/\\]chats)/i.test(String(p || ""))
@@ -80,7 +107,14 @@ export async function listProjectPaths(db, { signal } = {}) {
       list[0]
     out.push(best)
   }
+  if (cacheKey && cacheTtlMs > 0) {
+    projectRowsCache.set(cacheKey, { at: Date.now(), rows: out })
+  }
   return out
+}
+
+export function clearProjectPathsCache() {
+  projectRowsCache.clear()
 }
 
 // matchProject picks the project for a working directory, matching order:

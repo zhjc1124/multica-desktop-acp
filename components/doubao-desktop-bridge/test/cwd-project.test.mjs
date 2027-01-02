@@ -55,3 +55,17 @@ for (const [label, rows, expected] of [
     assert.deepEqual(await cwdToProject(db, cwd), expected)
   })
 }
+
+test("listProjectPaths does not close shared db.page", async () => {
+  let closed = false
+  const sharedPage = {
+    async eval() { return [] },
+    close() { closed = true },
+  }
+  const db = {
+    page: sharedPage,
+    connect: async () => sharedPage,
+  }
+  assert.equal(await cwdToProject(db, cwd), null)
+  assert.equal(closed, false)
+})

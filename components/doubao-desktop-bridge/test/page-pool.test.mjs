@@ -232,3 +232,47 @@ test("excludeTargetIds skips an excluded idle tab and opens a fresh page", async
   assert.equal(browser.pages.size, 2)
   await h.release()
 })
+
+test("openByIdImpl rejection releases lease and held slot instead of bricking the page", async (t) => {
+  const browser = fakeBrowser()
+  const primary = browser.add()
+  let failOnce = true
+  const flakyOpen = async (port, id) => {
+    if (failOnce) {
+      failOnce = false
+      throw new Error("WebSocket upgrade rejected")
+    }
+    return { id, close() {} }
+  }
+  const { pool } = fixture(t, { maxConcurrency: 1, openByIdImpl: flakyOpen }, browser)
+  const h = await pool.acquire({ port: 1, workKey: "w-retry", primaryOnly: true, timeoutMs: 1000 })
+  assert.equal(h.lease.targetId, primary)
+  await h.release()
+  assert.equal(pool.stats().busy, 0)
+})
+
+test("reconcile clears stale workKey when an idle page navigated to another conversation", async (t) => {
+  const browser = fakeBrowser()
+  const primary = browser.add("chrome://doubaowork-chat/chat/111")
+  const { pool } = fixture(t, { maxConcurrency: 1 }, browser)
+  const h = await pool.acquire({ port: 1, workKey: "work-111", primaryOnly: true })
+  await h.release({ conversationId: "111" })
+  browser.pages.set(primary, { id: primary, url: "chrome://doubaowork-chat/chat/999" })
+  const view = await pool.inspect(1)
+  const lease = view.leases.find((l) => l.targetId === primary)
+  assert.equal(lease.conversationId, "999")
+  assert.equal(lease.workKey, "")
+})
+
+test("busyCooldownMs steers subsequent picks away from the cooled-down tab when another exists", async (t) => {
+  const browser = fakeBrowser()
+  const p1 = browser.add()
+  const p2 = browser.add()
+  const { pool } = fixture(t, { maxConcurrency: 2 }, browser)
+  const h1 = await pool.acquire({ port: 1, workKey: "a" })
+  await h1.release({ busyCooldownMs: 60000 })
+  const h2 = await pool.acquire({ port: 1, workKey: "b" })
+  assert.notEqual(h2.lease.targetId, h1.lease.targetId)
+  assert.ok([p1, p2].includes(h2.lease.targetId))
+  await h2.release()
+})

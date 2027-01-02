@@ -16,7 +16,7 @@ import path from "node:path"
 import { execFileSync } from "node:child_process"
 import { createHash, randomUUID } from "node:crypto"
 import { App, Page, sleep } from "./cdp.mjs"
-import { makeLock, makeWorkLock } from "./lock.mjs"
+import { makeLock, makeWorkLock, writeFileAtomicSync } from "./lock.mjs"
 import { scheduleHideWindow } from "./hidewin.mjs"
 import { createPagePool, workKeyOf } from "./page-pool.mjs"
 import { parseChannel } from "./channel.mjs"
@@ -178,8 +178,17 @@ export function workConversation(db, scope, { onResumeMissing = "fail", resumeTi
       if (conversationIdOf(current.url) === targetId) {
         steps.push("已在目标对话")
       } else {
-        const active = await page.eval(READ).catch(() => null)
-        if (active?.busy) throw unavailable(`当前对话仍在运行（conversationId=${conversationIdOf(current.url) || targetId}），未打断并切换`)
+        const active = await page.eval(READ, { timeoutMs: 3000 }).catch(() => null)
+        if (active?.busy) {
+          let stillBusy = true
+          const busyUntil = Date.now() + 1500
+          while (Date.now() < busyUntil) {
+            await sleep(200, signal)
+            const recheck = await page.eval(READ, { timeoutMs: 3000 }).catch(() => null)
+            if (!recheck?.busy) { stillBusy = false; break }
+          }
+          if (stillBusy) throw unavailable(`当前对话仍在运行（conversationId=${conversationIdOf(current.url) || targetId}），未打断并切换`)
+        }
         steps.push("当前无运行中任务")
         let opened = ""
         try { opened = await page.eval(OPEN_CONVERSATION(targetId)) } catch { opened = "侧栏脚本不可用" }
@@ -201,10 +210,7 @@ export function workConversation(db, scope, { onResumeMissing = "fail", resumeTi
       const id = conversationIdOf(url)
       if (!id) throw new DoubaoError("无法识别已完成的工单对话。", "doubao_resume_unavailable")
       const data = JSON.stringify({ v: 2, conversationId: id, url, updatedAt: Date.now() })
-      fs.mkdirSync(directory, { recursive: true, mode: 0o700 })
-      const tmp = file + ".tmp"
-      fs.writeFileSync(tmp, data, { mode: 0o600 })
-      fs.renameSync(tmp, file)
+      writeFileAtomicSync(file, data, { mode: 0o600 })
     },
   }
 }
@@ -846,8 +852,15 @@ export const READ_AUTH = js(`${PERMIT_DOM}
 export const PERMIT = (label) => js(`${PERMIT_DOM}
   const label = ${JSON.stringify(label)};
   const requested = Object.keys(labels).find((permit) => labels[permit] === label);
+  const modes = ${JSON.stringify({ ask: "ask_always", auto: "ask_risky", full: "always_allow" })};
+  const readStoredPermit = () => {
+    try {
+      const storedMode = JSON.parse(localStorage.getItem("doubao-authorization-mode") || "null")?.mode;
+      return Object.keys(modes).find((permit) => modes[permit] === storedMode) || "unknown";
+    } catch { return "unknown"; }
+  };
   let dialogConfirmed = false;
-  const result = (error = "") => ({ ok: !error, error, dialogConfirmed });
+  const result = (error = "", uiPermit = "unknown") => ({ ok: !error, error, dialogConfirmed, uiPermit: error ? uiPermit : (uiPermit !== "unknown" ? uiPermit : requested), storedPermit: readStoredPermit() });
   if (!requested) return result("invalid_permission_label");
   const dialogs = "[role=dialog],[role=alertdialog]";
   const confirmDialogIfAny = (existing) => {
@@ -860,7 +873,7 @@ export const PERMIT = (label) => js(`${PERMIT_DOM}
   const button = trigger();
   if (button) {
     if (!enabled(button)) return result("no_permission_button");
-    if (active(button) === requested) return result();
+    if (active(button) === requested) return result("", requested);
     const existing = new Set($$(dialogs).filter(visible));
     press(button);
     for (let step = 0; step < 20; step++) {
@@ -872,9 +885,10 @@ export const PERMIT = (label) => js(`${PERMIT_DOM}
         await wait(100);
         confirmDialogIfAny(existing);
         const current = trigger();
-        if (current && active(current) === requested) return result();
+        if (current && active(current) === requested) return result("", requested);
       }
-      return result("permission_not_applied");
+      const fallbackBtn = trigger();
+      return result("permission_not_applied", fallbackBtn ? active(fallbackBtn) : "unknown");
     }
     return result("no_permission_menu_item");
   }
@@ -884,9 +898,10 @@ export const PERMIT = (label) => js(`${PERMIT_DOM}
     await closeMenus();
     return result("no_permission_button");
   }
-  if (permitFromText(sub.innerText || sub.textContent || "") === requested) {
+  const initialUi = permitFromText(sub.innerText || sub.textContent || "");
+  if (initialUi === requested) {
     await closeMenus();
-    return result();
+    return result("", initialUi);
   }
   const list = await openHostedSubmenu(sub);
   const searchRoots = list ? [list, document] : [document];
@@ -900,7 +915,7 @@ export const PERMIT = (label) => js(`${PERMIT_DOM}
   }
   if (!item) {
     await closeMenus();
-    return result("no_permission_menu_item");
+    return result("no_permission_menu_item", initialUi);
   }
   press(item);
   for (let check = 0; check < 20; check++) {
@@ -909,16 +924,16 @@ export const PERMIT = (label) => js(`${PERMIT_DOM}
     const current = hostedTrigger();
     if (current && permitFromText(current.innerText || current.textContent || "") === requested) {
       await closeMenus();
-      return result();
+      return result("", requested);
     }
     const openDialog = $$(dialogs).some((el) => !existing.has(el) && visible(el) && /全部允许|始终允许/.test(el.innerText || ""));
     if (!current && !openDialog && (dialogConfirmed || check >= 4)) break;
   }
   await closeMenus();
   const verify = await openHostedMenu();
-  const ok = !!(verify && permitFromText(verify.innerText || verify.textContent || "") === requested);
+  const verifiedUi = verify ? permitFromText(verify.innerText || verify.textContent || "") : "unknown";
   await closeMenus();
-  return ok ? result() : result("permission_not_applied");
+  return verifiedUi === requested ? result("", verifiedUi) : result("permission_not_applied", verifiedUi);
 `)
 
 const CONFIRM_DOM = `
@@ -1675,15 +1690,16 @@ export async function listRows(page, { signal, attempts = 2, gapMs = 500 } = {})
 // 自动, and neither a disk cache nor the built-in table may make it look
 // selectable. A model the client doesn't have is doubao_model, never a
 // silent fallback.
-export async function resolveModel(db, model, { signal, inTask = false } = {}) {
+export async function resolveModel(db, model, { signal, inTask = false, page = null } = {}) {
   const wanted = String(model ?? "").trim()
   const keys = () => Object.keys(db.modelList()).join("、")
   const missing = () => new DoubaoError(`豆包的模型表里没有「${wanted}」（已刷新菜单仍没有）。可用模型：` + keys(), "doubao_model")
+  const discoverOpts = page ? { signal, inTask, page } : { signal, inTask }
   if (!wanted) {
     const pick = () => lookup(db.modelList(), "glm-5.4") ?? lookup(db.modelList(), "auto")
     let m = pick()
     if (!m) {
-      try { await db.discover({ signal, inTask }) } catch {}
+      try { await db.discover(discoverOpts) } catch {}
       m = pick()
     }
     if (!m) throw new DoubaoError("豆包的模型表里没有默认模型「glm-5.4」或「自动」（已刷新菜单仍没有）。可用模型：" + keys(), "doubao_model")
@@ -1692,14 +1708,14 @@ export async function resolveModel(db, model, { signal, inTask = false } = {}) {
   if (/^(auto|自动)$/i.test(wanted)) {
     // 显式 auto 的查表键统一成表里的键：`AUTO` / `自动` / `auto` 指同一个
     // 条目，否则大小写不同的写法会在同一张已实读表里判成「没有」。
-    if (!db.liveVerified) await db.discover({ signal, inTask })
+    if (!db.liveVerified) await db.discover(discoverOpts)
     const m = lookup(db.modelList(), "auto")
     if (!m) throw missing()
     return m
   }
   let m = lookup(db.modelList(), wanted)
   if (!m) {
-    try { await db.discover({ signal, inTask }) } catch {}
+    try { await db.discover(discoverOpts) } catch {}
     m = lookup(db.modelList(), wanted)
   }
   if (!m) throw missing()
@@ -1938,7 +1954,8 @@ export class Doubao {
     const port = await this.app.start({ signal })
     scheduleHideWindow(this.app?.binary)
     this.pool ??= createPagePool(this.app.dataDir, { maxConcurrency: this.concurrency, log: this.log })
-    return this.pool.acquire({ port, workKey: workScope ? workKeyOf(workScope) : "", primaryOnly: primaryOnly || !workScope, signal, timeoutMs, excludeTargetIds })
+    const conversationId = workScope ? (readWorkConversationId(this, workScope)?.conversationId || "") : ""
+    return this.pool.acquire({ port, workKey: workScope ? workKeyOf(workScope) : "", conversationId, primaryOnly: primaryOnly || !workScope, signal, timeoutMs, excludeTargetIds })
   }
 
   // modelList is what the plugin offers: the list read last time, or the
@@ -1980,10 +1997,7 @@ export class Doubao {
     this.tableAt = Date.now()
     if (!this.cacheFile) return
     try {
-      fs.mkdirSync(path.dirname(this.cacheFile), { recursive: true })
-      const tmp = this.cacheFile + ".tmp"
-      fs.writeFileSync(tmp, JSON.stringify({ v: CACHE, at: this.tableAt, models: table }, null, 1))
-      fs.renameSync(tmp, this.cacheFile)
+      writeFileAtomicSync(this.cacheFile, JSON.stringify({ v: CACHE, at: this.tableAt, models: table }, null, 1))
     } catch {}
   }
 
@@ -1997,8 +2011,8 @@ export class Doubao {
   // if it had been read. Nothing is sent, so no task runs. inTask says the
   // page is on a new work task already (ask), so its menu is read too, for the
   // multiple each model costs, which only the menu shows.
-  async discover({ signal, inTask = false, launch = true } = {}) {
-    const page = await this.connect(signal, { launch })
+  async discover({ signal, inTask = false, launch = true, page: providedPage = null } = {}) {
+    const page = providedPage ?? await this.connect(signal, { launch })
     const old = this.modelList()
     await this.ownQuery(page, { signal })
     let rows = null
@@ -2214,20 +2228,46 @@ export class Doubao {
   // model's own default.
   async #ask(prompt, { model = "", effort = "", permit = "", signal, onUpdate = () => {}, images = false, workScope, onResumeMissing, sendTimeout = this.sendTimeout }) {
     signal?.throwIfAborted()
-    const borrowed = await this.borrow(signal, { workScope })
-    const page = borrowed.page
-    const conversation = workConversation(this, workScope, {
-      onResumeMissing,
-      resumeTimeoutMs: Math.min(20000, Math.max(1000, (sendTimeout ?? 15000) * 2)),
-    })
-    try {
-      const s = await waitPageReady(page, { signal })
-      if (!s.signedIn) throw new DoubaoError("豆包没有登录。请在 magpie 里重新登录豆包工作。", "doubao_signed_out", { signIn: "expired" })
-      if (!s.input) throw new DoubaoError("豆包的输入框还没有加载出来（页面尚未就绪）。", "doubao_ui")
-      return await this.#askOn(page, { borrowed, model, effort, permit, signal, onUpdate, images, conversation, prompt, sendTimeout })
-    } finally {
-      // the conversation the page shows matters to the pool's warm pick only
-      await borrowed.release({ conversationId: borrowed.lease ? conversationIdOf((await page.eval(STATE).catch(() => null))?.url) : "" })
+    const excludeTargetIds = new Set()
+    const maxRetries = this.parallel ? Math.max(1, (this.concurrency || 2) - 1) : 0
+    for (let attempt = 0; ; attempt++) {
+      const borrowed = await this.borrow(signal, {
+        workScope,
+        ...(excludeTargetIds.size ? { excludeTargetIds, timeoutMs: 15000 } : {}),
+      })
+      const page = borrowed.page
+      const conversation = workConversation(this, workScope, {
+        onResumeMissing,
+        resumeTimeoutMs: Math.min(20000, Math.max(1000, (sendTimeout ?? 15000) * 2)),
+      })
+      let skippedBusy = false
+      try {
+        const s = await waitPageReady(page, { signal })
+        if (!s.signedIn) throw new DoubaoError("豆包没有登录。请在 magpie 里重新登录豆包工作。", "doubao_signed_out", { signIn: "expired" })
+        if (!s.input) throw new DoubaoError("豆包的输入框还没有加载出来（页面尚未就绪）。", "doubao_ui")
+        return await this.#askOn(page, { borrowed, model, effort, permit, signal, onUpdate, images, conversation, prompt, sendTimeout })
+      } catch (err) {
+        const canRetry = attempt < maxRetries
+          && err instanceof DoubaoError
+          && err.code === "doubao_resume_unavailable"
+          && String(err.message || "").startsWith("当前对话仍在运行")
+          && !!borrowed.lease?.targetId
+        if (canRetry) {
+          excludeTargetIds.add(borrowed.lease.targetId)
+          skippedBusy = true
+          this.log?.(`cloud resume busy tab skipped: target=${borrowed.lease.targetId} attempt=${attempt + 1}/${maxRetries}`)
+        } else {
+          throw err
+        }
+      } finally {
+        // the conversation the page shows matters to the pool's warm pick only
+        const lastUrl = borrowed.lease ? (await page.eval(STATE, { timeoutMs: 3000 }).catch(() => null))?.url : ""
+        await borrowed.release({
+          conversationId: conversationIdOf(lastUrl),
+          ...(skippedBusy ? { busyCooldownMs: 5000 } : {}),
+        })
+      }
+      if (!skippedBusy) break
     }
   }
 
@@ -2250,18 +2290,19 @@ export class Doubao {
       // refresh the list while here when it has not been read for a while
       // (only on the page this process owns: a pooled page may be the one
       // window another turn is driving)
-      if (!borrowed.lease && this.cacheFile && this.stale()) { try { await this.discover({ signal, inTask: true }) } catch {} }
+      if (!borrowed.lease && this.cacheFile && this.stale()) { try { await this.discover({ signal, inTask: true, page }) } catch {} }
       // 模型表里没有所请求的模型时刷新一次菜单；仍没有则报错，不静默降级到
       // 「自动」。未指定模型时按默认解析（glm-5.4 → 自动）；显式 auto 必须由
       // 本进程实读确认——147.0.7727.149 的列表里没有「自动」。
-      const m = await resolveModel(this, model, { signal, inTask: true })
+      const m = await resolveModel(this, model, { signal, inTask: true, page })
       const label = m.label
       let picked = await page.eval(pickModel(label))
       if (!previous && /^no .* in the model menu$/.test(picked)) {
         // the list has it and the menu doesn't: the menu is the one the page
         // loaded with, older than the list. Load the page again, once.
         await this.#reload(page, signal)
-        await step(NEW_TASK, "新建任务")
+        const why = await ensureFreshTask(page, { isPrimary: !borrowed.lease || borrowed.lease.isPrimary, signal })
+        if (why) throw new DoubaoError(`豆包新建任务失败：${why}`, "doubao_ui")
         await step(CLOUD, "切换到云电脑")
         picked = await page.eval(pickModel(label))
       }
@@ -2305,7 +2346,7 @@ export class Doubao {
       if (!previous) await conversation?.record(page)
       return reply
     } finally {
-      if (!done) { try { await page.eval(STOP) } catch {} }
+      if (!done) { try { await page.eval(STOP, { timeoutMs: 3000 }) } catch {} }
     }
   }
 
@@ -2315,9 +2356,13 @@ export class Doubao {
   async #follow(page, signal, onUpdate, finished, drawing = false, previous, sentBaseline = 0, sendTimeout = this.sendTimeout) {
     let last = null
     let changed = Date.now()
+    let sawBusy = false
     const start = Date.now()
+    const maxPoll = Math.min(600, Math.max(this.poll, this.poll * 4))
     for (let sent = false; ; ) {
-      await sleep(this.poll, signal)
+      const idleFor = Date.now() - changed
+      const delay = idleFor > 3000 ? maxPoll : this.poll
+      await sleep(delay, signal)
       const r = await page.eval(previous ? readAfter(previous) : READ)
       // 护栏已关闭：智能体执行动作（r.acts）或模式漂移不再强杀任务，照常等待
       // 回复完成；acts 仍会出现在读取结果里供上层记录。
@@ -2329,9 +2374,15 @@ export class Doubao {
       }
       // 停止按钮可见 = 任务活着：即使长时间不吐字（深度思考/限流排队）也继续等。
       // 与本地模式（local-project）同一判活信号。
-      if (r.busy) changed = Date.now()
+      if (r.busy) {
+        sawBusy = true
+        changed = Date.now()
+      }
       if (!r.reply) {
-        if (Date.now() - start > 120000) throw new DoubaoError("豆包两分钟没有回复。", "doubao_timeout", { status: 504 })
+        if (sawBusy && !r.busy && Date.now() - changed > 30000) {
+          throw new DoubaoError("任务疑似意外终止：停止按钮消失且 30s 未出现回复", "doubao_failed", { status: 502 })
+        }
+        if (!sawBusy && Date.now() - start > 120000) throw new DoubaoError("豆包两分钟没有回复。", "doubao_timeout", { status: 504 })
         continue
       }
       if (!last || r.text !== last.text || r.reasoning !== last.reasoning || r.images?.length !== last.images?.length) {

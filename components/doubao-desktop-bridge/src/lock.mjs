@@ -7,13 +7,36 @@
 //   - 锁内容是 {pid, at}：release 前校验仍是自己的锁，避免删掉别人的锁（ABA）
 //   - acquire 期间每 HEARTBEAT_MS 刷新一次 mtime 作为心跳
 import fs from "node:fs"
-import { createHash } from "node:crypto"
+import { createHash, randomUUID } from "node:crypto"
 import path from "node:path"
 import { sleep } from "./cdp.mjs"
 
 const MAX_AGE_MS = 30 * 60 * 1000 // 锁文件超过 30 分钟视为残留（无心跳时代的兜底）
 const STALE_MS = 5 * 60 * 1000 // 心跳停了 5 分钟 = 持有者挂死
 const HEARTBEAT_MS = 60 * 1000
+const RENAME_BACKOFF_MS = [25, 50, 100, 150, 200]
+
+// writeFileAtomicSync writes content to a unique temp file in the same
+// directory and renames it into place with Windows EPERM/EBUSY/EACCES retry.
+export function writeFileAtomicSync(filePath, content, { mode } = {}) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true })
+  const tmp = `${filePath}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`
+  const writeOpts = mode !== undefined ? { mode } : undefined
+  fs.writeFileSync(tmp, content, writeOpts)
+  for (let attempt = 0; ; attempt++) {
+    try {
+      fs.renameSync(tmp, filePath)
+      return
+    } catch (err) {
+      const retryable = err?.code === "EPERM" || err?.code === "EBUSY" || err?.code === "EACCES"
+      if (!retryable || attempt >= RENAME_BACKOFF_MS.length) {
+        try { fs.unlinkSync(tmp) } catch {}
+        throw err
+      }
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, RENAME_BACKOFF_MS[attempt])
+    }
+  }
+}
 
 function readLock(file) {
   try {
@@ -33,7 +56,12 @@ function stale(file, kill = (pid, sig) => process.kill(pid, sig)) {
   const lock = readLock(file)
   if (lock?.pid) {
     if (lock.pid !== process.pid) {
-      try { kill(lock.pid, 0) } catch { return true } // 进程已死
+      try {
+        kill(lock.pid, 0)
+      } catch (err) {
+        // EPERM means the process exists but belongs to another user/context.
+        if (err?.code !== "EPERM") return true
+      }
       // 进程活着：心跳（mtime）停了太久 = 持有者挂死
       try { if (Date.now() - fs.statSync(file).mtimeMs > STALE_MS) return true } catch {}
       return false
@@ -52,18 +80,22 @@ function stale(file, kill = (pid, sig) => process.kill(pid, sig)) {
 export function makeLock(dir, name = "run.lock", { kill = (pid, sig) => process.kill(pid, sig) } = {}) {
   const file = path.join(dir, name)
   let held = false
+  let heldToken = ""
   let heart = null
   return {
     // timeoutMs <= 0 waits until the holder releases or signal aborts.
     async acquire({ timeoutMs = 0, pollMs = 1500, signal } = {}) {
       if (held) return // 本进程内已持有（queue 已串行，不需要重入）
+      fs.mkdirSync(dir, { recursive: true })
       const until = Number.isFinite(timeoutMs) && timeoutMs > 0 ? Date.now() + timeoutMs : Infinity
       for (;;) {
         try {
+          const token = randomUUID()
           const fd = fs.openSync(file, "wx") // 独占创建 = 抢锁
-          fs.writeSync(fd, JSON.stringify({ pid: process.pid, at: Date.now() }))
+          fs.writeSync(fd, JSON.stringify({ pid: process.pid, token, at: Date.now() }))
           fs.closeSync(fd)
           held = true
+          heldToken = token
           heart = setInterval(() => {
             try { const n = new Date(); fs.utimesSync(file, n, n) } catch {}
           }, HEARTBEAT_MS)
@@ -86,10 +118,13 @@ export function makeLock(dir, name = "run.lock", { kill = (pid, sig) => process.
     release() {
       if (!held) return
       if (heart) { clearInterval(heart); heart = null }
-      // 只删仍然是自己的锁：别的进程可能已在挂死判定后抢走
+      // 只删仍然是自己的锁：别的进程可能已在挂死判定后抢走；token 防同 PID ABA
       const lock = readLock(file)
-      if (lock?.pid === process.pid) { try { fs.unlinkSync(file) } catch {} }
+      if (lock?.pid === process.pid && (!lock.token || lock.token === heldToken)) {
+        try { fs.unlinkSync(file) } catch {}
+      }
       held = false
+      heldToken = ""
     },
     get held() { return held },
   }
@@ -102,7 +137,7 @@ export function makeLock(dir, name = "run.lock", { kill = (pid, sig) => process.
 export function makePoolLock(dataDir, { kill = (pid, sig) => process.kill(pid, sig), timeoutMs = 30000 } = {}) {
   const lock = makeLock(dataDir, "pool.lock", { kill })
   const acquire = lock.acquire.bind(lock)
-  lock.acquire = (options = {}) => acquire({ timeoutMs, ...options })
+  lock.acquire = (options = {}) => acquire({ timeoutMs, pollMs: 100, ...options })
   return lock
 }
 
@@ -115,5 +150,8 @@ export function makeWorkLock(dataDir, scopeKey, { kill = (pid, sig) => process.k
   const directory = path.join(dataDir, "locks")
   try { mkdir(directory) } catch {}
   const key = createHash("sha256").update(String(scopeKey ?? "")).digest("hex")
-  return makeLock(directory, `work-${key}.lock`, { kill })
+  const lock = makeLock(directory, `work-${key}.lock`, { kill })
+  const acquire = lock.acquire.bind(lock)
+  lock.acquire = (options = {}) => acquire({ pollMs: 250, ...options })
+  return lock
 }

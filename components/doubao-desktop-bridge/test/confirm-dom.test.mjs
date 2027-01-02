@@ -95,7 +95,7 @@ for (const label of ["全部允许", "始终询问"]) {
     confirmation.onClick = () => { trigger.innerText = label }
     assert.deepEqual(await ui.run(READ_AUTH), { uiPermit: "auto", storedPermit: "auto" })
     const full = label === "全部允许"
-    assert.deepEqual(await ui.run(PERMIT(label)), { ok: true, error: "", dialogConfirmed: full })
+    assert.deepEqual(await ui.run(PERMIT(label)), { ok: true, error: "", dialogConfirmed: full, uiPermit: full ? "full" : "ask", storedPermit: "auto" })
     assert.equal(confirmation.clicks, full ? 1 : 0)
     assert.deepEqual(await ui.run(READ_AUTH), { uiPermit: full ? "full" : "ask", storedPermit: "auto" })
   })
@@ -126,7 +126,7 @@ test("147.0.7727.149 hosted permission submenu reads and switches to 全部允�
   }
 
   assert.deepEqual(await ui.run(READ_AUTH), { uiPermit: "auto", storedPermit: "auto" })
-  assert.deepEqual(await ui.run(PERMIT("全部允许")), { ok: true, error: "", dialogConfirmed: true })
+  assert.deepEqual(await ui.run(PERMIT("全部允许")), { ok: true, error: "", dialogConfirmed: true, uiPermit: "full", storedPermit: "auto" })
   assert.equal(confirmBtn.clicks, 1)
   assert.deepEqual(await ui.run(READ_AUTH), { uiPermit: "full", storedPermit: "auto" })
 })

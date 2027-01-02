@@ -249,11 +249,11 @@ test("App.start writes launched marker before port file during waitOn", async (t
     else process.env.DOUBAO_ACP_DESKTOP = previous
   })
   const events = []
-  const origWriteFileSync = fs.writeFileSync
-  t.mock.method(fs, "writeFileSync", (file, data, ...rest) => {
-    if (String(file) === path.join(dataDir, "launched")) events.push("launched")
-    if (String(file) === path.join(dataDir, "port")) events.push("port")
-    return origWriteFileSync.call(fs, file, data, ...rest)
+  const origRenameSync = fs.renameSync
+  t.mock.method(fs, "renameSync", (from, to) => {
+    if (String(to) === path.join(dataDir, "launched")) events.push("launched")
+    if (String(to) === path.join(dataDir, "port")) events.push("port")
+    return origRenameSync.call(fs, from, to)
   })
   const app = new App({
     binary, dataDir, platform: "win32", owns: () => true, others: () => [],
@@ -263,6 +263,33 @@ test("App.start writes launched marker before port file during waitOn", async (t
   const port = await app.start()
   assert.ok(port > 0)
   assert.deepEqual(events, ["launched", "port"])
+})
+
+test("App.start isolates caller AbortSignal across concurrent start callers", async (t) => {
+  const dataDir = tmpDir(t)
+  const binary = path.join(dataDir, "Fake.exe")
+  fs.writeFileSync(binary, "")
+  let releaseLaunch
+  const app = new App({
+    binary, dataDir, platform: "linux", owns: () => true, others: () => [],
+    spawn: () => ({ unref() {} }),
+    fetchImpl: async () => {
+      if (releaseLaunch) await releaseLaunch
+      return { ok: true, json: async () => [{ type: "page", url: "chrome://doubaowork-chat/chat", webSocketDebuggerUrl: "ws://127.0.0.1:1" }] }
+    },
+  })
+  let resolveGate
+  releaseLaunch = new Promise((r) => { resolveGate = r })
+  const acA = new AbortController()
+  const acB = new AbortController()
+  const startA = app.start({ signal: acA.signal, timeout: 5000 })
+  const startB = app.start({ signal: acB.signal, timeout: 5000 })
+  await new Promise((r) => setTimeout(r, 40))
+  acA.abort(new Error("caller A aborted"))
+  await assert.rejects(startA, /caller A aborted/)
+  resolveGate()
+  const portB = await startB
+  assert.ok(portB > 0)
 })
 
 // Real Windows smoke test, opt-in so the offline suite never depends on

@@ -774,4 +774,54 @@ test("workConversation.resume reports busy instead of missing when a poll oversh
   )
 })
 
+test("resolveModel passes leased page into discover without calling db.connect", async (t) => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "doubao-leased-discover-"))
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }))
+  const leasedPage = { id: "leased-tab", async eval() { return null } }
+  let seenPage = null
+  let connectCalled = false
+  const db = new Doubao({ app: { dataDir } })
+  db.connect = async () => { connectCalled = true; throw new Error("must not call db.connect") }
+  db.modelList = () => ({})
+  db.discover = async ({ page, inTask }) => {
+    seenPage = page
+    assert.equal(inTask, true)
+    db.modelList = () => ({ "glm-5.4": { label: "GLM 5.4" } })
+    db.liveVerified = true
+  }
+  const { resolveModel } = await import("../src/doubao.mjs")
+  const m = await resolveModel(db, "", { inTask: true, page: leasedPage })
+  assert.equal(m.label, "GLM 5.4")
+  assert.equal(seenPage, leasedPage)
+  assert.equal(connectCalled, false)
+})
+
+test("Doubao#borrow forwards stored conversationId to page pool acquire", async (t) => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "doubao-borrow-conv-"))
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }))
+  const scope = ["cloud", "DEMO-WARM"]
+  const mapDir = path.join(dataDir, "work-conversations")
+  fs.mkdirSync(mapDir, { recursive: true })
+  const key = createHash("sha256").update(JSON.stringify(scope)).digest("hex")
+  fs.writeFileSync(path.join(mapDir, key), JSON.stringify({
+    v: 2,
+    conversationId: "987654",
+    url: "chrome://doubaowork-chat/chat/987654",
+  }))
+  const db = new Doubao({ app: { dataDir, start: async () => 37055 } })
+  Object.defineProperty(db, "parallel", { value: true })
+  Object.defineProperty(db, "concurrency", { value: 2 })
+  let captured = null
+  db.pool = {
+    async acquire(opts) {
+      captured = opts
+      return { page: {}, lease: { targetId: "t1", isPrimary: true }, degraded: false, release: async () => {} }
+    },
+  }
+  const borrowed = await db.borrow(undefined, { workScope: scope })
+  assert.equal(captured.conversationId, "987654")
+  assert.equal(captured.workKey, workKeyOf(scope))
+  await borrowed.release()
+})
+
 

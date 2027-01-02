@@ -25,7 +25,7 @@ import fs from "node:fs"
 import path from "node:path"
 import { createHash, randomUUID } from "node:crypto"
 import { targets, Page, browserCall, sleep } from "./cdp.mjs"
-import { makePoolLock } from "./lock.mjs"
+import { makePoolLock, writeFileAtomicSync } from "./lock.mjs"
 import { isChat, conversationIdOf } from "./chat-url.mjs"
 
 export const POOL_FILE = "page-pool.json"
@@ -45,21 +45,7 @@ const readJson = (file) => {
 }
 
 function atomicWrite(file, data, mode = 0o600) {
-  const tmp = `${file}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`
-  fs.writeFileSync(tmp, data, { mode })
-  for (let attempt = 0; ; attempt++) {
-    try {
-      fs.renameSync(tmp, file)
-      return
-    } catch (err) {
-      const retryable = err?.code === "EPERM" || err?.code === "EBUSY" || err?.code === "EACCES"
-      if (!retryable || attempt >= 3) {
-        try { fs.unlinkSync(tmp) } catch {}
-        throw err
-      }
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15 * (attempt + 1))
-    }
-  }
+  writeFileAtomicSync(file, data, { mode })
 }
 
 export function createPagePool(dataDir, {
@@ -152,62 +138,102 @@ export function createPagePool(dataDir, {
       writeLease(lease)
       leases.set(target.id, lease)
     }
-    // an idle page keeps the conversation it shows now, so a resume can find it
+    // an idle page keeps the conversation it shows now, so a resume can find it;
+    // when the tab navigated to a different conversation outside this pool,
+    // clear its stale workKey so warm routing does not mis-assign it.
     for (const [id, lease] of leases) {
       if (lease.state !== "idle" || lease.pid) continue
       const shown = conversationIdOf(byId.get(id)?.url)
-      if (shown && shown !== lease.conversationId) leases.set(id, { ...lease, conversationId: shown })
+      if (shown && shown !== lease.conversationId) {
+        leases.set(id, { ...lease, conversationId: shown, workKey: "" })
+      }
     }
-    for (const lease of leases.values()) if (lease.conversationId !== readJson(leaseFile(lease.targetId))?.conversationId) writeLease(lease)
+    for (const lease of leases.values()) {
+      const disk = readJson(leaseFile(lease.targetId))
+      if (lease.conversationId !== disk?.conversationId || lease.workKey !== disk?.workKey) writeLease(lease)
+    }
     return { live, liveIds: byId, primaryTargetId, leases: [...leases.values()] }
   }
 
   // choose picks the page for a request: the idle page already on this work
   // (same work key, or sitting on the conversation) first, then any other
-  // idle page — the primary before a secondary one, the recently used first.
+  // idle page — avoiding cooldown tabs when alternatives exist, and preferring
+  // secondary pages before the primary when !primaryOnly so primaryOnly turns
+  // are not starved.
   function choose(view, { workKey, conversationId, primaryOnly, excludeTargetIds }) {
+    const at = now()
     const excluded = excludeTargetIds && excludeTargetIds.size ? excludeTargetIds : null
-    const idle = view.leases.filter((l) => l.state === "idle" && view.liveIds.has(l.targetId) && (!primaryOnly || l.isPrimary) && (!excluded || !excluded.has(l.targetId)))
-    const warm = idle.find((l) => (workKey && l.workKey === workKey) || (conversationId && l.conversationId === conversationId))
+    const allIdle = view.leases.filter((l) => l.state === "idle" && view.liveIds.has(l.targetId) && (!primaryOnly || l.isPrimary) && (!excluded || !excluded.has(l.targetId)))
+    if (!allIdle.length) return null
+    const ready = allIdle.filter((l) => !(l.cooldownUntil > at))
+    const pool = ready.length ? ready : allIdle
+    const warm = pool.find((l) => (workKey && l.workKey === workKey) || (conversationId && l.conversationId === conversationId))
     if (warm) return warm
-    return idle.sort((a, b) => Number(b.isPrimary) - Number(a.isPrimary) || (b.releasedAt || 0) - (a.releasedAt || 0))[0] ?? null
+    if (primaryOnly) {
+      return pool.sort((a, b) => (b.releasedAt || 0) - (a.releasedAt || 0))[0] ?? null
+    }
+    return pool.sort((a, b) => Number(a.isPrimary) - Number(b.isPrimary) || (b.releasedAt || 0) - (a.releasedAt || 0))[0] ?? null
   }
+
+  const ownsLease = (current, frozen) =>
+    current?.pid === process.pid && (!frozen.leaseId || !current.leaseId || current.leaseId === frozen.leaseId)
 
   const handleFor = (port, lease, page, degraded) => {
     const frozen = Object.freeze({ ...lease })
     let released = false
+    let heartBusy = false
     const heart = setInterval(() => {
-      // A concurrent process may be renaming this lease file right now; a
-      // transient Windows EPERM/EBUSY must not bring down the ACP process.
-      try {
+      if (released || heartBusy) return
+      heartBusy = true
+      underLock(() => {
+        if (released) return
         const current = readJson(leaseFile(frozen.targetId))
-        if (current?.pid === process.pid && current.state === "busy") writeLease({ ...current, heartbeatAt: now() })
-      } catch {}
+        if (ownsLease(current, frozen) && current.state === "busy") {
+          writeLease({ ...current, heartbeatAt: now() })
+        }
+      }, { timeoutMs: 2000, pollMs: 50 }).catch(() => {}).finally(() => {
+        heartBusy = false
+      })
     }, heartbeatMs)
     heart.unref?.()
     return {
       page,
       lease: frozen,
       degraded,
-      release: async ({ conversationId = "" } = {}) => {
+      release: async ({ conversationId = "", busyCooldownMs = 0 } = {}) => {
         if (released) return
         released = true
         clearInterval(heart)
-        held.delete(frozen.targetId)
         try { page?.close?.() } catch {} // this process's session only; the page stays
+        let doomed = []
         await underLock(async () => {
           const current = readJson(leaseFile(frozen.targetId))
-          if (current?.pid === process.pid) writeLease({ ...current, state: "idle", pid: 0, conversationId: conversationId || current.conversationId, releasedAt: now(), heartbeatAt: now() })
-          await sweep(port)
+          if (ownsLease(current, frozen)) {
+            const at = now()
+            const nextLease = {
+              ...current,
+              state: "idle",
+              pid: 0,
+              leaseId: "",
+              conversationId: conversationId || current.conversationId,
+              releasedAt: at,
+              heartbeatAt: at,
+              cooldownUntil: busyCooldownMs > 0 ? at + busyCooldownMs : 0,
+            }
+            writeLease(nextLease)
+          }
+          held.delete(frozen.targetId)
+          doomed = await pickDoomed(port)
         })
+        await closeDoomedTargets(port, doomed)
       },
     }
   }
 
-  // sweep closes secondary pages that are idle past idleTtlMs or beyond
-  // maxWarmPages, the least recently used first. The primary is never among
-  // them. Only under the pool lock; gives the target ids it closed.
-  async function sweep(port) {
+  // pickDoomed selects idle secondary pages past idleTtlMs or maxWarmPages
+  // and removes their lease files under the pool lock so no other turn picks
+  // them while Target.closeTarget runs outside the lock.
+  async function pickDoomed(port) {
     const live = await livePages(port)
     if (!live) return []
     const view = reconcile(port, live)
@@ -215,17 +241,30 @@ export function createPagePool(dataDir, {
     const at = now()
     const doomed = new Set(idle.filter((l) => at - (l.releasedAt || 0) > idleTtlMs).map((l) => l.targetId))
     for (const lease of idle.slice(maxWarmPages)) doomed.add(lease.targetId)
+    const targetsToClose = [...doomed]
+    for (const targetId of targetsToClose) removeLease(targetId)
+    return targetsToClose
+  }
+
+  async function closeDoomedTargets(port, doomed) {
     const closed = []
     for (const targetId of doomed) {
       try {
         await browserCallImpl(port, "Target.closeTarget", { targetId })
-        removeLease(targetId)
         closed.push(targetId)
       } catch (error) {
         log(`[doubao-acp] page ${targetId} was not closed: ${error?.message ?? error}`)
       }
     }
     return closed
+  }
+
+  // sweep closes secondary pages that are idle past idleTtlMs or beyond
+  // maxWarmPages, the least recently used first. The primary is never among
+  // them. Runs selection under the pool lock and Target.closeTarget outside it.
+  async function sweep(port) {
+    const doomed = await pickDoomed(port)
+    return closeDoomedTargets(port, doomed)
   }
 
   return {
@@ -251,7 +290,7 @@ export function createPagePool(dataDir, {
             const view = reconcile(port, live)
             pick = choose(view, { workKey, conversationId, primaryOnly, excludeTargetIds })
             if (pick) {
-              pick = { ...pick, state: "busy", pid: process.pid, workKey: workKey || pick.workKey, leasedAt: now(), heartbeatAt: now() }
+              pick = { ...pick, state: "busy", pid: process.pid, leaseId: randomUUID(), workKey: workKey || pick.workKey, cooldownUntil: 0, leasedAt: now(), heartbeatAt: now() }
               writeLease(pick)
               held.add(pick.targetId)
             } else if (!primaryOnly && !createFailed) {
@@ -264,15 +303,20 @@ export function createPagePool(dataDir, {
               }
             }
           }
-        }, { signal, timeoutMs: lockTimeoutMs, pollMs: Math.min(pollMs, 200) })
+        }, { signal, timeoutMs: lockTimeoutMs, pollMs: Math.min(pollMs, 100) })
         if (pick) {
-          const page = await openByIdImpl(port, pick.targetId)
+          let page = null
+          try {
+            page = await openByIdImpl(port, pick.targetId)
+          } catch {
+            page = null
+          }
           if (page) return handleFor(port, pick, page, degraded)
-          // the page went away between the pick and the open: give it back
-          held.delete(pick.targetId)
+          // the page went away or failed to connect between the pick and the open: give it back
           await underLock(async () => {
             const current = readJson(leaseFile(pick.targetId))
-            if (current?.pid === process.pid) writeLease({ ...current, state: "idle", pid: 0, releasedAt: now(), heartbeatAt: now() })
+            if (ownsLease(current, pick)) writeLease({ ...current, state: "idle", pid: 0, leaseId: "", releasedAt: now(), heartbeatAt: now() })
+            held.delete(pick.targetId)
           })
           continue
         }
@@ -307,15 +351,29 @@ export function createPagePool(dataDir, {
             pending.delete(creating)
             removeLease(creating)
             if (!targetId) return null
-            const lease = { v: 1, targetId, workKey, conversationId: "", isPrimary: false, pid: process.pid, state: "busy", leasedAt: now(), heartbeatAt: now() }
+            const lease = { v: 1, targetId, workKey, conversationId: "", isPrimary: false, pid: process.pid, leaseId: randomUUID(), state: "busy", leasedAt: now(), heartbeatAt: now() }
             writeLease(lease)
             held.add(targetId)
             return lease
           })
           if (aborted) signal.throwIfAborted()
-          const page = reserved ? await openByIdImpl(port, reserved.targetId) : null
+          let page = null
+          if (reserved) {
+            try {
+              page = await openByIdImpl(port, reserved.targetId)
+            } catch {
+              page = null
+            }
+          }
           if (reserved && page) return handleFor(port, reserved, page, degraded)
-          if (reserved) { held.delete(reserved.targetId); removeLease(reserved.targetId); why = "the new page could not be attached" }
+          if (reserved) {
+            await underLock(async () => {
+              const current = readJson(leaseFile(reserved.targetId))
+              if (ownsLease(current, reserved)) removeLease(reserved.targetId)
+              held.delete(reserved.targetId)
+            })
+            why = "the new page could not be attached"
+          }
           // no new page: say so once and wait for one of the pages that exist
           createFailed = true
           degraded = true
@@ -333,8 +391,10 @@ export function createPagePool(dataDir, {
 
     // inspect reconciles and gives the current view, for status output.
     inspect: async (port) => {
-      const live = await livePages(port)
-      return live ? reconcile(port, live) : null
+      return underLock(async () => {
+        const live = await livePages(port)
+        return live ? reconcile(port, live) : null
+      }, { timeoutMs: Math.min(poolLockMs, 5000), pollMs: 50 })
     },
 
     // cleanup closes idle secondary pages past their limits now.

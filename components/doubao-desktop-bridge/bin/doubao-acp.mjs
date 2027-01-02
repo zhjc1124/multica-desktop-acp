@@ -173,7 +173,7 @@ async function runTurn(text, { signal, onUpdate, model, effort, permit: permitOp
   } else {
     // 云端：模型表缓存里没有时先刷新一次（known 最多每分钟刷一次），仍没有由
     // #ask 报 doubao_model 错——不再静默回退到「自动」。
-    if (!workId) { try { await db.known(useModel, { signal }) } catch {} }
+    if (!workId && !db.parallel) { try { await db.known(useModel, { signal }) } catch {} }
     r = await db.ask(text, { model: useModel, effort: useEffort, permit: usePermit, signal, onUpdate: trackUsage, workScope, onResumeMissing })
   }
   // 这一轮实际跑在哪个对话里：只读作用域映射（turn 成功后读，不驱动应用）。

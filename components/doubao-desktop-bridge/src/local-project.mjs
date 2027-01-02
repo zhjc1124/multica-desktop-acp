@@ -41,7 +41,9 @@ export const SEND_DIAG = pageJs(`
 export async function ensurePermit(page, requested, log = console.error) {
   const label = Object.hasOwn(PERMIT_LABELS, requested) ? PERMIT_LABELS[requested] : null
   const permitRes = label ? await page.eval(PERMIT(label)).catch((err) => ({ ok: false, error: err?.message ?? String(err) })) : null
-  const state = await page.eval(READ_AUTH).catch(() => null)
+  const state = (permitRes && typeof permitRes === "object" && "uiPermit" in permitRes && "storedPermit" in permitRes)
+    ? { uiPermit: permitRes.uiPermit, storedPermit: permitRes.storedPermit }
+    : await page.eval(READ_AUTH).catch(() => null)
   const { uiPermit = "unknown", storedPermit = "unknown" } = state ?? {}
   const compliance = checkPermitCompliance({ requested, uiPermit, storedPermit })
   if (!compliance.ok) {
@@ -245,12 +247,16 @@ async function waitSignedInPage(page, signal, { maxMs = 60000, pollMs = 400 } = 
 async function runLocked(db, prompt, options) {
   const { signal, workScope, primaryOnly = false, log = console.error } = options
   const excludeTargetIds = new Set()
-  const maxRetries = !primaryOnly && db.borrow ? MAX_CONCURRENCY : 0
+  const maxRetries = !primaryOnly && db.borrow ? Math.max(1, (db.concurrency || MAX_CONCURRENCY) - 1) : 0
   for (let attempt = 0; ; attempt++) {
     let borrowed
     if (db.borrow) {
-      // 等待页面没有固定上限：排队直到拿到页面或调用方取消（signal abort）。
-      borrowed = await db.borrow(signal, { workScope, primaryOnly, ...(excludeTargetIds.size ? { excludeTargetIds } : {}) })
+      // 等待页面在没有排除集合时无限排队；跳过忙页重借时给 15s 有界超时避免池耗尽死锁。
+      borrowed = await db.borrow(signal, {
+        workScope,
+        primaryOnly,
+        ...(excludeTargetIds.size ? { excludeTargetIds, timeoutMs: 15000 } : {}),
+      })
       if (!borrowed?.page) borrowed = { page: borrowed, lease: null, degraded: false, release: async () => {} }
     } else {
       // a db without the pool (an older adapter) gives its one page through
@@ -295,7 +301,11 @@ async function runLocked(db, prompt, options) {
       }
     } finally {
       // the conversation the page shows matters to the pool's warm pick only
-      await borrowed.release({ conversationId: borrowed.lease ? conversationIdOf((await borrowed.page.eval(STATE).catch(() => null))?.url) : "" })
+      const lastUrl = borrowed.lease ? (await borrowed.page.eval(STATE, { timeoutMs: 3000 }).catch(() => null))?.url : ""
+      await borrowed.release({
+        conversationId: conversationIdOf(lastUrl),
+        ...(retryOtherPage ? { busyCooldownMs: 5000 } : {}),
+      })
     }
     if (!retryOtherPage) break
   }
@@ -385,7 +395,7 @@ async function runOnPage(db, page, borrowed, prompt, {
     // 模型表：缓存里没有该模型时，读一次豆包菜单（此刻就在新任务页，inTask=true
     // 不需要再点新任务），仍没有则报错——不静默降级到「自动」。未指定模型时按
     // 默认解析（glm-5.4 → 自动）；显式 auto 必须由本进程实读确认。
-    const m = await resolveModel(db, model, { signal, inTask: true })
+    const m = await resolveModel(db, model, { signal, inTask: true, page })
     const picked = await page.eval(pickModel(m.label))
     if (picked === "upgrade") throw new DoubaoError(`${m.label} 需要升级会员`, "doubao_upgrade", { status: 403 })
     if (picked) throw new DoubaoError("选择模型失败：" + picked, "doubao_ui")
@@ -430,9 +440,13 @@ async function runOnPage(db, page, borrowed, prompt, {
   const sendRetryIntervalMs = Math.max(200, Math.min(3000, Math.floor(sendTimeout / 5)))
   const waitingCards = new Set()
   const approvedCards = new Set()
+  const approveAttempts = new Map()
+  const maxPoll = Math.min(600, Math.max(poll, poll * 4))
   try {
     for (let sent = false; ; ) {
-      await sleep(poll, signal)
+      const idleFor = Date.now() - changed
+      const delay = idleFor > 3000 ? maxPoll : poll
+      await sleep(delay, signal)
       const r = await page.eval(previous ? readAfter(previous) : READ)
       for (const a of r.acts || []) acts.add(a)
       if (!sent) {
@@ -471,6 +485,11 @@ async function runOnPage(db, page, borrowed, prompt, {
       const card = await page.eval(READ_CONFIRM)
       const decision = evaluateConfirmCard(card, confirmPolicy)
       if (decision === "approve") {
+        const tries = (approveAttempts.get(card.cardId) || 0) + 1
+        approveAttempts.set(card.cardId, tries)
+        if (tries > 5) {
+          throw new DoubaoError(`自动批准确认卡失败（卡片未消失: ${card.cardId}）`, "doubao_confirm_blocked")
+        }
         if (!approvedCards.has(card.cardId)) {
           approvedCards.add(card.cardId)
           log(`confirm_auto_approve: ${card.cardId}`)
@@ -498,8 +517,14 @@ async function runOnPage(db, page, borrowed, prompt, {
         continue
       }
       if (!r.reply) {
-        if (r.busy) sawBusy = true // 还没出现回复块，但停止按钮在 = 任务已受理
-        if (!sawBusy && Date.now() - start > 120000) throw new Error("两分钟没有回复")
+        if (r.busy) {
+          sawBusy = true // 还没出现回复块，但停止按钮在 = 任务已受理
+          changed = Date.now()
+        } else if (sawBusy && Date.now() - changed > 30000) {
+          throw new DoubaoError("任务疑似意外终止：停止按钮消失且 30s 未出现回复", "doubao_failed", { status: 502 })
+        } else if (!sawBusy && Date.now() - start > 120000) {
+          throw new Error("两分钟没有回复")
+        }
         continue
       }
       // 停止按钮可见 = 任务活着：即使长时间不吐字（深度思考/限流排队）也继续等
@@ -531,7 +556,7 @@ async function runOnPage(db, page, borrowed, prompt, {
   } finally {
     if (!done) {
       try {
-        await page.eval(STOP)
+        await page.eval(STOP, { timeoutMs: 3000 })
       } catch {}
     }
   }

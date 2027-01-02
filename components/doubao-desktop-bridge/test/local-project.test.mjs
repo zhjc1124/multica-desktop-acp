@@ -735,3 +735,121 @@ test("local: confirmPolicy allow auto-approves escalation card once and logs con
   assert.equal(logs.filter((l) => l === "confirm_auto_approve: esc-1").length, 1)
 })
 
+test("local: persistent auto-approve confirm card stops after bounded attempts instead of hanging", async (t) => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "local-project-cap-"))
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }))
+  let clicks = 0
+  const page = {
+    async eval(source) {
+      if (source === STATE) return { signedIn: true, input: true }
+      if (source === NEW_TASK || source === LOCAL || source === pickModel("自动") || source === STOP) return ""
+      if (source === PERMIT(PERMIT_LABELS.full)) return { ok: true, uiPermit: "full", storedPermit: "full" }
+      if (source === READ_AUTH) throw new Error("should not reopen menu when PERMIT returned verified state")
+      if (source === fill(prompt)) return prompt.length
+      if (source === SEND_COUNT) return 0
+      if (source === SEND) return true
+      if (source === READ_CONFIRM) return { cardId: "stuck-1" }
+      if (source === CLICK_CONFIRM("allow", "stuck-1")) { clicks += 1; return { ok: false, error: "not_clickable" } }
+      if (source === READ) return { sends: 1, reply: false, busy: true }
+      return ""
+    },
+  }
+  const db = {
+    app: { dataDir },
+    table: { auto: { label: "自动" } },
+    modelList() { return this.table },
+    connect: async () => page,
+  }
+  await assert.rejects(
+    askLocalProject(db, prompt, { permit: "full", confirmPolicy: "allow", poll: 5, log: () => {} }),
+    (err) => err.code === "doubao_confirm_blocked" && err.message.includes("stuck-1"),
+  )
+  assert.equal(clicks, 5)
+})
+
+test("local: !r.reply after sawBusy exits with doubao_failed instead of hanging forever", async (t) => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "local-project-sawbusy-"))
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }))
+  let nowMs = 1_000_000
+  const origNow = Date.now
+  Date.now = () => nowMs
+  t.after(() => { Date.now = origNow })
+  let reads = 0
+  const page = {
+    async eval(source) {
+      if (source === STATE) return { signedIn: true, input: true }
+      if (source === NEW_TASK || source === LOCAL || source === pickModel("自动") || source === STOP) return ""
+      if (source === PERMIT(PERMIT_LABELS.full)) return { ok: true, uiPermit: "full", storedPermit: "full" }
+      if (source === fill(prompt)) return prompt.length
+      if (source === SEND_COUNT) return 0
+      if (source === SEND) return true
+      if (source === READ_CONFIRM) return null
+      if (source === READ) {
+        reads += 1
+        if (reads === 1) return { sends: 1, reply: false, busy: true }
+        nowMs += 31_000
+        return { sends: 1, reply: false, busy: false }
+      }
+      return ""
+    },
+  }
+  const db = {
+    app: { dataDir },
+    table: { auto: { label: "自动" } },
+    modelList() { return this.table },
+    connect: async () => page,
+  }
+  await assert.rejects(
+    askLocalProject(db, prompt, { permit: "full", poll: 1, log: () => {} }),
+    (err) => err.code === "doubao_failed" && /停止按钮消失/.test(err.message),
+  )
+  assert.equal(reads, 2)
+})
+
+test("local: excludeTargetIds re-borrow uses bounded timeout to prevent infinite deadlock", async (t) => {
+  const prevLocalParallel = process.env.DOUBAO_LOCAL_PARALLEL
+  process.env.DOUBAO_LOCAL_PARALLEL = "1"
+  t.after(() => {
+    if (prevLocalParallel === undefined) delete process.env.DOUBAO_LOCAL_PARALLEL
+    else process.env.DOUBAO_LOCAL_PARALLEL = prevLocalParallel
+  })
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "local-project-exclude-"))
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }))
+  const scope = ["local", "DEMO-EXCL", "multica"]
+  const mapDir = path.join(dataDir, "work-conversations")
+  fs.mkdirSync(mapDir, { recursive: true })
+  const { createHash } = await import("node:crypto")
+  fs.writeFileSync(
+    path.join(mapDir, createHash("sha256").update(JSON.stringify(scope)).digest("hex")),
+    JSON.stringify({ v: 2, conversationId: "555", url: "chrome://doubaowork-chat/chat/555" }),
+  )
+  const borrowCalls = []
+  const busyPage = {
+    async eval(source) {
+      if (source === STATE) return { signedIn: true, input: true, url: "chrome://doubaowork-chat/chat/999" }
+      if (source === READ) return { sends: 1, reply: false, busy: true }
+      return ""
+    },
+  }
+  const db = {
+    app: { dataDir },
+    concurrency: 2,
+    table: { auto: { label: "自动" } },
+    modelList() { return this.table },
+    async borrow(signal, opts) {
+      borrowCalls.push(opts)
+      if (opts.excludeTargetIds?.size) {
+        throw Object.assign(new Error("等待空闲的豆包页面超过 15 秒"), { code: "doubao_pool_timeout" })
+      }
+      return { page: busyPage, lease: { targetId: "t-busy", isPrimary: false }, degraded: false, release: async () => {} }
+    },
+  }
+  await assert.rejects(
+    askLocalProject(db, prompt, { project: "multica", permit: "full", workScope: scope, poll: 1, log: () => {} }),
+    { code: "doubao_pool_timeout" },
+  )
+  assert.equal(borrowCalls.length, 2)
+  assert.equal(borrowCalls[1].timeoutMs, 15000)
+  assert.equal(borrowCalls[1].excludeTargetIds.has("t-busy"), true)
+})
+

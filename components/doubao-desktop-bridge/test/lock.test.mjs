@@ -108,3 +108,34 @@ test("makePoolLock guards <dataDir>/pool.lock", async (t) => {
   lock.release()
   assert.equal(fs.existsSync(path.join(dir, "pool.lock")), false)
 })
+
+test("makeLock creates missing directory, uses token against same-PID ABA, and treats EPERM as alive", async (t) => {
+  const base = tmpDir()
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }))
+  const nested = path.join(base, "missing", "dir")
+  const lockA = makeLock(nested)
+  const lockB = makeLock(nested)
+  await lockA.acquire({ pollMs: 5 })
+  const file = path.join(nested, "run.lock")
+  const rawA = JSON.parse(fs.readFileSync(file, "utf8"))
+  assert.ok(typeof rawA.token === "string" && rawA.token.length > 0)
+  // Simulate stale takeover by another lock instance in the same PID.
+  const old = new Date(Date.now() - 6 * 60 * 1000)
+  fs.utimesSync(file, old, old)
+  await lockB.acquire({ pollMs: 5 })
+  const rawB = JSON.parse(fs.readFileSync(file, "utf8"))
+  assert.notEqual(rawB.token, rawA.token)
+  // Releasing stale lockA must NOT delete lockB's active file.
+  lockA.release()
+  assert.equal(fs.existsSync(file), true)
+  lockB.release()
+  assert.equal(fs.existsSync(file), false)
+
+  // EPERM from kill(pid, 0) means the process is alive, not dead.
+  fs.writeFileSync(file, JSON.stringify({ pid: 4000001, at: Date.now() }))
+  const lockC = makeLock(nested, "run.lock", {
+    kill: () => { throw Object.assign(new Error("permission denied"), { code: "EPERM" }) },
+  })
+  await assert.rejects(() => lockC.acquire({ timeoutMs: 80, pollMs: 10 }), /等待锁超过/)
+  fs.unlinkSync(file)
+})
