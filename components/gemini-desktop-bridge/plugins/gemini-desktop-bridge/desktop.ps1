@@ -468,6 +468,12 @@ function Get-Confirmation($nodes) {
     return Find-Named $nodes @('允许一次', '始终允许', 'Allow once', 'Always allow', '批准此操作', 'Approve action') $types::Button
 }
 
+function Find-CancelResponseConfirm($nodes) {
+    $promptNode = Find-Named $nodes @('要取消生成回答吗？', '要取消生成回答吗?', '取消生成回答？', 'Cancel response?', 'Cancel generating response?', 'Stop generating response?', 'Cancel task?') -OutsideMessages
+    if (!$promptNode) { return $null }
+    return Find-Named $nodes @('是，取消', '是, 取消', '确认取消', 'Yes, cancel', 'Yes, stop', 'Cancel response') $types::Button
+}
+
 function Get-Login($nodes) {
     return Find-Named $nodes @('登录', 'Sign in', 'Sign In') $types::Button -OutsideMessages
 }
@@ -1808,28 +1814,65 @@ function Submit-Prompt([string]$prompt, [string]$mode, [string]$requestedModel, 
         }
         if (!$toggleButton) {
             $newChat = $null
-            for ($waitIdx = 0; $waitIdx -lt 20; $waitIdx++) {
-                $latestWin = [GeminiNative]::FindGeminiWindow()
-                if ($latestWin -ne [IntPtr]::Zero) { $script:window = $latestWin }
-                if (!(Get-Busy $nodes)) {
-                    $curToggle = Find-Named $nodes $buttonNames $types::Button
-                    $curEdit = Find-Composer $nodes
-                    $curOldQuery = Get-LatestQuery $nodes
-                    if ($curToggle -and $curEdit -and (Is-Blank $curEdit) -and !$curOldQuery) {
-                        $toggleButton = $curToggle
-                        break
+            $sidebarExpanded = $false
+            $expandPattern = [System.Windows.Automation.ExpandCollapsePattern]::Pattern
+            try {
+                for ($waitIdx = 0; $waitIdx -lt 20; $waitIdx++) {
+                    $latestWin = [GeminiNative]::FindGeminiWindow()
+                    if ($latestWin -ne [IntPtr]::Zero) { $script:window = $latestWin }
+                    if (!(Get-Busy $nodes)) {
+                        $curToggle = Find-Named $nodes $buttonNames $types::Button
+                        $curEdit = Find-Composer $nodes
+                        $curOldQuery = Get-LatestQuery $nodes
+                        if ($curToggle -and $curEdit -and (Is-Blank $curEdit) -and !$curOldQuery) {
+                            $toggleButton = $curToggle
+                            break
+                        }
                     }
+                    $newChat = Find-Named $nodes $newNames $types::Hyperlink
+                    if (!$newChat) { $newChat = Find-Named $nodes $newNames $types::Button }
+                    if ($newChat) { break }
+                    if (!$sidebarExpanded -and ($waitIdx -eq 0 -or $waitIdx -eq 6 -or $waitIdx -eq 12)) {
+                        $openBtn = Find-Named $nodes @('打开边栏', '打开侧边栏', 'Open sidebar', 'Expand sidebar') $types::Button
+                        if ($openBtn -and $openBtn.Current.IsEnabled) {
+                            $pat = $null
+                            try {
+                                [GeminiNative]::AssertIsolated()
+                                if ($openBtn.TryGetCurrentPattern($expandPattern, [ref]$pat)) {
+                                    $pat.Expand()
+                                } else {
+                                    Invoke-Control $openBtn
+                                }
+                                $sidebarExpanded = $true
+                                Start-Sleep -Milliseconds 350
+                                $nodes = @(Get-Nodes)
+                                $newChat = Find-Named $nodes $newNames $types::Hyperlink
+                                if (!$newChat) { $newChat = Find-Named $nodes $newNames $types::Button }
+                                if ($newChat) { break }
+                            } catch {}
+                        }
+                    }
+                    Start-Sleep -Milliseconds 500
+                    $nodes = @(Get-Nodes)
                 }
-                $newChat = Find-Named $nodes $newNames $types::Hyperlink
-                if (!$newChat) { $newChat = Find-Named $nodes $newNames $types::Button }
-                if ($newChat) { break }
-                Start-Sleep -Milliseconds 500
-                $nodes = @(Get-Nodes)
+                if (!$toggleButton) {
+                    if (!$newChat) { throw 'New chat control not found. Open the main Gemini window.' }
+                    $previousUrl = (Get-Conversation $nodes).conversation
+                    Invoke-Control $newChat
+                }
+            } finally {
+                if ($sidebarExpanded) {
+                    try {
+                        $closeBtn = Find-Named @(Get-Nodes) @('关闭边栏', '关闭侧边栏', 'Close sidebar', 'Collapse sidebar') $types::Button
+                        $pat = $null
+                        if ($closeBtn -and $closeBtn.TryGetCurrentPattern($expandPattern, [ref]$pat)) {
+                            [GeminiNative]::AssertIsolated()
+                            $pat.Collapse()
+                        }
+                    } catch {}
+                }
             }
             if (!$toggleButton) {
-                if (!$newChat) { throw 'New chat control not found. Open the main Gemini window.' }
-                $previousUrl = (Get-Conversation $nodes).conversation
-                Invoke-Control $newChat
                 $lastToggle = $null
                 $lastEdit = $null
                 $lastBlank = $false
@@ -2094,9 +2137,19 @@ function Stop-JobView([string]$prompt, [string]$mode, [string]$conversation) {
     if (!$stop) { return (@{status='running'; message='The job has no available Gemini stop control.'} + (Get-Conversation $nodes)) }
     if (!$stop.Current.IsEnabled) { return (@{status='cancellation_pending'; message='Gemini stop is disabled while the request is being handled.'} + (Get-Conversation $nodes)) }
     Invoke-Control $stop
-    for ($i = 0; $i -lt 20; $i++) {
+    $confirmClicks = 0
+    $lastConfirmIter = -10
+    for ($i = 0; $i -lt 28; $i++) {
         Start-Sleep -Milliseconds 250
         $nodes = @(Get-Nodes)
+        $confirmCancel = Find-CancelResponseConfirm $nodes
+        if ($confirmCancel -and $confirmCancel.Current.IsEnabled -and $confirmClicks -lt 2 -and ($i - $lastConfirmIter) -ge 3) {
+            Invoke-Control $confirmCancel
+            $confirmClicks++
+            $lastConfirmIter = $i
+            Start-Sleep -Milliseconds 300
+            continue
+        }
         $identity = Get-Conversation $nodes
         if ($current.conversation -and $identity.conversation -cne $current.conversation) { continue }
         if ((Query-Matches $nodes $prompt) -and !(Get-Busy $nodes) -and !(Get-Confirmation $nodes)) {

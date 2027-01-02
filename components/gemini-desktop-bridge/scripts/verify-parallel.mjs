@@ -28,6 +28,9 @@
 //   --runtime-default     start the runtime without --concurrency (defaults)
 //   --concurrency N       runtime queue size for this run (1..4, default 2)
 //   --report-file PATH    also write the JSON report to PATH
+//   --work-root DIR       parent directory for temporary session dirs (defaults
+//                         to GEMINI_DEFAULT_FOLDER or ~/Documents/multica if it
+//                         exists, else os.tmpdir())
 //   --turn-timeout-ms N   per-turn timeout (default 420000)
 //   --keep-dirs           keep the temporary working directories for debugging
 //
@@ -58,6 +61,7 @@ export function parseGeminiVerifyArgs(argv = []) {
   const runtimeDefault = argv.includes("--runtime-default")
   const asJson = opt("output", "json") === "json"
   const reportFile = opt("report-file", "")
+  const workRoot = opt("work-root", "")
   const keepDirs = argv.includes("--keep-dirs")
   const concurrency = Number(opt("concurrency", "2"))
   const turnTimeoutMs = Math.max(30000, Number(opt("turn-timeout-ms", "420000")) || 420000)
@@ -67,7 +71,26 @@ export function parseGeminiVerifyArgs(argv = []) {
   if (!Number.isInteger(concurrency) || concurrency < 1 || concurrency > 4) {
     throw Object.assign(new Error(`--concurrency must be an integer 1..4, received ${opt("concurrency", "2")}`), { code: "usage" })
   }
-  return { runtimeParallel, cancelMidTurn, runtimeDefault, asJson, reportFile, keepDirs, concurrency, turnTimeoutMs }
+  return { runtimeParallel, cancelMidTurn, runtimeDefault, asJson, reportFile, workRoot, keepDirs, concurrency, turnTimeoutMs }
+}
+
+function resolveWorkRoot(explicitRoot = "") {
+  if (explicitRoot) {
+    const resolved = path.resolve(explicitRoot)
+    if (!fs.existsSync(resolved) || !fs.statSync(resolved).isDirectory()) {
+      throw Object.assign(new Error(`--work-root is not an existing directory: ${redact(resolved)}`), { code: "usage" })
+    }
+    return { root: resolved, explicit: true }
+  }
+  const candidate = process.env.GEMINI_DEFAULT_FOLDER || path.join(os.homedir(), "Documents", "multica")
+  if (candidate) {
+    try {
+      if (fs.statSync(candidate).isDirectory()) {
+        return { root: path.resolve(candidate), explicit: false }
+      }
+    } catch { /* fall back to tmpdir */ }
+  }
+  return { root: os.tmpdir(), explicit: false }
 }
 
 export function evaluateGeminiCancelVerdict(record) {
@@ -84,7 +107,7 @@ export function evaluateGeminiCancelVerdict(record) {
 const isMain = Boolean(process.argv[1]) && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)
 let parsedArgs = {
   runtimeParallel: false, cancelMidTurn: false, runtimeDefault: false,
-  asJson: true, reportFile: "", keepDirs: false, concurrency: 2, turnTimeoutMs: 420000,
+  asJson: true, reportFile: "", workRoot: "", keepDirs: false, concurrency: 2, turnTimeoutMs: 420000,
 }
 const stamp = () => `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
@@ -209,7 +232,8 @@ function runtimeClient(child) {
 }
 
 async function parallelRuntime() {
-  const { runtimeDefault, concurrency, turnTimeoutMs, keepDirs } = parsedArgs
+  const { runtimeDefault, workRoot, concurrency, turnTimeoutMs, keepDirs } = parsedArgs
+  const resolvedWork = resolveWorkRoot(workRoot)
   const tag = stamp()
   const markers = [`GPAR-A-${tag}`, `GPAR-B-${tag}`]
   const issueIds = [randomUUID(), randomUUID()]
@@ -217,7 +241,7 @@ async function parallelRuntime() {
   // the scope from the driver name: gemini:issue:<id>.
   const scopes = issueIds.map((id) => `gemini:issue:${id}`)
   const record = {
-    launch: null, scopes, maxRunning: 0, overlapMs: 0, queuedWhileOtherRunning: false,
+    launch: null, workRoot: redact(resolvedWork.root), scopes, maxRunning: 0, overlapMs: 0, queuedWhileOtherRunning: false,
     bothRunningObserved: false, conversationAddresses: ["", ""], distinctConversations: false,
     isolated: false, followUps: { ok: false, recalledMarker: [false, false], sameConversations: false },
     activeAfter: [], windowAliveAfter: false, bridgeWindowBefore: null, bridgeWindowAfter: null,
@@ -226,13 +250,14 @@ async function parallelRuntime() {
   }
 
   const dirs = issueIds.map((id) => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gemini-par-"))
+    const dir = fs.mkdtempSync(path.join(resolvedWork.root, "gemini-par-"))
     fs.mkdirSync(path.join(dir, ".multica"), { recursive: true })
     fs.writeFileSync(path.join(dir, ".multica", "daemon_task_context.json"), JSON.stringify({ issue_id: id }))
     return dir
   })
 
   const runtimeArgs = ["--driver", "gemini", "--adapter", "none"]
+  if (resolvedWork.explicit) runtimeArgs.push("--default-folder", resolvedWork.root)
   if (!runtimeDefault) runtimeArgs.push("--concurrency", String(concurrency))
   record.launch = { concurrency: runtimeDefault ? "default" : String(concurrency), args: runtimeArgs }
   const child = spawn(process.execPath, [path.join(repoRoot, "harness", "acp-runtime.mjs"), ...runtimeArgs],
@@ -404,23 +429,25 @@ async function parallelRuntime() {
 }
 
 async function parallelRuntimeCancel() {
-  const { runtimeDefault, concurrency, turnTimeoutMs, keepDirs } = parsedArgs
+  const { runtimeDefault, workRoot, concurrency, turnTimeoutMs, keepDirs } = parsedArgs
+  const resolvedWork = resolveWorkRoot(workRoot)
   const tag = stamp()
   const markers = [`GPARC-A-${tag}`, `GPARC-B-${tag}`]
   const issueIds = [randomUUID(), randomUUID()]
   const scopes = issueIds.map((id) => `gemini:issue:${id}`)
   const record = {
-    scenario: "cancel-mid-turn", scopes, cancelSentAt: 0, sawRunningA: false,
+    scenario: "cancel-mid-turn", workRoot: redact(resolvedWork.root), scopes, cancelSentAt: 0, sawRunningA: false,
     stopReasons: ["", ""], isolatedB: false, activeAfter: [], windowAliveAfter: false,
     exitCode: null, checks: {}, verdict: "FAIL", ok: false, notes: [], errors: [],
   }
   const dirs = issueIds.map((id) => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gemini-par-cancel-"))
+    const dir = fs.mkdtempSync(path.join(resolvedWork.root, "gemini-par-cancel-"))
     fs.mkdirSync(path.join(dir, ".multica"), { recursive: true })
     fs.writeFileSync(path.join(dir, ".multica", "daemon_task_context.json"), JSON.stringify({ issue_id: id }))
     return dir
   })
   const runtimeArgs = ["--driver", "gemini", "--adapter", "none"]
+  if (resolvedWork.explicit) runtimeArgs.push("--default-folder", resolvedWork.root)
   if (!runtimeDefault) runtimeArgs.push("--concurrency", String(concurrency))
   record.launch = { concurrency: runtimeDefault ? "default" : String(concurrency), args: runtimeArgs }
   const child = spawn(process.execPath, [path.join(repoRoot, "harness", "acp-runtime.mjs"), ...runtimeArgs],
@@ -446,13 +473,13 @@ async function parallelRuntimeCancel() {
     const sentAt = Date.now()
     const turnA = withTimeout(rpc.request("session/prompt", { sessionId: sessionIds[0], prompt: [{ type: "text", text: promptA }] }), turnTimeoutMs, "cancel turn A timed out")
     const turnB = withTimeout(rpc.request("session/prompt", { sessionId: sessionIds[1], prompt: [{ type: "text", text: promptB }] }), turnTimeoutMs, "cancel turn B timed out")
-    while (Date.now() - sentAt < 15000) {
+    while (Date.now() - sentAt < 45000) {
       const jobA = readJobs().find((j) => j.scope === scopes[0])
       if (jobA && !jobA.queued && jobA.status === "running") {
         record.sawRunningA = true
         break
       }
-      if (jobA && Date.now() - sentAt >= 4000) break
+      if (jobA && !jobA.queued && TERMINAL.has(jobA.status)) break
       await sleep(250)
     }
     record.cancelSentAt = Date.now()

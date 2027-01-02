@@ -8,7 +8,7 @@ $errors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$tokens, [ref]$errors)
 if ($errors) { throw $errors[0] }
 $functions = @('Get-NodeProps', 'Get-DescendantCount', 'Get-LatestQuery', 'Normalize-Query', 'Clean-QueryPatternText', 'Query-Matches', 'Conversation-Url',
-               'Find-Named', 'Find-AllNamed', 'Get-Confirmation', 'Get-Login', 'Get-LoginPending', 'Wait-AuthSettled', 'Get-Busy', 'Get-JobView',
+               'Find-Named', 'Find-AllNamed', 'Get-Confirmation', 'Find-CancelResponseConfirm', 'Get-Login', 'Get-LoginPending', 'Wait-AuthSettled', 'Get-Busy', 'Get-JobView',
                'Get-FinalBody', 'Detach-JobView', 'Stop-JobView', 'Read-BridgeRequest', 'Get-WindowSummary',
                'Test-MessageElement', 'Get-LatestBodyIndex', 'Save-SendCheckpoint', 'Try-GetPattern', 'Test-ToggleOn', 'Get-Value', 'Is-Blank')
 $functions += @('Get-FolderNames', 'Find-FolderRemoveButtons', 'Test-FolderAttached',
@@ -833,7 +833,47 @@ if ($otherCardStop.status -ne 'detached' -or $otherCardStop.reason -ne 'confirma
 }
 
 function Get-JobView { return @{status='needs_confirmation'; message=$confirmationMessage} }
+$script:invoked.Clear()
 $ownCardStop = Stop-JobView $prompt 'task' $ownUrl
 if ($ownCardStop.status -ne 'needs_confirmation' -or $ownCardStop.message -cne $confirmationMessage -or $script:invoked.Count -ne 0) {
     throw "Stop changed the job's own confirmation result ($($ownCardStop | ConvertTo-Json -Compress); clicks=$($script:invoked.Count))."
+}
+
+# m. Stop-JobView confirms Gemini's cancel-response modal dialog ("要取消生成回答吗？" -> "是，取消").
+$permDialog = @((New-TestNode $types::Button '' 'Allow once'), (New-TestNode $types::Button '' '是，取消'))
+if (Find-CancelResponseConfirm $permDialog) {
+    throw 'Find-CancelResponseConfirm matched a permission dialog.'
+}
+$cancelTextInMsg = New-TestNode $types::Text '' '要取消生成回答吗？'
+$cancelBtnInMsg = New-TestNode $types::Button '' '是，取消'
+$msgReply = New-TestNode $types::Group '' '' @($cancelTextInMsg, $cancelBtnInMsg)
+$msgReply.Current.AutomationId = 'model-response-message-content-cancel-test'
+if (Find-CancelResponseConfirm @($short, $msgReply, $cancelTextInMsg, $cancelBtnInMsg)) {
+    throw 'Find-CancelResponseConfirm matched chat message content.'
+}
+
+$stopBtn = New-TestNode $types::Button '' '停止回答'
+$cancelDialogNodes = @(
+    (New-TestNode $types::Window '' '要取消生成回答吗？'),
+    (New-TestNode $types::Text '' '要取消生成回答吗？'),
+    (New-TestNode $types::Button '' '不要'),
+    (New-TestNode $types::Button '' '是，取消')
+)
+$runningNodes = @((New-ValueDocument $ownUrl), (New-ComposerNode), $query[0], $query[1], $stopBtn)
+$stoppedNodes = @((New-ValueDocument $ownUrl), (New-ComposerNode), $query[0], $query[1])
+$script:cancelNodeStep = 0
+function Get-Nodes {
+    $step = $script:cancelNodeStep
+    $script:cancelNodeStep++
+    if ($step -eq 0) { return $runningNodes }
+    if ($step -eq 1) { return $cancelDialogNodes }
+    return $stoppedNodes
+}
+function Get-JobView { return @{status='running'; conversation=$ownUrl} }
+$script:invoked.Clear()
+$modalStop = Stop-JobView $prompt 'task' $ownUrl
+if ($modalStop.status -ne 'cancelled' -or $script:invoked.Count -ne 2 -or
+    $script:invoked[0].Current.Name -cne '停止回答' -or
+    $script:invoked[1].Current.Name -cne '是，取消') {
+    throw "Stop-JobView did not confirm cancel modal ($($modalStop | ConvertTo-Json -Compress); invoked=$(@($script:invoked | ForEach-Object { $_.Current.Name }) -join ','))."
 }
