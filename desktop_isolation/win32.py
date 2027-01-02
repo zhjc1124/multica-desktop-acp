@@ -10,8 +10,19 @@ from ctypes import wintypes
 from pathlib import Path
 
 
-DESKTOP_ACCESS = 0x0001 | 0x0002 | 0x0004 | 0x0040 | 0x0080
-DESKTOP_READ_ENUMERATE = 0x0001 | 0x0040
+DESKTOP_READOBJECTS = 0x0001
+DESKTOP_CREATEWINDOW = 0x0002
+DESKTOP_CREATEMENU = 0x0004
+DESKTOP_ENUMERATE = 0x0040
+DESKTOP_WRITEOBJECTS = 0x0080
+DESKTOP_ACCESS = (
+    DESKTOP_READOBJECTS
+    | DESKTOP_CREATEWINDOW
+    | DESKTOP_CREATEMENU
+    | DESKTOP_ENUMERATE
+    | DESKTOP_WRITEOBJECTS
+)
+DESKTOP_READ_ENUMERATE = DESKTOP_READOBJECTS | DESKTOP_ENUMERATE
 CREATE_NO_WINDOW = 0x08000000
 CREATE_NEW_PROCESS_GROUP = 0x00000200
 CREATE_BREAKAWAY_FROM_JOB = 0x01000000
@@ -186,7 +197,7 @@ def _find_shell_parent_pid(user32, kernel32):
     return 0
 
 
-def _launch_via_parent_process(user32, kernel32, command, workdir, desktop_name, nul_handle=None):
+def _launch_via_parent_process(user32, kernel32, command, workdir, desktop_name, nul_handle=None, process_factory=None):
     """Spawn on the isolated desktop under explorer.exe so nested KILL_ON_JOB_CLOSE jobs never kill the app."""
     parent_pid = _find_shell_parent_pid(user32, kernel32)
     if not parent_pid:
@@ -262,6 +273,8 @@ def _launch_via_parent_process(user32, kernel32, command, workdir, desktop_name,
         ):
             return None
         kernel32.CloseHandle(info.hThread)
+        if process_factory is not None:
+            return process_factory(info.hProcess, info.dwProcessId, "breakaway_parent")
         return IsolatedProcess(kernel32, info.hProcess, info.dwProcessId, launch_method="breakaway_parent")
     finally:
         if has_remote_nul:
@@ -279,9 +292,10 @@ def _object_name(user32, handle):
     return buffer.value
 
 
-def input_desktop_name():
-    user32, _ = _apis()
-    handle = user32.OpenInputDesktop(0, False, 0x0001)
+def input_desktop_name(user32=None):
+    if user32 is None:
+        user32, _ = _apis()
+    handle = user32.OpenInputDesktop(0, False, DESKTOP_READOBJECTS)
     if not handle:
         err = ctypes.get_last_error()
         # A user-owned isolated desktop would always be readable if it were the
@@ -339,6 +353,117 @@ def inspect_desktop_windows(desktop_name):
         user32.CloseDesktop(handle)
 
 
+def launch_on_desktop(
+    user32,
+    kernel32,
+    desktop_name,
+    command,
+    cwd=None,
+    *,
+    breakaway=True,
+    check_input_desktop=None,
+    launch_via_parent=None,
+    process_factory=None,
+):
+    """Launch a command on a non-input Win32 desktop with NUL handles and optional job breakaway."""
+    get_input = check_input_desktop or (lambda: input_desktop_name(user32))
+    if get_input() == desktop_name:
+        raise RuntimeError("Refusing to launch on the visible input desktop.")
+    if not isinstance(command, (list, tuple)) or not command:
+        raise ValueError("Command must contain an executable and optional arguments.")
+    command = [str(item) for item in command]
+    sa = SecurityAttributes()
+    sa.nLength = ctypes.sizeof(sa)
+    sa.lpSecurityDescriptor = None
+    sa.bInheritHandle = True
+    nul_handle = kernel32.CreateFileW(
+        "NUL",
+        GENERIC_READ | GENERIC_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        ctypes.byref(sa),
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        None,
+    )
+    if not nul_handle or nul_handle == INVALID_HANDLE_VALUE:
+        raise ctypes.WinError(ctypes.get_last_error())
+    attr_buf = None
+    attr_initialized = False
+    handle_list = None
+    info = ProcessInformation()
+    workdir = str(Path(cwd).resolve()) if cwd else None
+    launch_method = "breakaway" if breakaway else "isolated"
+    parent_launcher = launch_via_parent or (
+        lambda cmd, wd, dn, nul_handle=None: _launch_via_parent_process(
+            user32, kernel32, cmd, wd, dn, nul_handle=nul_handle, process_factory=process_factory
+        )
+    )
+    try:
+        if breakaway:
+            # Prefer reparenting under same-session explorer.exe FIRST: under nested
+            # Windows Job Objects (outer KILL_ON_JOB_CLOSE without breakaway + inner
+            # SILENT_BREAKAWAY_OK), CREATE_BREAKAWAY_FROM_JOB succeeds while leaving
+            # the child trapped in the outer job.
+            parent_proc = parent_launcher(command, workdir, desktop_name, nul_handle=nul_handle)
+            if parent_proc is not None:
+                return parent_proc
+        attr_size = SIZE_T(0)
+        kernel32.InitializeProcThreadAttributeList(None, 1, 0, ctypes.byref(attr_size))
+        if attr_size.value == 0:
+            raise ctypes.WinError(ctypes.get_last_error())
+        attr_buf = ctypes.create_string_buffer(attr_size.value)
+        if not kernel32.InitializeProcThreadAttributeList(attr_buf, 1, 0, ctypes.byref(attr_size)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        attr_initialized = True
+        handle_list = (wintypes.HANDLE * 1)(nul_handle)
+        if not kernel32.UpdateProcThreadAttribute(
+            attr_buf,
+            0,
+            PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+            handle_list,
+            ctypes.sizeof(handle_list),
+            None,
+            None,
+        ):
+            raise ctypes.WinError(ctypes.get_last_error())
+        startup_ex = StartupInfoEx()
+        startup_ex.StartupInfo.cb = ctypes.sizeof(StartupInfoEx)
+        startup_ex.StartupInfo.lpDesktop = "WinSta0\\" + desktop_name
+        startup_ex.StartupInfo.dwFlags = STARTF_USESTDHANDLES
+        startup_ex.StartupInfo.hStdInput = nul_handle
+        startup_ex.StartupInfo.hStdOutput = nul_handle
+        startup_ex.StartupInfo.hStdError = nul_handle
+        startup_ex.lpAttributeList = ctypes.cast(attr_buf, ctypes.c_void_p)
+        line = ctypes.create_unicode_buffer(subprocess.list2cmdline(command))
+        flags = (CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB) if breakaway else CREATE_NO_WINDOW
+        flags |= EXTENDED_STARTUPINFO_PRESENT
+        if not kernel32.CreateProcessW(command[0], line, None, None, True, flags, None, workdir, ctypes.byref(startup_ex), ctypes.byref(info)):
+            err = ctypes.get_last_error()
+            if not (breakaway and err == ERROR_ACCESS_DENIED):
+                raise ctypes.WinError(err)
+            # Parent Job Object forbids breakaway (e.g. Multica daemon per-task job with
+            # KILL_ON_JOB_CLOSE). Reparent under same-session explorer.exe so the isolated app
+            # survives when this task exits, while still binding strictly to desktop_name.
+            if get_input() == desktop_name:
+                raise RuntimeError("Refusing to launch on the visible input desktop.")
+            parent_proc = parent_launcher(command, workdir, desktop_name)
+            if parent_proc is not None:
+                return parent_proc
+            retry_flags = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | EXTENDED_STARTUPINFO_PRESENT
+            line = ctypes.create_unicode_buffer(subprocess.list2cmdline(command))
+            if not kernel32.CreateProcessW(command[0], line, None, None, True, retry_flags, None, workdir, ctypes.byref(startup_ex), ctypes.byref(info)):
+                raise ctypes.WinError(ctypes.get_last_error())
+            launch_method = "isolated_no_breakaway"
+    finally:
+        if attr_initialized:
+            kernel32.DeleteProcThreadAttributeList(attr_buf)
+        kernel32.CloseHandle(nul_handle)
+    kernel32.CloseHandle(info.hThread)
+    if process_factory is not None:
+        return process_factory(info.hProcess, info.dwProcessId, launch_method)
+    return IsolatedProcess(kernel32, info.hProcess, info.dwProcessId, launch_method=launch_method)
+
+
 class IsolatedDesktop:
     """Launch and inspect processes on a named, non-input Win32 desktop."""
 
@@ -361,93 +486,21 @@ class IsolatedDesktop:
             raise
 
     def launch(self, command, cwd=None):
-        if not self.handle or input_desktop_name() == self.name:
+        if not self.handle:
             raise RuntimeError("Refusing to launch on the visible input desktop.")
-        if not isinstance(command, (list, tuple)) or not command:
-            raise ValueError("Command must contain an executable and optional arguments.")
-        command = [str(item) for item in command]
         _, kernel32 = _apis()
-        sa = SecurityAttributes()
-        sa.nLength = ctypes.sizeof(sa)
-        sa.lpSecurityDescriptor = None
-        sa.bInheritHandle = True
-        nul_handle = kernel32.CreateFileW(
-            "NUL",
-            GENERIC_READ | GENERIC_WRITE,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            ctypes.byref(sa),
-            OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL,
-            None,
+        return launch_on_desktop(
+            self._user32,
+            kernel32,
+            self.name,
+            command,
+            cwd,
+            breakaway=True,
+            check_input_desktop=input_desktop_name,
+            launch_via_parent=lambda cmd, wd, dn, nul_handle=None: _launch_via_parent_process(
+                self._user32, kernel32, cmd, wd, dn, nul_handle=nul_handle
+            ),
         )
-        if not nul_handle or nul_handle == INVALID_HANDLE_VALUE:
-            raise ctypes.WinError(ctypes.get_last_error())
-        attr_buf = None
-        attr_initialized = False
-        handle_list = None
-        info = ProcessInformation()
-        workdir = str(Path(cwd).resolve()) if cwd else None
-        launch_method = "breakaway"
-        try:
-            # Prefer reparenting under same-session explorer.exe FIRST: under nested
-            # Windows Job Objects (outer KILL_ON_JOB_CLOSE without breakaway + inner
-            # SILENT_BREAKAWAY_OK), CREATE_BREAKAWAY_FROM_JOB succeeds while leaving
-            # the child trapped in the outer job.
-            parent_proc = _launch_via_parent_process(self._user32, kernel32, command, workdir, self.name, nul_handle=nul_handle)
-            if parent_proc is not None:
-                return parent_proc
-            attr_size = SIZE_T(0)
-            kernel32.InitializeProcThreadAttributeList(None, 1, 0, ctypes.byref(attr_size))
-            if attr_size.value == 0:
-                raise ctypes.WinError(ctypes.get_last_error())
-            attr_buf = ctypes.create_string_buffer(attr_size.value)
-            if not kernel32.InitializeProcThreadAttributeList(attr_buf, 1, 0, ctypes.byref(attr_size)):
-                raise ctypes.WinError(ctypes.get_last_error())
-            attr_initialized = True
-            handle_list = (wintypes.HANDLE * 1)(nul_handle)
-            if not kernel32.UpdateProcThreadAttribute(
-                attr_buf,
-                0,
-                PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-                handle_list,
-                ctypes.sizeof(handle_list),
-                None,
-                None,
-            ):
-                raise ctypes.WinError(ctypes.get_last_error())
-            startup_ex = StartupInfoEx()
-            startup_ex.StartupInfo.cb = ctypes.sizeof(StartupInfoEx)
-            startup_ex.StartupInfo.lpDesktop = "WinSta0\\" + self.name
-            startup_ex.StartupInfo.dwFlags = STARTF_USESTDHANDLES
-            startup_ex.StartupInfo.hStdInput = nul_handle
-            startup_ex.StartupInfo.hStdOutput = nul_handle
-            startup_ex.StartupInfo.hStdError = nul_handle
-            startup_ex.lpAttributeList = ctypes.cast(attr_buf, ctypes.c_void_p)
-            line = ctypes.create_unicode_buffer(subprocess.list2cmdline(command))
-            flags = CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB | EXTENDED_STARTUPINFO_PRESENT
-            if not kernel32.CreateProcessW(command[0], line, None, None, True, flags, None, workdir, ctypes.byref(startup_ex), ctypes.byref(info)):
-                err = ctypes.get_last_error()
-                if err != ERROR_ACCESS_DENIED:
-                    raise ctypes.WinError(err)
-                # Parent Job Object forbids breakaway (e.g. Multica daemon per-task job with
-                # KILL_ON_JOB_CLOSE). Reparent under same-session explorer.exe so the isolated app
-                # survives when this task exits, while still binding strictly to self.name.
-                if input_desktop_name() == self.name:
-                    raise RuntimeError("Refusing to launch on the visible input desktop.")
-                parent_proc = _launch_via_parent_process(self._user32, kernel32, command, workdir, self.name)
-                if parent_proc is not None:
-                    return parent_proc
-                retry_flags = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | EXTENDED_STARTUPINFO_PRESENT
-                line = ctypes.create_unicode_buffer(subprocess.list2cmdline(command))
-                if not kernel32.CreateProcessW(command[0], line, None, None, True, retry_flags, None, workdir, ctypes.byref(startup_ex), ctypes.byref(info)):
-                    raise ctypes.WinError(ctypes.get_last_error())
-                launch_method = "isolated_no_breakaway"
-        finally:
-            if attr_initialized:
-                kernel32.DeleteProcThreadAttributeList(attr_buf)
-            kernel32.CloseHandle(nul_handle)
-        kernel32.CloseHandle(info.hThread)
-        return IsolatedProcess(kernel32, info.hProcess, info.dwProcessId, launch_method=launch_method)
 
     def inspect(self):
         if not self.handle:
